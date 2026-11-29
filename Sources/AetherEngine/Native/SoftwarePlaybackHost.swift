@@ -1403,6 +1403,11 @@ final class SoftwarePlaybackHost {
         packetCacheStorage: SoftwarePacketCacheStorage = .automatic,
         sessionCacheByteBudget: Int? = nil
     ) async throws {
+        if stopRequested {
+            dem.markClosed()
+            BlockingWork.detached { dem.close() }
+            throw CancellationError()
+        }
         self.demuxer = dem
         self.duration = dem.duration
         self.isLive = isLive
@@ -3058,6 +3063,12 @@ final class SoftwarePlaybackHost {
     }
 
     func stop() {
+        let held = stopDetachingDemuxer()
+        held?.close()
+    }
+
+    func stopDetachingDemuxer() -> Demuxer? {
+        demuxer?.markClosed()
         stopRequested = true
         pausedBeforeFirstFrame = false
         isPlaying = false
@@ -3104,13 +3115,14 @@ final class SoftwarePlaybackHost {
         videoDecoder.close()
         settleFramePipeline()
         renderer.flush()
-        demuxer?.close()
+        let heldDemuxer = demuxer
         demuxer = nil
 
         isReady = false
         // #315: the session's picture goes with the session. `flush()` above already removed it.
         disarmReadyForDisplayObserver()
         isVideoReadyForDisplay = false
+        return heldDemuxer
     }
 
     /// #660: held here, not only on the output, because the engine sets it before `load()` builds one.

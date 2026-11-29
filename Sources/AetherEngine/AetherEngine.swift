@@ -3086,13 +3086,21 @@ public final class AetherEngine: ObservableObject {
     var probeTaskCompletedForTesting: (@Sendable () -> Void)?
     /// Test seam: called right after `probe.close()` in the early-supersession cleanup path.
     var earlySupersededProbeCloseObserverForTesting: (@Sendable () -> Void)?
+    /// Test seam: called when `load()` constructs a startup `Demuxer` probe.
+    var probeCreatedForTesting: (@Sendable (Demuxer) -> Void)?
+    /// Test seam: suspends at the start of `loadSoftware` before host creation so tests can exercise
+    /// pre-host supersession while `loadSoftware` owns `preopenedDemuxer`.
+    var beforeSoftwareHostBuildForTesting: (@MainActor () async -> Void)?
+    /// Test seam: suspends at the start of `loadAudio` before host creation so tests can exercise
+    /// pre-host supersession while `loadAudio` owns `preopenedDemuxer`.
+    var beforeAudioHostBuildForTesting: (@MainActor () async -> Void)?
 
     /// Stops background live-ingest polling when `load()` fails into `.error` without running
     /// `stopInternal()`. Closes any `HLSLiveIngestReader` (both engine-created and host-supplied,
     /// whose one-shot FIFO is spent by the failed open) and any eagerly started companion audio reader.
     private func closeFailedLoadLiveIngest() {
         (customReader as? LiveIngestSourceInfo)?.companionAudioReader?.close()
-        (customReader as? HLSLiveIngestReader)?.close()
+        (customReader as? HLSLiveIngestReader)?.invalidateTransport()
     }
 
     // A replacement may reuse this reader only after the inspection and its close have joined.
@@ -5485,6 +5493,7 @@ public final class AetherEngine: ObservableObject {
                 self?.recordStartupCheckpoint(StartupCheckpoint(openStage: stage), generation: startupGen)
             }
         }
+        probeCreatedForTesting?(probe)
         // Start network open + demux probe immediately so AVAudioSession category setup (#114) and
         // DisplayCapabilities IPC (~195 ms cold) overlap with the origin's TCP/HTTP TTFB instead of
         // adding dead air in front of the first packet.
@@ -5695,9 +5704,7 @@ public final class AetherEngine: ObservableObject {
         // Superseded during probe: close the local probe (detached, can block) and unwind.
         if loadGeneration != gen {
             probe.markClosed()
-            if probeOpened {
-                BlockingWork.detached { [probe] in probe.close() }
-            }
+            BlockingWork.detached { [probe] in probe.close() }
             try checkLoadCurrent(gen)
         }
         if enhancementInspectionFailed, let failure = probeFailure {
@@ -6011,7 +6018,10 @@ public final class AetherEngine: ObservableObject {
             }
             do {
                 if useNativeAudio {
-                    if probeOpened { probe.close() }
+                    if probeOpened {
+                        probe.markClosed()
+                        BlockingWork.detached { [probe] in probe.close() }
+                    }
                     try await loadAudioNative(url: url, startPosition: startPosition, httpHeaders: options.httpHeaders, generation: gen)
                     try checkLoadCurrent(gen)
                     audioSessionRequestsOwnedByAVFoundation = true
@@ -6112,9 +6122,7 @@ public final class AetherEngine: ObservableObject {
                 // Superseded during panel handshake: close local probe and unwind.
                 if loadGeneration != gen {
                     probe.markClosed()
-                    if probeOpened {
-                        BlockingWork.detached { [probe] in probe.close() }
-                    }
+                    BlockingWork.detached { [probe] in probe.close() }
                     try checkLoadCurrent(gen)
                 }
             case .applied:
@@ -6166,9 +6174,7 @@ public final class AetherEngine: ObservableObject {
                 if loadGeneration != gen {
                     if ownsProbe {
                         probe.markClosed()
-                        if probeOpened {
-                            BlockingWork.detached { [probe] in probe.close() }
-                        }
+                        BlockingWork.detached { [probe] in probe.close() }
                     }
                     try checkLoadCurrent(gen)
                 }
@@ -6202,9 +6208,7 @@ public final class AetherEngine: ObservableObject {
                 if loadGeneration != gen {
                     if ownsProbe {
                         probe.markClosed()
-                        if probeOpened {
-                            BlockingWork.detached { [probe] in probe.close() }
-                        }
+                        BlockingWork.detached { [probe] in probe.close() }
                     }
                     try checkLoadCurrent(gen)
                 }
@@ -6759,7 +6763,8 @@ public final class AetherEngine: ObservableObject {
         // A demuxed-audio source routed SW would play silent; fail fast so the host falls back to server-muxed.
         if useSoftwarePath, options.isLive,
            (customReader as? LiveIngestSourceInfo)?.companionAudioReader != nil,
-           probe.audioStreamIndex < 0 {
+           probe.audioStreamIndex < 0,
+           probe.firstAudioStreamIndexByType < 0 {
             closeFailedLoadLiveIngest()
             probe.markClosed()
             BlockingWork.detached { [probe] in probe.close() }
@@ -6852,7 +6857,7 @@ public final class AetherEngine: ObservableObject {
                                 || options.awaitsInboundCriteriaWrite
                         ),
                         settleCap: options.isLive ? .standard : .awaitObservedEnd,
-                        creditElapsedSinceWrite: options.engineWritesDisplayCriteria && !options.awaitsInboundCriteriaWrite,
+                        creditElapsedSinceWrite: options.creditsElapsedLoadTimeAgainstBriefPlayGate,
                         isCurrent: { self.loadGeneration == gen })
                 }
                 try checkLoadCurrent(gen)
@@ -7002,7 +7007,7 @@ public final class AetherEngine: ObservableObject {
                         // blocks nothing else, and the panel is dark until it ends either way. Live keeps the
                         // standard cap: a zap must not sit behind a panel handshake.
                         settleCap: options.isLive ? .standard : .awaitObservedEnd,
-                        creditElapsedSinceWrite: options.engineWritesDisplayCriteria && !options.awaitsInboundCriteriaWrite,
+                        creditElapsedSinceWrite: options.creditsElapsedLoadTimeAgainstBriefPlayGate,
                         isCurrent: { self.loadGeneration == gen })
                 }
                 try checkLoadCurrent(gen)
@@ -9695,7 +9700,11 @@ public final class AetherEngine: ObservableObject {
 
         // Close custom reader on final teardown. Internal reloads pass keepCustomReader=true to survive for reuse.
         if !keepCustomReader {
-            customReader?.close()
+            if let ingest = customReader as? HLSLiveIngestReader {
+                ingest.invalidateTransport()
+            } else {
+                customReader?.close()
+            }
             customReader = nil
             customFormatHint = nil
             customSourceIsSeekable = false
