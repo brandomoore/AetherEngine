@@ -324,6 +324,15 @@ With `LoadOptions.upscalesLowResolutionVideo` (#846, AE#1039), `load()` asks `Up
 - Every other chain keeps the two passes: a stage reads its neighbours from that texture.
 - Both paths give the same picture: luma unchanged, chroma within one code value.
 
+**Chroma siting.** Every scaler reads the 4:2:0 chroma where the frame's tag puts it and writes it back at the same spot (`ChromaSiting`, from `kCVImageBufferChromaLocationTopFieldKey`, else the bottom-field key). The output buffer keeps the input's tag, so the two have to agree.
+
+- The software decoder tags each 4:2:0 frame with the stream's `chroma_location`, as VideoToolbox does. An untagged frame counts as left-sited, the default of MPEG-2, H.264, HEVC and VC-1. DV 4:2:0 counts as left too, since its Cb and Cr sit on different rows.
+- The frame chain and the MetalFX conversion sample the chroma bilinearly at each luma sample's own position. The frame chain already sampled bilinearly, so its timings above stand. The MetalFX conversion read the nearest chroma sample before and now takes a filtered fetch per pixel.
+- On the way back, a 2x2 block's chroma is the block's RGB taken at the chroma sample's position. That is the mean of the block for centred chroma and the mean of its left column for left-sited chroma, with no samples from outside the block.
+- On an axis where chroma sits on a luma sample, that is a point sample without a prefilter. In a same-size round trip it is the exact inverse of the read. A [1, 2, 1] prefilter would need the neighbouring block, which the line-art output kernel does not have, and at 2x the chroma in the scaled picture comes from the source's chroma plane, a quarter of the target width, so there is little for it to remove.
+- Lanczos scales the chroma plane on its own, so its chroma taps move each output sample's source position by the siting (`LanczosTaps`, `offset`).
+- Before this, every scaler treated chroma as centred. Left-sited chroma came out half a target pixel to the right at 2x, a colour edge beside its luma edge. A same-size round trip blurred each chroma sample with its neighbours, by up to 72 codes (10-bit) on hard chroma edges in `ChromaSitingTests`.
+
 **Colour volume.** Each stage declares the colour volume of its output (`FrameChainStage.outputColorVolume`), and the chain writes the frames' HDR10 metadata from it. Without that, a stage that tone maps to the display's peak would still go out with the source's metadata, and the display would tone map a second time.
 
 | A stage declares | The output frame carries |
@@ -599,6 +608,7 @@ Ordinary live software playback with audio uses `DirectLiveAudioReadAhead` on th
 - The consumer is the only thread that can pause the clock. While the clock runs, its wait on an empty source ends where the clock would reach the underrun point (`directLiveSourceWaitSeconds`), so a full stall is caught too. While the clock stands (paused, held for the rebuffer, not armed yet) the wait has no limit, so an empty source still does not poll. Background audio never takes the pause (it paces on its own renderer), so it sleeps the same way.
 - A host `play()` or `setRate` during the hold starts the clock while the hold is still on. Such a running clock is judged by the underrun rule again, so a source that is still dry pauses it once more.
 - A resume can come before 2 s of lead. A paused clock takes no video, so parked video fills its 4 MiB budget, and the loop lifts the hold rather than wait on a renderer that only a running clock drains. At high bitrates (around 20 Mbit/s) that budget holds about 1.5 s.
+- At the end of a finite source the loop lifts the hold and waits for the parked video to drain. While playing it stops waiting once the whole tail lies behind the clock, frees it and ends (`SoftwareEndOfMediaClock.parkedTailIsBehindClock`). Such a tail is late to the last frame, and a clock that did not start again (seen on a CI runner) never takes a late frame. A tail still partly ahead of the clock is waited for, and so is a paused session. The VOD loop keeps waiting, so a slow decoder still hands its late tail over.
 - A clock that armed off video because the audio never produced a buffer (#337) has no lead to lose and never pauses.
 - There is no catch-up after the resume. A session that stalled plays behind the edge by the length of the stall, until a source reconnect lands at the edge again through the timeline fold.
 

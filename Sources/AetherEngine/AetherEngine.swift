@@ -1329,6 +1329,7 @@ public final class AetherEngine: ObservableObject {
             #if os(macOS)
             updatePictureInPictureAspect()
             #endif
+            if oldValue != softwareDisplaySize { refreshFillTransform() }
         }
     }
     #if os(macOS)
@@ -2072,18 +2073,44 @@ public final class AetherEngine: ObservableObject {
         get { _videoGravity }
         set {
             _videoGravity = newValue
-            // Most tvOS hosts use AVPlayerViewController, which mounts its own AVPlayerLayer.
-            // Still correct for hosts that use the engine's layer directly and for the SW displayLayer.
-            nativeHost?.playerLayer.videoGravity = newValue
-            softwareHost?.displayLayer.videoGravity = newValue
-            #if DualLayerDolbyVision
-            dualLayerOutputRoute?.setVideoGravity(newValue)
-            #endif
-            // The PiP fit depends on the gravity and no layout pass follows a change.
-            if softwareHost != nil { boundView?.refreshHostedLayerFrame() }
+            applyEffectiveVideoGravity()
         }
     }
     var _videoGravity: AVLayerVideoGravity = .resizeAspect
+
+    /// The part of the picture that should cover the bound view, normalized to the frame (a
+    /// `PictureArea.rect`), or nil for plain `videoGravity` behaviour (Sodalite#118). While set, the
+    /// engine's own layers lay out `.resizeAspect` and the bound `AetherPlayerView` zooms them with
+    /// `PictureFillGeometry`, so a 2.39 film painted into a 16:9 raster fills a 16:9 screen. A host
+    /// that renders through AVKit applies the same geometry to AVKit's layer itself.
+    public private(set) var fillPictureArea: CGRect?
+
+    public func setFillPictureArea(_ area: CGRect?, animated: Bool = false) {
+        guard area != fillPictureArea else { return }
+        fillPictureArea = area
+        applyEffectiveVideoGravity()
+        refreshFillTransform(animated: animated)
+    }
+
+    /// `.resizeAspect` while a fill area zooms the picture, the host's gravity otherwise.
+    var effectiveVideoGravity: AVLayerVideoGravity { fillPictureArea == nil ? _videoGravity : .resizeAspect }
+
+    private func applyEffectiveVideoGravity() {
+        let gravity = effectiveVideoGravity
+        // Most tvOS hosts use AVPlayerViewController, which mounts its own AVPlayerLayer.
+        // Still correct for hosts that use the engine's layer directly and for the SW displayLayer.
+        nativeHost?.playerLayer.videoGravity = gravity
+        softwareHost?.displayLayer.videoGravity = gravity
+        #if DualLayerDolbyVision
+        dualLayerOutputRoute?.setVideoGravity(gravity)
+        #endif
+        // The PiP fit depends on the gravity and no layout pass follows a change.
+        if softwareHost != nil { boundView?.refreshHostedLayerFrame() }
+    }
+
+    func refreshFillTransform(animated: Bool = false) {
+        boundView?.setFill(area: fillPictureArea, softwarePresentationSize: softwareDisplaySize, animated: animated)
+    }
 
     // MARK: - Capabilities
 
@@ -2384,7 +2411,9 @@ public final class AetherEngine: ObservableObject {
     /// Attaches nativeHost.playerLayer or softwareHost.displayLayer to the bound view. No-op when no host.
     func presentCurrentLayer() {
         guard let view = boundView else { return }
-        defer { updatePictureFit() }
+        // The fill travels with the layer: a surface it falls back to after an unbind or a takeover
+        // was detached once and lost it.
+        defer { updatePictureFit(); refreshFillTransform() }
         if let host = nativeHost {
             view.attach(host.playerLayer)
             view.attachOverlay(dualLayerOutputLayer)
@@ -7241,6 +7270,12 @@ public final class AetherEngine: ObservableObject {
     /// producer's frontier. The cache keeps everything from the consumer's target up to the highest stored
     /// segment, so every fetch from there on is served or produced next, never a restart (which the origin
     /// cannot honour). An earlier, detached span would run into a segment that no longer exists.
+    /// AE#1117: the item-clock target of a VOD seek. The item axis starts at 0, so a target below it
+    /// means the first frame.
+    nonisolated static func vodItemSeekTarget(sourceSeconds: Double, playlistShift: Double) -> Double {
+        max(0, sourceSeconds - playlistShift)
+    }
+
     nonisolated static func sequentialSeekStaysResident(
         target: Double,
         sequentialOrigin: Bool,
@@ -7480,7 +7515,13 @@ public final class AetherEngine: ObservableObject {
         // STC base so `target` (0-based, matching duration) lands on the source-PTS shift the producer subtracts,
         // i.e. clockTarget == the 0-based playlist time (AE#105). Origin 0 off disc, so this stays
         // `target - playlistShiftSeconds` for normal VOD; SW/audio hosts run on source time (shift 0), no-op.
-        var clockTarget = PresentationAxis.source(displayTime: target, origin: sourcePresentationOrigin) - playlistShiftSeconds
+        // AE#1117: clamped like the live branch. A source whose first keyframe comes after its first
+        // timestamp puts display 0 below the item axis (-2.104 s on the reported IPTV catch-up), and no
+        // item time down there exists; the AE#412 repair read that as a landing without a keyframe and
+        // re-cut seg0, which a sequential origin answers by failing the session.
+        var clockTarget = Self.vodItemSeekTarget(
+            sourceSeconds: PresentationAxis.source(displayTime: target, origin: sourcePresentationOrigin),
+            playlistShift: playlistShiftSeconds)
         // AE#418 round 2: AVPlayer throws a sub-second axis offset away at a seek and snaps back to
         // the playlist; a larger one it carries through unchanged (measured with `play
         // --picture-probe`: -0.500 and -0.875 read `axisErr=0.000` after a seek, -1.000 through
@@ -9580,6 +9621,10 @@ public final class AetherEngine: ObservableObject {
         // block for ~0.5 s on a MAT passthrough route. The caller must declare an actual final teardown;
         // the host opt-in (deactivatesAudioSessionOnStop) goes to SharedOutputCoordinator.leave, and the
         // release belongs to the last engine out.
+        if finalTeardown {
+            // Sodalite#256: queued ahead of the release below, while the session is still active.
+            releaseRendererChannelPreference(reason: "final teardown")
+        }
         if finalTeardown && !keepNativeHost {
             let coordinator = SharedOutputCoordinator.shared
             let label = coordinator.label(for: ObjectIdentifier(self))
