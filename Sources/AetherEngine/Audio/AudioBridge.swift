@@ -1240,12 +1240,16 @@ final class AudioBridge: @unchecked Sendable {
         frame.pointee.format = swrOutFmt.rawValue
         frame.pointee.sample_rate = enc.pointee.sample_rate
         frame.pointee.nb_samples = 2048
-        let layoutResult = av_channel_layout_copy(&frame.pointee.ch_layout, &enc.pointee.ch_layout)
-        guard layoutResult >= 0, av_frame_get_buffer(frame, 0) >= 0 else {
+        // A binaural stage consumes the surround layout before producing stereo for the encoder.
+        let channels = swrOutChannels
+        guard channels > 0 else {
+            throw AudioBridgeError.resamplerDrainFailed(reason: "missing resampler output layout")
+        }
+        av_channel_layout_default(&frame.pointee.ch_layout, channels)
+        guard av_frame_get_buffer(frame, 0) >= 0 else {
             throw AudioBridgeError.resamplerDrainFailed(reason: "sample buffer allocation")
         }
-        let planes = av_sample_fmt_is_planar(swrOutFmt) != 0
-            ? Int(enc.pointee.ch_layout.nb_channels) : 1
+        let planes = av_sample_fmt_is_planar(swrOutFmt) != 0 ? Int(channels) : 1
         while true {
             let produced = swr_convert(swr, frame.pointee.extended_data, 2048, nil, 0)
             guard produced >= 0 else {
@@ -1258,7 +1262,7 @@ final class AudioBridge: @unchecked Sendable {
                 }
                 shapingStage.process(
                     UnsafeRawPointer(data).assumingMemoryBound(to: Float.self),
-                    frames: Int(produced), pts: nil
+                    frames: Int(produced), channels: Int(channels), pts: nil
                 ) { planes, count, _ in
                     writeShaped(planes, count: count, fifo: fifo)
                 }
