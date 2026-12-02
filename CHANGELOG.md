@@ -151,6 +151,12 @@ the public-API contract.
   Late native-HLS format updates retain the current policy, and an outgoing
   engine cannot clear a newer engine's display criteria.
 
+- **A file that runs its video far ahead of its audio plays on the software path (AE#1152).** A Matroska file
+  read 501 video packets between two audio packets, and the 256-packet cap held the read short of the next
+  audio. The clock crawled at a third of real time behind endless rebuffer pauses. On VOD the read now goes past
+  the cap while audio is short of its lead, up to 192 MB or 60 s of parked video, and only while the renderer
+  keeps taking it.
+
 - **Avoid an active-picture teardown crash on older runtimes.** Synchronous engine
   or native-analyzer destruction no longer enters the isolated-deinit
   back-deployment trampoline. A separate lifetime owner removes the notification
