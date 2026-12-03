@@ -206,6 +206,8 @@ the public-API contract.
   10 s per-attempt wait retried within the 60 s contention budget, multi-slot caps partition across active
   video and companion audio, parked `OriginRequestBudget` waits wake immediately on close or cancellation, and
   the tune transport invalidates on failed loads, `stop()`, and background pipeline release.
+  Closing companion audio leaves a shared key request running for video. Rejecting a software
+  reload with an authored playback range closes its preopened demuxer once, off the main thread.
 
 ## [7.77.0] - 2026-11-28
 

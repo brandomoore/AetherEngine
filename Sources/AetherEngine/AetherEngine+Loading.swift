@@ -2233,10 +2233,6 @@ extension AetherEngine {
         // companion reader on reload/escalation paths as well as initial load.
         (customReader as? LiveIngestSourceInfo)?.companionAudioReader?.close()
         if loadedOptions.nativeSourcePlaybackRange != nil {
-            preopenedDemuxer?.markClosed()
-            if let preopenedDemuxer {
-                BlockingWork.detached { preopenedDemuxer.close() }
-            }
             throw AetherEngineError.authoredPlaybackIntervalUnsupported
         }
         sessionCacheStatusToken &+= 1

@@ -371,6 +371,9 @@ public final class Demuxer: @unchecked Sendable {
     /// Test seam: invoked with `Thread.isMainThread` whenever this `Demuxer` tears down a live
     /// `formatContext` or `avioProvider` (either in `close()` or when `probeStreams` unwinds).
     var onResourceTeardownForTesting: (@Sendable (_ onMainThread: Bool) -> Void)?
+    #if DEBUG
+    var onMarkClosedForTesting: (@Sendable () -> Void)?
+    #endif
     private var _avioProvider: AVIOProvider?
     private var avioProvider: AVIOProvider? {
         get {
@@ -4108,6 +4111,9 @@ public final class Demuxer: @unchecked Sendable {
     /// Fast lock-free unblock: AVIO read callback returns -1, av_read_frame returns
     /// at once. No resource freeing. Call before close() when cancelling a pump.
     func markClosed() {
+        #if DEBUG
+        onMarkClosedForTesting?()
+        #endif
         interrupt.requestClose()
         closeRequestLock.lock()
         closeRequested = true

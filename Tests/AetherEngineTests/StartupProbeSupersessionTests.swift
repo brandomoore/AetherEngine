@@ -317,6 +317,37 @@ struct StartupProbeSupersessionTests {
                 "Demuxer resource teardown ran on MainActor during post-category channel-zap supersession: \(teardownBox.threads)")
     }
 
+    #if DEBUG
+    @Test("Rejecting an authored range on software reload closes the preopened demuxer once, off-main")
+    func rangedSoftwareReloadClosesPreopenedDemuxerOnce() async throws {
+        let engine = try AetherEngine()
+        defer { engine.stop() }
+        var options = LoadOptions()
+        options.nativeSourcePlaybackRange = 1..<2
+        engine.setLoadedOptionsForTesting(options)
+        let probe = Demuxer()
+        let reader = DataIOReader(data: try LongGOPTransportStreamFixture.data())
+        try probe.open(reader: reader, formatHint: "mpegts")
+        let closeRequests = ProbeCloseRecorder()
+        let teardowns = ProbeCloseRecorder()
+        probe.onMarkClosedForTesting = { closeRequests.noteProbeClosed() }
+        probe.onResourceTeardownForTesting = { _ in teardowns.noteProbeClosed() }
+
+        do {
+            try await engine.loadSoftware(
+                url: URL(string: "aether-custom://source")!, startPosition: nil, audioSourceStreamIndex: nil,
+                preopenedDemuxer: probe, requiresDeinterlaceWarmup: false, autostarts: false,
+                generation: engine.loadGeneration)
+            Issue.record("Software playback accepted an authored range")
+        } catch AetherEngineError.authoredPlaybackIntervalUnsupported {}
+        #expect(closeRequests.closeCount == 1)
+        try await waitFor { teardowns.closeCount > 0 }
+        #expect(teardowns.closeCount == 1)
+        #expect(teardowns.closedOnMainThread == false)
+        #expect(engine.softwareHost == nil)
+    }
+    #endif
+
     @Test("Native audio-only dispatch and pre-host loadSoftware/loadAudio supersession close preopened Demuxer off MainActor")
     func nativeAudioOnlyLoadClosesPreopenedProbeOffMainActor() async throws {
         final class TeardownThreadBox: @unchecked Sendable {
