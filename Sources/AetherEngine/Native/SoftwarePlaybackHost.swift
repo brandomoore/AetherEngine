@@ -1300,7 +1300,7 @@ final class SoftwarePlaybackHost {
         canHardwareDecode: Bool,
         dvProfile: Int?
     ) -> any VideoDecodingPipeline {
-        if codecID == AV_CODEC_ID_VP9 && canHardwareDecode {
+        if (codecID == AV_CODEC_ID_VP9 || codecID == AV_CODEC_ID_H264) && canHardwareDecode {
             return HardwareVideoDecoder()
         }
         if codecID == AV_CODEC_ID_HEVC && canHardwareDecode {
@@ -1496,6 +1496,8 @@ final class SoftwarePlaybackHost {
         // HardwareVideoDecoder, building from the hvcC alone, can never open.
         if let codecpar = vStream.pointee.codecpar,
            codecpar.pointee.codec_id == AV_CODEC_ID_VP9
+            || (codecpar.pointee.codec_id == AV_CODEC_ID_H264
+                && VideoToolboxVideoFormat.h264SupportsHardware(codecpar: UnsafePointer(codecpar)))
             || (codecpar.pointee.codec_id == AV_CODEC_ID_HEVC
                 && VTCapabilityProbe.hardwareDecodeVerdict(codecpar: codecpar).opensHardwareDecoder) {
             videoDecoder.close()
@@ -1649,7 +1651,8 @@ final class SoftwarePlaybackHost {
         let onFrame = upscaledFrameHandler(baseOnFrame, decoder: videoDecoder, frameRate: stagedFrameRate)
         Self.prepareForPlayback(videoDecoder)
 
-        if vStream.pointee.codecpar?.pointee.codec_id == AV_CODEC_ID_VP9 {
+        let codecIDForFallback = vStream.pointee.codecpar?.pointee.codec_id
+        if codecIDForFallback == AV_CODEC_ID_VP9 || codecIDForFallback == AV_CODEC_ID_H264 {
             let opened = try VideoDecoderOpener.openPreferredOrFallback(
                 preferred: videoDecoder,
                 makeFallback: {
@@ -1663,7 +1666,8 @@ final class SoftwarePlaybackHost {
             renderer.setReorderDepth(SampleBufferRenderer.reorderDepth(
                 forHardwareDecoder: videoDecoder is HardwareVideoDecoder))
             if let reason = opened.preferredFailureDescription {
-                EngineLog.emit("[SWHost] VP9 hardware open failed; using libavcodec: \(reason)",
+                let name = codecIDForFallback == AV_CODEC_ID_H264 ? "H.264" : "VP9"
+                EngineLog.emit("[SWHost] \(name) hardware open failed; using libavcodec: \(reason)",
                                category: .swPlayback)
             }
         } else {
