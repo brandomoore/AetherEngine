@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+- **VideoToolbox hardware decode for progressive 8-bit 4:2:0 H.264 on `SoftwarePlaybackHost`.** Annex-B
+  (MPEG-TS) and AVCC H.264 streams on the software host now decode in hardware through `HardwareVideoDecoder`,
+  with keyed multi-SPS/PPS tracking, mid-stream PAR/colorimetry refresh, A53 (`GA94`) SEI closed-caption
+  extraction, and automatic runtime fallback to `SoftwareVideoDecoder` if lazy in-band initialization fails
+  or detects an interlaced/unsupported SPS. Interlaced (#150), 3D MVC (#435), High 10 / 4:2:2 / 4:4:4, and
+  inverse-telecine (#853) H.264 streams remain on `SoftwareVideoDecoder`.
+
 - **Keep upscaling running on first-generation Apple TV 4K.** The line-art and
   automatic scaler kernels no longer require nonuniform Metal threadgroups.
 - **Fix a crash sampling the active picture during software playback.** The

@@ -17,6 +17,39 @@ enum VideoToolboxVideoFormat {
         let codecType: CMVideoCodecType
         let extensions: NSDictionary
         let bitDepth: Int
+        /// True when stream packets arrive in Annex-B start-code framing (e.g. MPEG-TS H.264)
+        /// and must be converted to 4-byte length-prefixed AVCC before feeding VideoToolbox.
+        let isAnnexB: Bool
+        /// Initial H.264 SPS/PPS NALUs (without start codes) when parsed from Annex-B extradata.
+        let h264SPS: [Data]
+        let h264PPS: [Data]
+        /// False when an Annex-B H.264 stream has no extradata at open() and must build its
+        /// format description lazily from the first in-band SPS/PPS packet.
+        let hasFormatRecord: Bool
+        /// NAL length-prefix byte width (1, 2, or 4) declared by an AVCC `avcC` configuration record.
+        let avccNALLengthSize: Int
+
+        init(
+            codecName: String,
+            codecType: CMVideoCodecType,
+            extensions: NSDictionary,
+            bitDepth: Int,
+            isAnnexB: Bool = false,
+            h264SPS: [Data] = [],
+            h264PPS: [Data] = [],
+            hasFormatRecord: Bool = true,
+            avccNALLengthSize: Int = 4
+        ) {
+            self.codecName = codecName
+            self.codecType = codecType
+            self.extensions = extensions
+            self.bitDepth = bitDepth
+            self.isAnnexB = isAnnexB
+            self.h264SPS = h264SPS
+            self.h264PPS = h264PPS
+            self.hasFormatRecord = hasFormatRecord
+            self.avccNALLengthSize = avccNALLengthSize
+        }
     }
 
     struct VP9Configuration: Equatable {
@@ -53,6 +86,71 @@ enum VideoToolboxVideoFormat {
         let pixelAspectRatio = pixelAspectRatio(codecpar: codecpar, stream: stream)
 
         switch codecpar.pointee.codec_id {
+        case AV_CODEC_ID_H264:
+            guard h264SupportsHardware(codecpar: UnsafePointer(codecpar)) else {
+                throw VideoDecoderError.unsupportedCodec(id: codecpar.pointee.codec_id.rawValue)
+            }
+            let baseExt = NSMutableDictionary()
+            if let pixelAspectRatio {
+                baseExt[kCMFormatDescriptionExtension_PixelAspectRatio] = [
+                    kCMFormatDescriptionKey_PixelAspectRatioHorizontalSpacing:
+                        Int(pixelAspectRatio.num),
+                    kCMFormatDescriptionKey_PixelAspectRatioVerticalSpacing:
+                        Int(pixelAspectRatio.den)
+                ] as NSDictionary
+            }
+            addColor(codecpar: codecpar, to: baseExt)
+
+            if let extradata = codecpar.pointee.extradata, codecpar.pointee.extradata_size >= 7,
+               extradata[0] == 1 {
+                let data = Data(bytes: extradata, count: Int(codecpar.pointee.extradata_size))
+                let parsed = extractH264ParameterSets(fromAVCCRecord: data)
+                baseExt[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms] = ["avcC": data] as NSDictionary
+                return Configuration(
+                    codecName: "H264",
+                    codecType: kCMVideoCodecType_H264,
+                    extensions: baseExt,
+                    bitDepth: 8,
+                    isAnnexB: false,
+                    h264SPS: parsed?.sps ?? [],
+                    h264PPS: parsed?.pps ?? [],
+                    hasFormatRecord: true,
+                    avccNALLengthSize: parsed?.nalLengthSize ?? 4
+                )
+            }
+
+            if let extradata = codecpar.pointee.extradata, codecpar.pointee.extradata_size >= 4 {
+                let parsed = extractH264AnnexBParameterSets(
+                    from: UnsafeBufferPointer(start: extradata, count: Int(codecpar.pointee.extradata_size))
+                )
+                if let avcc = buildAVCCRecord(sps: parsed.sps, pps: parsed.pps) {
+                    baseExt[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms] = ["avcC": avcc] as NSDictionary
+                    return Configuration(
+                        codecName: "H264",
+                        codecType: kCMVideoCodecType_H264,
+                        extensions: baseExt,
+                        bitDepth: 8,
+                        isAnnexB: true,
+                        h264SPS: parsed.sps,
+                        h264PPS: parsed.pps,
+                        hasFormatRecord: true
+                    )
+                }
+            }
+
+            // Raw MPEG-TS H.264 with in-band parameter sets (extradata absent or incomplete):
+            // HardwareVideoDecoder builds the avcC format description on the first SPS+PPS packet.
+            return Configuration(
+                codecName: "H264",
+                codecType: kCMVideoCodecType_H264,
+                extensions: baseExt,
+                bitDepth: 8,
+                isAnnexB: true,
+                h264SPS: [],
+                h264PPS: [],
+                hasFormatRecord: false
+            )
+
         case AV_CODEC_ID_HEVC:
             guard let extradata = codecpar.pointee.extradata,
                   codecpar.pointee.extradata_size > 0 else {
@@ -112,6 +210,428 @@ enum VideoToolboxVideoFormat {
 
         default:
             throw VideoDecoderError.unsupportedCodec(id: codecpar.pointee.codec_id.rawValue)
+        }
+    }
+
+    /// Progressive 8-bit 4:2:0 H.264 eligible for Apple VideoToolbox hardware decoding.
+    /// Interlaced H.264 (including #150 `field_order == AV_FIELD_UNKNOWN` with SPS
+    /// `frame_mbs_only_flag == 0`) stays on SoftwareVideoDecoder so the bwdif_videotoolbox
+    /// deinterlace graph runs; High 10 / 4:2:2 / 4:4:4 stay on SoftwareVideoDecoder because
+    /// VideoToolbox H.264 hardware only decodes 8-bit 4:2:0; Multiview / Stereo High (#435 MVC)
+    /// stays on SoftwareVideoDecoder so libavcodec decodes the 2D base view.
+    static func h264SupportsHardware(codecpar: UnsafePointer<AVCodecParameters>) -> Bool {
+        let p = codecpar.pointee
+        guard p.codec_id == AV_CODEC_ID_H264 else { return false }
+        let fo = p.field_order
+        if fo == AV_FIELD_TT || fo == AV_FIELD_BB || fo == AV_FIELD_TB || fo == AV_FIELD_BT {
+            return false
+        }
+        if VideoRoutingPolicy.spsIndicatesInterlaced(codecParameters: codecpar) {
+            return false
+        }
+        if p.bits_per_raw_sample > 8 { return false }
+        let pixFmt = AVPixelFormat(rawValue: p.format)
+        if pixFmt != AV_PIX_FMT_NONE,
+           pixFmt != AV_PIX_FMT_YUV420P,
+           pixFmt != AV_PIX_FMT_YUVJ420P,
+           pixFmt != AV_PIX_FMT_NV12 {
+            return false
+        }
+        switch p.profile {
+        case AV_PROFILE_H264_HIGH_10,
+             AV_PROFILE_H264_HIGH_10_INTRA,
+             AV_PROFILE_H264_HIGH_422,
+             AV_PROFILE_H264_HIGH_422_INTRA,
+             AV_PROFILE_H264_HIGH_444,
+             AV_PROFILE_H264_HIGH_444_PREDICTIVE,
+             AV_PROFILE_H264_HIGH_444_INTRA,
+             AV_PROFILE_H264_CAVLC_444,
+             AV_PROFILE_H264_MULTIVIEW_HIGH,
+             AV_PROFILE_H264_STEREO_HIGH:
+            return false
+        default:
+            return true
+        }
+    }
+
+    /// Validates an in-band H.264 SPS NAL (with 1-byte NAL header) for VideoToolbox hardware
+    /// compatibility: rejects interlaced (`frame_mbs_only_flag == 0`), >8-bit, non-4:2:0, and
+    /// High 10 / 4:2:2 / 4:4:4 / MVC profiles so lazy Annex-B opens and mid-stream splices
+    /// fall back to `SoftwareVideoDecoder` instead of producing combed or black video.
+    static func h264SPSIsHardwareCompatible(_ sps: Data) -> Bool {
+        guard sps.count >= 4 else { return false }
+        let s = sps.startIndex
+        guard (sps[s] & 0x1F) == 7 else { return false }
+        let profileIdc = Int(sps[s + 1])
+        switch profileIdc {
+        case 44, 110, 118, 122, 128, 134, 135, 138, 139, 244:
+            return false
+        default:
+            break
+        }
+        let bytes = Array(sps)
+        if H264SPS.frameMbsOnly(fromNAL: bytes) == false {
+            return false
+        }
+        let highProfiles: Set<Int> = [100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135]
+        if highProfiles.contains(profileIdc), bytes.count > 4 {
+            let rbsp = H264SPS.unescape(Array(bytes[1...]))
+            var r = H264SPS.BitReader(rbsp)
+            if r.u(24) != nil, r.ue() != nil, let chromaFormatIdc = r.ue() {
+                if chromaFormatIdc != 1 { return false }
+                if let bitDepthLumaMinus8 = r.ue(), bitDepthLumaMinus8 > 0 { return false }
+                if let bitDepthChromaMinus8 = r.ue(), bitDepthChromaMinus8 > 0 { return false }
+            }
+        }
+        return true
+    }
+
+    /// Parses `seq_parameter_set_id` (0...31) from a raw H.264 SPS NAL (with 1-byte header).
+    static func h264SPSID(fromNAL nal: Data) -> Int? {
+        guard nal.count >= 5, (nal[nal.startIndex] & 0x1F) == 7 else { return nil }
+        let rbsp = H264SPS.unescape(Array(nal.dropFirst()))
+        var r = H264SPS.BitReader(rbsp)
+        guard r.u(24) != nil, let id = r.ue(), (0...31).contains(id) else { return nil }
+        return id
+    }
+
+    /// Parses `(pic_parameter_set_id, seq_parameter_set_id)` from a raw H.264 PPS NAL (with 1-byte header).
+    static func h264PPSIDs(fromNAL nal: Data) -> (ppsID: Int, spsID: Int)? {
+        guard nal.count >= 2, (nal[nal.startIndex] & 0x1F) == 8 else { return nil }
+        let rbsp = H264SPS.unescape(Array(nal.dropFirst()))
+        var r = H264SPS.BitReader(rbsp)
+        guard let ppsID = r.ue(), (0...255).contains(ppsID),
+              let spsID = r.ue(), (0...31).contains(spsID) else { return nil }
+        return (ppsID, spsID)
+    }
+
+    /// Keyed active H.264 parameter-set table (`sps_id` -> SPS, `pps_id` -> (PPS, `sps_id`)).
+    /// Repeating a single PPS (e.g. `[pps0]`) updates only that ID without dropping `pps1`,
+    /// split SPS/PPS packets defer rebuilds until their matching PPS or a VCL slice arrives,
+    /// and dimension/metadata probing always selects a matched `(SPS, PPS)` pair.
+    struct H264ParameterSetStore: Equatable {
+        struct PPSEntry: Equatable {
+            let data: Data
+            let spsID: Int
+        }
+
+        private(set) var spsByID: [Int: Data] = [:]
+        private(set) var ppsByID: [Int: PPSEntry] = [:]
+        private(set) var lastUpdatedSPSID: Int?
+        private(set) var lastUpdatedPPSID: Int?
+        private(set) var hasPendingUpdate = false
+
+        init(sps: [Data] = [], pps: [Data] = []) {
+            _ = upsert(sps: sps, pps: pps)
+            hasPendingUpdate = false
+        }
+
+        var orderedSPS: [Data] {
+            spsByID.keys.sorted().compactMap { spsByID[$0] }
+        }
+
+        var orderedPPS: [Data] {
+            ppsByID.keys.sorted().compactMap { ppsByID[$0]?.data }
+        }
+
+        /// Upserts incoming SPS/PPS NALs by ID. Returns true when any stored parameter set changed.
+        @discardableResult
+        mutating func upsert(sps: [Data], pps: [Data]) -> Bool {
+            var changed = false
+            for nal in sps {
+                guard nal.count >= 4 else { continue }
+                let id = VideoToolboxVideoFormat.h264SPSID(fromNAL: nal) ?? 0
+                if spsByID[id] != nal {
+                    spsByID[id] = nal
+                    lastUpdatedSPSID = id
+                    changed = true
+                }
+            }
+            for nal in pps {
+                guard !nal.isEmpty else { continue }
+                let parsed = VideoToolboxVideoFormat.h264PPSIDs(fromNAL: nal)
+                let ppsID = parsed?.ppsID ?? 0
+                let spsID = parsed?.spsID ?? 0
+                let entry = PPSEntry(data: nal, spsID: spsID)
+                if ppsByID[ppsID] != entry {
+                    ppsByID[ppsID] = entry
+                    lastUpdatedPPSID = ppsID
+                    changed = true
+                }
+            }
+            if changed {
+                hasPendingUpdate = true
+            }
+            return changed
+        }
+
+        /// A matched `(SPS, PPS)` pair where `pps.spsID` exists in `spsByID`, preferring the
+        /// most recently updated parameter set so mid-stream switches probe the new SPS.
+        var matchedProbePair: (sps: Data, pps: Data)? {
+            if let ppsID = lastUpdatedPPSID,
+               let entry = ppsByID[ppsID],
+               let sps = spsByID[entry.spsID] {
+                return (sps, entry.data)
+            }
+            if let spsID = lastUpdatedSPSID,
+               let sps = spsByID[spsID],
+               let entry = ppsByID.keys.sorted().compactMap({ ppsByID[$0] }).first(where: { $0.spsID == spsID }) {
+                return (sps, entry.data)
+            }
+            for ppsID in ppsByID.keys.sorted() {
+                if let entry = ppsByID[ppsID], let sps = spsByID[entry.spsID] {
+                    return (sps, entry.data)
+                }
+            }
+            return nil
+        }
+
+        /// Whether the store is ready to build or rebuild the VideoToolbox session on this packet.
+        /// Defers split SPS-only packets (no PPS and no VCL slice) to avoid thrashing a transient
+        /// `(newSPS, oldPPS)` session before the matching PPS arrives.
+        func shouldCommit(
+            packetHasVCL: Bool,
+            packetHadSPS: Bool,
+            packetHadPPS: Bool,
+            awaitingInitial: Bool
+        ) -> Bool {
+            guard matchedProbePair != nil else { return false }
+            if awaitingInitial {
+                return true
+            }
+            guard hasPendingUpdate else { return false }
+            if !packetHasVCL && packetHadSPS && !packetHadPPS {
+                return false
+            }
+            return true
+        }
+
+        mutating func markCommitted() {
+            hasPendingUpdate = false
+        }
+
+        mutating func reset() {
+            spsByID.removeAll()
+            ppsByID.removeAll()
+            lastUpdatedSPSID = nil
+            lastUpdatedPPSID = nil
+            hasPendingUpdate = false
+        }
+    }
+
+    /// Scans an Annex-B H.264 byte buffer (`00 00 01` or `00 00 00 01` start codes) and extracts
+    /// unique SPS (NAL type 7) and PPS (NAL type 8) payloads without start codes.
+    static func extractH264AnnexBParameterSets(
+        from buffer: UnsafeBufferPointer<UInt8>
+    ) -> (sps: [Data], pps: [Data]) {
+        var sps: [Data] = []
+        var pps: [Data] = []
+        forEachAnnexBNAL(in: buffer) { nalStart, nalLength in
+            guard nalLength > 0, let base = buffer.baseAddress else { return }
+            let nalType = base[nalStart] & 0x1F
+            if nalType == 7, nalLength >= 4 {
+                let d = Data(bytes: base.advanced(by: nalStart), count: nalLength)
+                if !sps.contains(d) { sps.append(d) }
+            } else if nalType == 8 {
+                let d = Data(bytes: base.advanced(by: nalStart), count: nalLength)
+                if !pps.contains(d) { pps.append(d) }
+            }
+        }
+        return (sps, pps)
+    }
+
+    /// Parses SPS/PPS NAL units and NAL length-prefix width from an ISO 14496-15 `avcC` record.
+    static func extractH264ParameterSets(
+        fromAVCCRecord record: Data
+    ) -> (sps: [Data], pps: [Data], nalLengthSize: Int)? {
+        guard record.count >= 7, record[record.startIndex] == 1 else { return nil }
+        let bytes = Array(record)
+        let nalLengthSize = Int((bytes[4] & 0x03) + 1)
+        guard nalLengthSize == 1 || nalLengthSize == 2 || nalLengthSize == 4 else { return nil }
+        var offset = 6
+        let spsCount = Int(bytes[5] & 0x1F)
+        var sps: [Data] = []
+        sps.reserveCapacity(spsCount)
+        for _ in 0..<spsCount {
+            guard offset + 2 <= bytes.count else { return nil }
+            let len = (Int(bytes[offset]) << 8) | Int(bytes[offset + 1])
+            offset += 2
+            guard len > 0, offset + len <= bytes.count else { return nil }
+            sps.append(Data(bytes[offset..<(offset + len)]))
+            offset += len
+        }
+        guard offset < bytes.count else { return nil }
+        let ppsCount = Int(bytes[offset])
+        offset += 1
+        var pps: [Data] = []
+        pps.reserveCapacity(ppsCount)
+        for _ in 0..<ppsCount {
+            guard offset + 2 <= bytes.count else { return nil }
+            let len = (Int(bytes[offset]) << 8) | Int(bytes[offset + 1])
+            offset += 2
+            guard len > 0, offset + len <= bytes.count else { return nil }
+            pps.append(Data(bytes[offset..<(offset + len)]))
+            offset += len
+        }
+        return (sps, pps, nalLengthSize)
+    }
+
+    /// Scans an AVCC length-prefixed H.264 packet for in-band SPS (type 7) and PPS (type 8) NALUs,
+    /// also reporting whether any VCL slice NALU (types 1...5) is present.
+    static func extractH264AVCCPacketParameterSets(
+        data: UnsafePointer<UInt8>,
+        count: Int,
+        nalLengthSize: Int
+    ) -> (sps: [Data], pps: [Data], hasVCL: Bool) {
+        guard count > nalLengthSize,
+              nalLengthSize == 1 || nalLengthSize == 2 || nalLengthSize == 4 else {
+            return ([], [], false)
+        }
+        var sps: [Data] = []
+        var pps: [Data] = []
+        var hasVCL = false
+        var offset = 0
+        while offset + nalLengthSize <= count {
+            var nalLength = 0
+            for i in 0..<nalLengthSize {
+                nalLength = (nalLength << 8) | Int(data[offset + i])
+            }
+            let nalStart = offset + nalLengthSize
+            guard nalLength > 0, nalStart + nalLength <= count else { break }
+            let nalType = data[nalStart] & 0x1F
+            if nalType == 7, nalLength >= 4 {
+                let d = Data(bytes: data.advanced(by: nalStart), count: nalLength)
+                if !sps.contains(d) { sps.append(d) }
+            } else if nalType == 8 {
+                let d = Data(bytes: data.advanced(by: nalStart), count: nalLength)
+                if !pps.contains(d) { pps.append(d) }
+            } else if (1...5).contains(nalType) {
+                hasVCL = true
+            }
+            offset = nalStart + nalLength
+        }
+        return (sps, pps, hasVCL)
+    }
+
+    /// Synthesizes an ISO 14496-15 `avcC` configuration record with `nalLengthSize` (default 4-byte)
+    /// length prefixes from raw H.264 SPS and PPS NAL units (without start codes).
+    static func buildAVCCRecord(sps: [Data], pps: [Data], nalLengthSize: Int = 4) -> Data? {
+        guard nalLengthSize == 1 || nalLengthSize == 2 || nalLengthSize == 4,
+              let firstSPS = sps.first, firstSPS.count >= 4,
+              !pps.isEmpty, sps.count <= 31, pps.count <= 255 else {
+            return nil
+        }
+        let s = firstSPS.startIndex
+        var out = Data()
+        out.reserveCapacity(16 + sps.reduce(0) { $0 + 2 + $1.count } + pps.reduce(0) { $0 + 2 + $1.count })
+        out.append(0x01)                      // configurationVersion
+        out.append(firstSPS[s + 1])           // AVCProfileIndication
+        out.append(firstSPS[s + 2])           // profile_compatibility
+        out.append(firstSPS[s + 3])           // AVCLevelIndication
+        out.append(0xFC | UInt8(nalLengthSize - 1)) // reserved (6 bits = 1) + lengthSizeMinusOne
+        out.append(0xE0 | UInt8(sps.count))   // reserved (3 bits = 1) + numOfSequenceParameterSets
+        for item in sps {
+            guard item.count <= Int(UInt16.max) else { return nil }
+            out.append(UInt8((item.count >> 8) & 0xFF))
+            out.append(UInt8(item.count & 0xFF))
+            out.append(item)
+        }
+        out.append(UInt8(pps.count))
+        for item in pps {
+            guard item.count <= Int(UInt16.max) else { return nil }
+            out.append(UInt8((item.count >> 8) & 0xFF))
+            out.append(UInt8(item.count & 0xFF))
+            out.append(item)
+        }
+        return out
+    }
+
+    /// Converts an Annex-B H.264 packet into 4-byte big-endian length-prefixed AVCC sample bytes
+    /// suitable for `VTDecompressionSession`, while extracting any in-band SPS/PPS parameter sets.
+    /// Drops SPS/PPS/AUD/filler NALUs from the sample payload so VideoToolbox receives clean frame data.
+    static func convertH264AnnexBToAVCC(
+        data: UnsafePointer<UInt8>,
+        count: Int
+    ) -> (avccData: Data, sps: [Data], pps: [Data], hasVCL: Bool) {
+        let buffer = UnsafeBufferPointer(start: data, count: count)
+        var out = Data()
+        out.reserveCapacity(count + 16)
+        var sps: [Data] = []
+        var pps: [Data] = []
+        var hasVCL = false
+
+        forEachAnnexBNAL(in: buffer) { nalStart, nalLength in
+            guard nalLength > 0 else { return }
+            let nalType = data[nalStart] & 0x1F
+            switch nalType {
+            case 7:
+                if nalLength >= 4 {
+                    let d = Data(bytes: data.advanced(by: nalStart), count: nalLength)
+                    if !sps.contains(d) { sps.append(d) }
+                }
+            case 8:
+                let d = Data(bytes: data.advanced(by: nalStart), count: nalLength)
+                if !pps.contains(d) { pps.append(d) }
+            case 9, 12:
+                // Access Unit Delimiter & Filler Data: omit from AVCC sample payload.
+                break
+            default:
+                if (1...5).contains(nalType) {
+                    hasVCL = true
+                }
+                var len = UInt32(nalLength).bigEndian
+                withUnsafeBytes(of: &len) { out.append(contentsOf: $0) }
+                out.append(data.advanced(by: nalStart), count: nalLength)
+            }
+        }
+        return (out, sps, pps, hasVCL)
+    }
+
+    private static func forEachAnnexBNAL(
+        in buffer: UnsafeBufferPointer<UInt8>,
+        body: (_ start: Int, _ length: Int) -> Void
+    ) {
+        let count = buffer.count
+        guard count >= 3, let base = buffer.baseAddress else { return }
+
+        func findStartCode(from index: Int) -> (pos: Int, prefixLen: Int)? {
+            var i = index
+            while i + 2 < count {
+                if base[i] == 0 && base[i + 1] == 0 {
+                    if base[i + 2] == 1 {
+                        return (i, 3)
+                    }
+                    if i + 3 < count && base[i + 2] == 0 && base[i + 3] == 1 {
+                        return (i, 4)
+                    }
+                }
+                i += 1
+            }
+            return nil
+        }
+
+        guard var current = findStartCode(from: 0) else { return }
+        while true {
+            let nalStart = current.pos + current.prefixLen
+            if let next = findStartCode(from: nalStart) {
+                var nalEnd = next.pos
+                while nalEnd > nalStart && base[nalEnd - 1] == 0 {
+                    nalEnd -= 1
+                }
+                if nalEnd > nalStart {
+                    body(nalStart, nalEnd - nalStart)
+                }
+                current = next
+            } else {
+                var nalEnd = count
+                while nalEnd > nalStart && base[nalEnd - 1] == 0 {
+                    nalEnd -= 1
+                }
+                if nalEnd > nalStart {
+                    body(nalStart, nalEnd - nalStart)
+                }
+                break
+            }
         }
     }
 
