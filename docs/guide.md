@@ -39,7 +39,7 @@ Three rules to start with:
 
 - **One engine per app.** Create it once and reuse it for every title.
 - **No built-in UI.** There is no `AVPlayerViewController` and there are no controls. You build the transport bar and the menus, and you read the engine's published properties for state.
-- **No `play()` after a load.** Playback starts by itself. Call `play()` yourself only after a load with `autoplay: false`.
+- **No `play()` after a load.** Playback starts by itself. Call `play()` yourself only after a load with `autoplay: false`. A `play()` while the load is still running does no harm. The engine holds it until the load returns (see [api.md › Transport](api.md#transport)).
 
 ### The two paths
 
@@ -823,6 +823,8 @@ player.setNativeVideoFrameTimeObserver { frame in
     frame.source; frame.item; frame.segmentIndex; frame.isKeyframe; frame.epoch
 }
 ```
+
+**A stream that starts mid-item.** When a server restarts a remux at a resume point and numbers it from zero, pass the item second it starts at as [`timelineOrigin`](api.md#timelineorigin) with `nativeRemoteHLS`. The engine then reports item time throughout, and sidecar cues line up without any mapping. Subscribe to `timelineGapSeek` and reopen the stream at its target: that is a seek, from your UI or from Control Center, before the point the stream starts.
 
 **On the native path there are two timelines ("axes"), and you have to convert between them.**
 

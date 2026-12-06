@@ -452,7 +452,7 @@ Both refusals are thrown BEFORE any teardown, so a refused correction leaves the
 
 | Thrown | When |
 | --- | --- |
-| `AetherEngineError.loadIdentityNotCorrectable(fields:)` | the closure changed `isLive`, `audioOnly`, `nativeRemoteHLS`, `sequentialOrigin`, `heldSourceConnection`, `sharedOutputRole` or `sourceDiagnosticsContext`. Load the source again instead. See note 1. |
+| `AetherEngineError.loadIdentityNotCorrectable(fields:)` | the closure changed `isLive`, `audioOnly`, `nativeRemoteHLS`, `sequentialOrigin`, `heldSourceConnection`, `sharedOutputRole`, `timelineOrigin` or `sourceDiagnosticsContext`. Load the source again instead. See note 1. |
 | `AetherEngineError.sessionNotReloadable(_:)` | there is no session, or the source is a custom `IOReader` that reported itself non-seekable and cannot be reopened at the current position. Its `SessionReloadRefusal` says which (`.noActiveSession` / `.customSourceNotSeekable`); a correction can also throw the cases below. |
 | `AetherEngineError.sessionNotReloadable(.softwarePathCannotRepresentSource)` | the correction moves a native session onto the software path, and the source's only signal is IPT-PQ-c2 (Dolby Vision HEVC Profile 5 or 20, AV1 Profile 10.0). The software decoders pass that on as YCbCr, so the picture would render green/purple. |
 | `AetherEngineError.sessionNotReloadable(.dualLayerRouteNeedsFreshLoad)` | the correction changes `preferDualLayerDolbyVision` (or `dolbyVisionHandling` or `dualLayerRoute` while the preference is on) on a custom `IOReader` Profile 7 session. The in-place rebuild keeps the route the session was loaded with; call `load()` again with the new option. |
@@ -464,6 +464,7 @@ Both refusals are thrown BEFORE any teardown, so a refused correction leaves the
 1. **Identity fields.** These name the session rather than tune it: each opens the source on a different pipeline or gives the session a different role. Changing one makes a different item, not a correction.
    - The engine writes `nativeRemoteHLS` and `sequentialOrigin` itself.
    - `heldSourceConnection` picks the transport when the source is opened, so a correction could not take effect (AE#377).
+   - `timelineOrigin` is written into the playlists the session was opened on.
    - `sourceDiagnosticsContext` identifies the original load and its requests. Pass a different context to a fresh `load()`. A tuning correction that keeps the context is allowed.
 2. **Upscale and picture processing routes.** `load()` decides the route, and the in-place rebuild does not re-run it. Turning upscaling off is honoured in place: the rebuilt session stays on the software path, delivers frames as decoded and clears `$activeUpscale`. Turning `videoProcessing` off works the same way and clears `$activeVideoProcessing`. URL sources re-run `load()` and are not refused.
 
@@ -582,7 +583,7 @@ A live H.264 / HEVC load never reaches that check. For those codecs it is VOD-on
 
 What to know:
 
-- **One-way.** `DecodePath` has `.automatic` and `.software`, and no `.native`. The engine only sends a route to software when the native path cannot serve it (AV1 without hardware decode, VP9, a forward-only source, MVC carriage). Forcing native there gives a black screen. A host's evidence can only ever be "this native session is not decoding".
+- **One-way.** `DecodePath` has `.automatic` and `.software`, and no `.native`. The engine only sends a route to software when the native path cannot serve it (AV1 without hardware decode or on tvOS, VP9, a forward-only source, MVC carriage). Forcing native there gives a black screen. A host's evidence can only ever be "this native session is not decoding".
 - **It does not override what the software path cannot represent.** A source whose only signal is IPT-PQ-c2 (Dolby Vision HEVC Profile 5 or 20, AV1 Profile 10.0) still fails the load with `dolbyVisionUnplayableOnSoftwarePath`, instead of decoding as YCbCr and rendering green/purple. A demuxed-audio live source still fails instead of playing silent. An override picks which host serves the session, not what that host can do.
 - **`nativeRemoteHLS` is a different route, with one exception.** There AVPlayer plays the remote playlist and the engine demuxes and decodes nothing, so usually there is no decode path to prefer. The engine logs that it ignored the preference, so it does not look applied. See the note on the exception below.
 - **An audio-only session honours it too.** With `audioOnly`, `.software` sends a codec AVPlayer could play (FLAC, ALAC, AAC, MP3, LPCM...) to the FFmpeg host (internal `AudioPlaybackHost`) instead of the AVPlayer audio host (internal `AudioAVPlayerHost`). The audio dispatch line in the log says the host asked for it. The cost is the system Now-Playing session: as for every audio-only source the FFmpeg host plays, `audioNowPlayingSession` is nil. A host that registers its transport commands on that session must drive Now Playing itself for such a session, through `MPNowPlayingInfoCenter.default()` and `MPRemoteCommandCenter.shared()`.
@@ -1123,7 +1124,7 @@ A rebuild consumes no new stream. Anything a host sets up at the moment it hands
 
 | Symbol | Notes |
 | --- | --- |
-| `play()` | Rewinds first when parked at the final frame of a VOD; a no-op on `.ended`. |
+| `play()` | Rewinds first when parked at the final frame of a VOD; a no-op on `.ended`. During a `load()` it waits for the load, see below. |
 | `pause()`, `togglePlayPause()` | `togglePlayPause()` is ignored while seeking, idle, ended or failed. |
 | `seek(to:)` | `async`. Source-axis seconds. See [Seeking](#seeking). |
 | `seek(to:exact:)` | `async`. `seek(to:)` is this with `exact: false`. See [Seeking](#seeking). |
@@ -1135,6 +1136,15 @@ A rebuild consumes no new stream. Anything a host sets up at the moment it hands
 | `audioDelaySeconds`, `setAudioDelay(_:)` | Lip-sync correction. See [Audio delay](#audio-delay). |
 | `volume` | Pass 0.0 to 1.0 (not clamped). A write before a session exists is remembered and applied at load. |
 | `selectTitle(id:)`, `selectChapter(id:)` | Disc titles and chapters. See the note below. |
+
+**`play()` during a load.** A `play()` while a `load()` is still running does not reach AVPlayer and does not change `state` (AE#1117). The engine holds it, and only the end of the load acts on it.
+
+- An autostarting load starts by itself after its play gate (the wait for a display mode switch), so the press adds nothing. The load stays `.loading` until then.
+- A paused mount (`autoplay: false`) still settles at `.paused` when its item is ready, and starts playing when `load()` returns.
+- A `pause()` after the press withdraws it, and so does a second `togglePlayPause()`. A new title's `load()` and `stop()` drop it.
+- A session-preserving rebuild (`reloadAtCurrentPosition`, an audio switch) is not affected; it keeps the press its own way (AE#464).
+
+Before, such a press wrote `.playing` at once. On the harness that was 30 ms into the load, about 2 s before the first frame, so a host spinner fell early. On a paused mount the press was lost: the state read `.playing` for a moment and the session ended up paused.
 
 **Titles and chapters.** `selectTitle` is synchronous and returns before the switch. It rebuilds the session at the start of the new title, like a fresh load. A pick made while a `load` is still running waits for that load to return, as an audio pick does. When several picks wait like that, only the last one rebuilds. It ignores an unknown id, the title already playing, and a forward-only custom source; a reload that fails is only logged. `selectChapter` looks only in `discChapters` and seeks with `exact: true`. It cannot reach container chapters (`mediaChapters`): pass their `startSeconds` to `seek(to:exact: true)`.
 
@@ -1620,6 +1630,7 @@ What each setting reads over HTTP, measured: [measurements.md › Subtitle offse
 | Symbol | Notes |
 | --- | --- |
 | `$nativeSubtitleTracks`, `setNativeSubtitleSelected(track:markerOnly:)` | The WebVTT renditions declared by `prepareNativeSubtitles`, for PiP / AirPlay / external display. nil deselects. `markerOnly: true` ticks the track in AVKit's menu but serves it empty, for a host that draws the track itself ([formats](formats.md#showing-the-hosts-pick-in-avkits-menu-markeronly)). |
+| `$nativeSubtitleSelectionState` | Where the last native select stands, as a `NativeSubtitleSelectionState`: `idle`, `preparing(ordinal:)`, `selected(ordinal:)` or `refused(ordinal:)`. For a host that follows AVKit's subtitle menu: treat an empty legible selection as Off only while `emptySelectionMeansOff` is true ([formats](formats.md#following-avkits-menu-the-selection-state)). |
 | `$nativeSubtitleDefaultOrdinal` | The rendition marked `DEFAULT=YES`, resolved from `nativeSubtitlePreferredLanguages`. A programmatic legible selection only renders if it is the default, so select **this** ordinal. |
 | `$nativeSubtitleRenditionAvailable` | At least one cue exists for the native track. Gate the AVMediaSelection picker on it. |
 | `$nativeSubtitleRenditionsServed` | Whether the served playlist is the master. Only a reload signal and a diagnostic: whether a legible rendition reaches a wired external display is up to AVKit and cannot be observed from here. |
@@ -3067,6 +3078,7 @@ Declares an origin that fakes its range answers: one long-lived unranged GET, no
 **What the host must do.** A host that needs a position this session cannot reach reopens the source (an IPTV archive at a shifted start) or tells the user. An audio switch is a fresh `load` at the position with `audioSourceStreamIndex`.
 
 - **The session plays from the start**, so a `startPosition` given to `load()` is not honoured.
+- **The engine seeks to 0 by itself once the item is ready.** AVPlayer treats the growing append playlist as an EVENT playlist and would otherwise start a few seconds behind its edge. On an autostarting load the seek waits for `.loading` to end and logs `replaying seek stashed during load to 0.00s (#178)`, the same line a host seek stashed during the load prints. It is not one, and the host has nothing to do about it.
 - **Seeking outside what the session holds is unavailable.** On the loopback route, a target inside the `$residentRanges` span that reaches the producer's current end (the last span) lands from the segment cache. Any other target, and every seek on the software host, is rejected as `.sourceNotSeekable`; the host re-requests the archive at a shifted start (AE#958). `canSeek` stays false, so a host offering in-cache seeks checks `residentRanges` itself.
 - **`selectAudioTrack` is ignored**, because it could only reopen at byte 0.
 - **A seek is never repaired with a restart.** Elsewhere a seek into a segment without a keyframe in reach re-cuts that segment first (AE#412). That re-cut is a restart, which this session does not have, so the seek goes out as asked and AVPlayer starts on the next keyframe (AE#1117).
@@ -3081,6 +3093,26 @@ Declares an origin that fakes its range answers: one long-lived unranged GET, no
 - Without a duration it stays on the software path.
 
 **Caught when undeclared.** An undeclared origin that fakes ranges is caught at the first ranged reconnect that starts inside bytes the reader already holds: it asks for 4 KB early and compares them. The session fails as `.sourceFabricatesRanges` before any of that body is played (AE#958).
+
+#### `timelineOrigin`
+
+The item second a remote HLS stream's first segment shows. Set it when a server restarts a remux at a resume point and lists only what follows, numbering it from zero (Silo's `timeline_offset_seconds`). The engine then presents the stream on the item's timeline, so the host reads item time everywhere and maps nothing:
+
+- AVPlayer's own time and duration, and with them AVKit's Now Playing (elapsed time, length, scrubbing in Control Center).
+- `currentTime`, `sourceTime`, `duration`, `startPosition` and `seek(to:)`.
+- External sidecar cues, which are timed on the item.
+
+**How.** The load always puts the local relay in front of the origin, and every media playlist it serves starts with `#EXT-X-GAP` entries that cover `0..<origin`. AVPlayer never fetches those, and it counts the item from the playlist's first entry, not from the segments' timestamps. A playlist that is finished when the load opens it reads `origin + stream` as its duration. One AVPlayer opened while it still grew (`EVENT`, no `EXT-X-ENDLIST`) keeps no duration for the whole session, even after the end arrives (measured on macOS 27: `item.duration` stays indefinite, only `seekableTimeRanges` grows), so `duration` stays 0 there and AVKit shows no length.
+
+**Seeks before the origin.** That part of the item is not in the stream. A `seek(to:)` there is not performed: the engine sends the target on `timelineGapSeek`, `seekEvents` reports it as `.rejected(.beforeTimelineOrigin)`, and playback stays where it was. A jump there that the engine did not make (AVKit's transport, Control Center, the lock screen) is reported the same way once the scrub has settled for 0.3 s, with where it ended, and AVPlayer waits paused in the gap meanwhile. The host reopens the stream at the target. A target less than 0.05 s before the origin lands on the origin, and so does a `startPosition` before it.
+
+**Rules.**
+
+- Needs `nativeRemoteHLS`, a URL and a VOD source. Otherwise the load throws `AetherEngineError.timelineOriginNeedsRemoteHLS` before it touches the running session. A live window slides, and the gap entries would take numbers real segments held a refresh earlier.
+- An HLS stream in MPEG-TS stays on the bypass too: the finite-TS ingest reroute (AE#268, AE#990) is skipped, since only the bypass carries the gap.
+- If the relay cannot start, the load throws `AetherEngineError.timelineOriginRelayUnavailable` rather than play on the stream's own clock.
+- nil, zero, negative and non-finite values mean no origin, and such a load is exactly what it was before.
+- A load-identity field: `reloadAtCurrentPosition(applying:)` refuses a change. A reopen at another point is a new `load` with that point's origin.
 
 #### `skipsContainerAttachments`
 
@@ -3391,7 +3423,7 @@ Opt in to upscaling SDR video below 1080p (coded width under 1920 and height und
 
 **How.** Such a source routes through `SoftwarePlaybackHost`. Each decoded frame runs VideoToolbox low-latency super resolution where the device and frame size allow it. Then MetalFX spatial scaling fits it, at the source's display aspect, into the display, never beyond it. Needs tvOS / iOS / macOS 26. Status is published as `$activeUpscale`.
 
-Without MetalFX spatial scaling (tvOS before 27.1, or a GPU without it), the stage starts on its VideoToolbox-only step, and the display scales the rest. This is logged as `[Upscale] MetalFX unavailable on this device, starting ML only` and published with `degraded` true. A plan with no VideoToolbox pass is then not taken.
+Without MetalFX spatial scaling (tvOS before 27.2, or a GPU without it), the stage starts on its VideoToolbox-only step, and the display scales the rest. This is logged as `[Upscale] MetalFX unavailable on this device, starting ML only` and published with `degraded` true. A plan with no VideoToolbox pass is then not taken.
 
 **Not taken** for these; they keep their usual route:
 
@@ -3555,6 +3587,7 @@ So correcting it through `reloadAtCurrentPosition(applying:)` does nothing. Call
 | `SubtitleRecognizedText` | `lines` (each a `Line` with `text`, `confidence` 0 to 1, and a `boundingBox` normalized to the picture with a top-left origin), `language` (the pin used, nil when unpinned), `level` (`.accurate` or `.fast`), plus a `text` convenience joining the lines. See [formats.md › Bitmap cues as text](formats.md#bitmap-cues-as-text-ae1114). |
 | `ExternalSubtitleTrack` | `url`, `name`, `language`, `isForced`, `isHearingImpaired`, `isDefault`, `httpHeaders` (nil inherits `LoadOptions.httpHeaders` for a same-origin URL only, see [External subtitle request headers](#external-subtitle-request-headers)), `formatHint` for URLs whose path hides the format, and `sourceStreamIndex` for a container holding several subtitle streams. That index addresses the container at `url`, not the played media. |
 | `NativeSubtitleTrack` | `ordinal`, `language`, `displayName`, plus `sameLanguageRank(of:in:)` for telling same-language options apart (eng Full against eng SDH). |
+| `NativeSubtitleSelectionState` | `idle`, `preparing(ordinal:)`, `selected(ordinal:)`, `refused(ordinal:)`, plus `ordinal` and `emptySelectionMeansOff`. Published by `nativeSubtitleSelectionState`. |
 | `RecordingState` | `.idle`, `.recording(RecordingProgress)`, `.ended(RecordingEndReason)`, `.failed(RecordingFailure)`. What the session's live recording is doing. |
 | `RecordingProgress` | `url`, `startedAt`, `bytesWritten`, `durationSeconds`. Republished at 1 Hz while recording. |
 | `RecordingEndReason` | `.stoppedByHost`, `.sourceReset`, `.sessionEnded`. Why a recording stopped without failing; the file is closed and playable in every case. |
@@ -3646,6 +3679,7 @@ These are public for the CLI, the test suite, or a diagnostic overlay, and are o
   | `armDolbyVisionPinTest` / `dolbyVisionPinIsArmed` / `dolbyVisionPinIsActive` | `play --dv-pin` | `DEBUG` builds with the `DualLayerDolbyVision` trait only |
 
 - **AV1 Dolby Vision 10.1 switches**: `attachesAV1DolbyVisionRPU` (default on; off shows the route's HDR10 base layer for A/B viewing, from the next frame on) and `decodesAV1DolbyVisionInSoftware` (default off; on uses dav1d even where VideoToolbox decodes AV1, so a Mac reproduces the Apple TV route). Hosts set neither: the route has no host option ([formats › Dolby Vision signaling](formats.md#dolby-vision-signaling)).
+- **`usesHardwareAV1OnTVOS`** (default off): on lets tvOS use the hardware AV1 decoder again, for the native route and for Dolby Vision 10.1 on the software host. It exists to check a later tvOS on the Apple TV 4K (4th generation), where the native route shows a black picture on tvOS 27.0. No effect elsewhere. Applies to the next load ([formats › AV1](formats.md#av1), AE#1144).
 - **`convertsAV1FramesOnGPU`** (default on): off hands 10-bit AV1 back to `sws_scale` and lets dav1d apply the film grain, for CPU comparisons. Read when a decoder opens. Hosts never set it ([formats › Containers and codecs](formats.md#containers-and-codecs)).
 - **`snapsAV1SeeksToKeyframes`** (default on): off keeps every AV1 seek on the software host exact instead of landing it on the nearest keyframe, and keeps a cache hit on the keyframe before the last one, for comparisons. Read when a session opens its decoder. Hosts never set it ([Transport › `seek(to:)`](#transport)).
 

@@ -58,7 +58,7 @@ This path handles the codecs AVPlayer's HLS-fMP4 pipeline reliably accepts:
 
 - HEVC,
 - progressive H.264,
-- AV1, on devices with a hardware AV1 decoder.
+- AV1, on devices with a hardware AV1 decoder, except Apple TV (AE#1144: the native route shows a black picture there, so tvOS plays AV1 with dav1d).
 
 Interlaced H.264 goes to the software path, which can deinterlace it (#107). The exception is an AirPlay receiver that shows video: then it stays here, and field-coded frames are joined into one sample each (`H264FieldPairJoiner`, AE#1070). Atmos passthrough, the Dolby Vision (DV) HDMI handshake, and HDR10 / HDR10+ tone-mapping by the system all live on this path.
 
@@ -705,6 +705,7 @@ With an advance of 0, a text track reads from the tap alone.
 
 - It is best-effort. If it cannot open or wedges, the tap-fed behavior above is unchanged.
 - **Positioning (#234).** Its positioning seek is anchored on the subtitle stream's own timestamp axis. Left to libavformat's default, the anchor follows whichever stream is not fully discarded. That is the pacing stream that gives the park its control point (#230), so the seek would land on video keyframes. On Matroska that lands in a later cluster and drops a landing cue that starts further back than the destination.
+- **Which subtitle stream anchors (AE#1142).** Only a routed stream whose index reaches the target can anchor. Matroska raises the target to the anchor's first cue, so a forced track whose first line is at 900 s sent a seek to 6 s to 900 s, and past the anchor's last cue it parses clusters to EOF. Among the streams that reach the target, the earliest landing within the 15 s drain backscan wins, so a line still on screen is kept. Without one libavformat picks, which lands on video next to the target. The choice is made per move (`Demuxer.sideReaderSeekAnchor`), and the native WebVTT readers use the same rule.
 - **Re-anchoring.** A playhead jump re-anchors the running session in place rather than rebuilding it. A rebuild pays an open, the Matroska cue-index prewarm and a positioning seek, and the origin delivers each of those bounded ranges in full.
 
 <a id="sharing-the-link-with-video-240"></a>
@@ -945,6 +946,17 @@ The engine publishes the system Now-Playing card and answers the remote commands
   `SourcePrewarmFetcher` issues one ranged GET from byte zero, plus a tail request only where `SourcePrewarmPlan` says the open will look there. `SourcePrewarmStore` keeps the bytes in memory, keyed by URL and headers, and the next `load()` of that URL takes them.
 
 These apply to the software host too: it reads through the same `AVIOReader`.
+
+## Timeline origin on the remote HLS bypass
+
+[`timelineOrigin`](api.md#timelineorigin) puts a stream that starts mid-item on the item's timeline. AVPlayer counts an HLS item from its media playlist's first entry and ignores the segments' timestamps for that (measured on macOS 27: segments stamped from 30 s still play from 0), so shifting timestamps cannot move its clock. The engine changes the playlist instead.
+
+- The bypass always mounts the AE#495 relay for such a load (`prepareRemoteHLSStandIn`), and `HLSOriginRelay` passes every media playlist it serves through `RemoteHLSTimelineGap.prefixed`. Masters stay as they are.
+- The prefix is `#EXT-X-GAP` entries of at most the target duration (a fractional one is floored) that add up to the origin to the millisecond, placed after the playlist's header tags and `EXT-X-MAP`. It adds no discontinuity and keeps `MEDIA-SEQUENCE`, so each refresh of a growing `EVENT` playlist gets the same prefix, including the first one that lists no segment yet. A forward `EXT-X-START` moves by the origin, and `EXT-X-VERSION` is raised to 8, the version that defines `EXT-X-GAP`.
+- The #316 whole-program subtitle rendition is one entry of `origin + program`, since its cues are item time already.
+- A seek below the origin never reaches AVPlayer (`timelineGapTarget`); one within 0.05 s of it lands on it (`timelineSeekLanding`), and a growing stream (duration 0) is not clamped to 0. `TimelineGapObserver` watches `timeJumpedNotification` for jumps the engine did not make and reports a scrub once, 0.3 s after its last jump. Both publish `timelineGapSeek`, and neither snaps back.
+- A playlist AVPlayer opened while it still grew keeps no duration for the item's life, even after `EXT-X-ENDLIST` (measured on macOS 27). Only `seekableTimeRanges` grows. So `duration` reads `origin + stream` only for a load that found the playlist finished.
+- `HLSOriginRelay.stop()` sets a flag under the lock its fetches create tasks under, so a request still in flight when the relay stops fails with a 502 instead of creating a task on the invalidated session, which raises an uncaught exception.
 
 ## Shared outputs and the display switch
 

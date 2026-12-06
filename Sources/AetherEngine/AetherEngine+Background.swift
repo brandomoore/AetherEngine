@@ -235,8 +235,20 @@ extension AetherEngine {
     func endLoadInFlight(_ generation: UInt64) {
         guard loadInFlightGeneration == generation else { return }
         loadInFlightGeneration = nil
+        settlePlayRequestedDuringLoad()
         settleOwedBackgroundAction()
         settleOwedUpscaleNativeReturn()
+    }
+
+    /// AE#1117: the one place a play press held during a load is acted on. Runs before the owed
+    /// background decision, so that decision judges the state the press left (LIF-201).
+    func settlePlayRequestedDuringLoad() {
+        guard playRequestedDuringLoad else { return }
+        playRequestedDuringLoad = false
+        guard Self.heldPlayIsOwedAtLoadExit(autostarted: Self.loadPerformsAutostart(loadedOptions),
+                                            state: state) else { return }
+        EngineLog.emit("[AetherEngine] play() held during the load is given at its exit (AE#1117)", category: .engine)
+        play()
     }
 
     /// didEnterBackground's bookkeeping. Audit CORE-2: a load or seek in flight has a pipeline
@@ -486,6 +498,7 @@ extension AetherEngine {
         remoteHLSSubtitleProxy = nil
         injectedSubtitleRenditionNames = [:]
         detachRemoteHLSCueClock()   // AE#616
+        detachTimelineGapObserver()
         EngineLog.emit(
             "[AetherEngine] #597 background teardown: remote-HLS subtitle proxy released",
             category: .engine)
