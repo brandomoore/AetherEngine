@@ -65,17 +65,18 @@ extension AetherEngine {
             return false
         }
 
-        private func refuseVideoGain(on item: AVPlayerItem) {
-            refusedVideoGainItem = item
-            clearVideoGainMix()
-            EngineLog.emit("[VideoGain] Streaming output refused the gain tap; leaving audio unchanged", category: .engine)
-            onVideoVolumeGainUnavailable?()
-        }
         stage.set(amplitude)
         videoGainTap = tap
         videoGainItem = item
         item.audioMix = tap.audioMix(for: nil)
         return true
+    }
+
+    private func refuseVideoGain(on item: AVPlayerItem) {
+        refusedVideoGainItem = item
+        clearVideoGainMix()
+        EngineLog.emit("[VideoGain] Streaming output refused the gain tap; leaving audio unchanged", category: .engine)
+        onVideoVolumeGainUnavailable?()
     }
 
     private func ownsVideoGainMix(_ item: AVPlayerItem) -> Bool {
