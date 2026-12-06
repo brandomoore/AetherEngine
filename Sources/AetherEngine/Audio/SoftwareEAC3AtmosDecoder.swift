@@ -61,6 +61,7 @@ final class SoftwareEAC3AtmosDecoder: SoftwareAudioProducing, @unchecked Sendabl
     private static let needMoreInput: OSStatus = 0x6E6D_6F72  // 'nmor'
 
     let layout: SpatialSpeakerLayout
+    let videoVolumeGain = VideoVolumeGain()
     private let channels: Int
     private let bytesPerFrame: Int
     private let bedFormat: CMAudioFormatDescription
@@ -224,8 +225,11 @@ final class SoftwareEAC3AtmosDecoder: SoftwareAudioProducing, @unchecked Sendabl
         let seconds = anchor + Double(producedFrames + Self.leadingFrameOffset) / Self.sampleRate
         producedFrames += Int64(frames)
         let count = frames * bytesPerFrame
-        return output.withUnsafeBytes {
-            AudioSampleBuffers.make(bytes: UnsafeRawBufferPointer(rebasing: $0.prefix(count)), seconds: seconds,
+        return output.withUnsafeMutableBytes { raw in
+            if let bytes = raw.bindMemory(to: UInt8.self).baseAddress {
+                videoVolumeGain.processPacked24(bytes, frames: frames, channels: channels, rate: Self.sampleRate)
+            }
+            return AudioSampleBuffers.make(bytes: UnsafeRawBufferPointer(rebasing: UnsafeRawBufferPointer(raw).prefix(count)), seconds: seconds,
                                     formatDescription: bedFormat, sampleCount: frames, compressedPacket: false)
         }
     }

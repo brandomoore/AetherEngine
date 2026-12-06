@@ -8466,10 +8466,16 @@ public final class AetherEngine: ObservableObject {
     /// Keeps the HDMI route in Atmos while `currentAVPlayer` plays APAC (tvOS; see `followAtmosOutput`).
     var atmosOutputActivator: AtmosOutputActivator?
 
+    public var onVideoVolumeGainUnavailable: (@MainActor () -> Void)?
+    weak var refusedVideoGainItem: AVPlayerItem?
+    weak var videoGainItem: AVPlayerItem?
+    var videoGainTap: NormalizationTap?
     /// Item currently loaded into `currentAVPlayer` (#260). Published separately because items are swapped in
     /// place (`replaceCurrentItem`, on every audio-track reload and episode autoplay) without the player itself
     /// changing, so a host holding the item or its timebase gets no signal from `currentAVPlayer` alone.
-    @Published public internal(set) var currentAVPlayerItem: AVPlayerItem?
+    @Published public internal(set) var currentAVPlayerItem: AVPlayerItem? {
+        didSet { if currentAVPlayerItem !== oldValue { clearVideoGainMix() } }
+    }
     private var currentItemObservation: NSKeyValueObservation?
 
     private func observeCurrentItem() {
@@ -9659,6 +9665,7 @@ public final class AetherEngine: ObservableObject {
     ///   poll; capped at ~2 s since #117, but still worth skipping).
     func stopInternal(resetDisplayCriteria: Bool = true, keepNativeHost: Bool = false, keepCustomReader: Bool = false, keepCurrentItem: Bool = false, finalTeardown: Bool = false,
                       cacheCleanupReason: SessionCacheCleanupReason = .sourceChanged) {
+        clearVideoGainMix()
         // AE#560: a recording never outlives its session. This covers stop(), a new load() and
         // every reload, all of which pass through here before the demuxer goes away.
         endRecordingIfRunning(reason: .sessionEnded)

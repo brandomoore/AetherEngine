@@ -1566,6 +1566,17 @@ Values are clamped, and read back clamped. The default shapes nothing and leaves
 
 See [Audio shaping](formats.md#audio-shaping) for what each setting does to the signal.
 
+### Live video volume gain
+
+`supportsVideoVolumeGain` describes the current output. `setVideoVolumeGain(_:)`
+accepts a linear amplitude from 1 (original) to 4 and returns whether it could
+apply it. It neither reloads nor chooses a decoder. Reapply after an item or
+track change. A refused streaming format calls `onVideoVolumeGainUnavailable`.
+Software PCM, including the system-decoded spatial bed, keeps its speaker layout.
+On OS 27 a local remux with a known, consistent supported channel layout can use
+a streaming mix tap. Object bitstreams, unknown layouts and external playback
+are not converted to gain eligibility. This is independent of music normalization.
+
 ### Track loudness on audio-only sessions
 
 `LoadOptions.normalizationGainDB` applies a fixed gain in dB to an `audioOnly` session: the track's ReplayGain, or a server's measured normalization gain (Jellyfin's `NormalizationGain`). nil (the default) applies none. Video sessions ignore it.

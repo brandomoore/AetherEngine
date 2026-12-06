@@ -7,9 +7,8 @@ import os
 /// `MTAudioProcessingTap`, so `AudioAVPlayerHost` can lift a quiet track instead of stopping at
 /// `AVPlayer.volume`'s 1.0.
 ///
-/// This only works because the native audio-only host hands AVPlayer the source file itself: a
-/// progressive asset vends the `AVAssetTrack` an `AVAudioMix` binds to. An HLS-streamed asset does
-/// not (see `AetherEngine+AudioDelay.swift`), so the video paths cannot use it.
+/// Music binds to a track in a progressive asset. OS 27 also supports a tap on
+/// the whole streaming mix, with an explicit LPCM format, for video volume gain.
 ///
 /// The tap's C callbacks reach the processor through the tap storage. `Context` is retained by the
 /// tap and released in its finalize callback, and the host keeps its own reference to read the
@@ -28,6 +27,9 @@ final class NormalizationTap: @unchecked Sendable {
 
     final class Context: @unchecked Sendable {
         private let lock = OSAllocatedUnfairLock<State>(initialState: State())
+        let videoGain: VideoVolumeGain?
+        let videoChannels: Int?
+        let onVideoFormatFailure: (@Sendable () -> Void)?
 
         struct State {
             var gainDB: Double
@@ -39,7 +41,10 @@ final class NormalizationTap: @unchecked Sendable {
             init(gainDB: Double = 0) { self.gainDB = gainDB }
         }
 
-        init(gainDB: Double) {
+        init(gainDB: Double, videoChannels: Int?, onVideoFormatFailure: (@Sendable () -> Void)?) {
+            self.videoChannels = videoChannels
+            self.onVideoFormatFailure = onVideoFormatFailure
+            videoGain = videoChannels == nil ? nil : VideoVolumeGain()
             lock.withLock { $0.gainDB = gainDB }
         }
 
@@ -68,17 +73,17 @@ final class NormalizationTap: @unchecked Sendable {
             let channels = Int(format.mChannelsPerFrame)
             lock.withLock { state in
                 guard format.mFormatID == kAudioFormatLinearPCM, isFloat, format.mBitsPerChannel == 32,
-                      channels > 0 else {
+                      channels > 0, videoChannels == nil || videoChannels == channels else {
                     if let previous = state.processor?.statistics { state.carried = state.carried.merged(with: previous) }
                     state.processor = nil
                     state.preparation = .unsupported("format=\(format.mFormatID) flags=\(format.mFormatFlags) "
                                                      + "bits=\(format.mBitsPerChannel) ch=\(channels)")
+                    onVideoFormatFailure?()
                     return
                 }
                 if let previous = state.processor?.statistics { state.carried = state.carried.merged(with: previous) }
-                let processor = NormalizationGainProcessor(gainDB: state.gainDB, sampleRate: format.mSampleRate,
-                                                           channels: channels)
-                state.processor = processor
+                state.processor = videoGain == nil
+                    ? NormalizationGainProcessor(gainDB: state.gainDB, sampleRate: format.mSampleRate, channels: channels) : nil
                 state.interleaved = !nonInterleaved
                 state.preparation = .running(sampleRate: format.mSampleRate, channels: channels)
             }
@@ -94,14 +99,27 @@ final class NormalizationTap: @unchecked Sendable {
                 state.processor.map { ($0, state.interleaved) }
             } ?? nil
         }
+
+        fileprivate func renderVideo(_ gain: VideoVolumeGain, _ buffers: UnsafeMutablePointer<AudioBufferList>, frames: Int) {
+            guard let format = lock.withLockIfAvailable({ state -> (Double, Int, Bool)? in
+                guard case let .running(rate, width) = state.preparation else { return nil }
+                return (rate, width, state.interleaved)
+            }) ?? nil else { return }
+            NormalizationTap.render(channels: format.1, interleaved: format.2, bufferList: buffers, frames: frames,
+                                    packed: { gain.process($0, frames: $1, channels: format.1, rate: format.0) },
+                                    planar: { gain.process($0, frames: $1, rate: format.0) })
+        }
     }
 
     let context: Context
     let tap: MTAudioProcessingTap
 
     /// Builds the tap, or nil if MediaToolbox refuses one.
-    init?(gainDB: Double) {
-        let context = Context(gainDB: gainDB)
+    init?(gainDB: Double, videoFormat: CMAudioFormatDescription? = nil,
+          onVideoFormatFailure: (@Sendable () -> Void)? = nil) {
+        let context = Context(gainDB: gainDB, videoChannels: videoFormat.flatMap {
+            CMAudioFormatDescriptionGetStreamBasicDescription($0).map { Int($0.pointee.mChannelsPerFrame) }
+        }, onVideoFormatFailure: onVideoFormatFailure)
         var callbacks = MTAudioProcessingTapCallbacks(
             version: kMTAudioProcessingTapCallbacksVersion_0,
             clientInfo: Unmanaged.passRetained(context).toOpaque(),
@@ -125,13 +143,30 @@ final class NormalizationTap: @unchecked Sendable {
                 guard status == noErr else { return }
                 let context = Unmanaged<Context>.fromOpaque(MTAudioProcessingTapGetStorage(tap))
                     .takeUnretainedValue()
+                if let gain = context.videoGain {
+                    context.renderVideo(gain, bufferList, frames: Int(frameCountOut.pointee))
+                    return
+                }
                 guard let (processor, interleaved) = context.renderState() else { return }
-                NormalizationTap.render(processor: processor, interleaved: interleaved,
-                                        bufferList: bufferList, frames: Int(frameCountOut.pointee))
+                NormalizationTap.render(channels: processor.channels, interleaved: interleaved,
+                                        bufferList: bufferList, frames: Int(frameCountOut.pointee),
+                                        packed: { processor.process(interleaved: $0, frames: $1) },
+                                        planar: { processor.process(planes: $0, frames: $1) })
             })
         var tapOut: MTAudioProcessingTap?
-        let status = MTAudioProcessingTapCreate(kCFAllocatorDefault, &callbacks,
+        let status: OSStatus
+        #if compiler(>=6.4)
+        if #available(iOS 27, tvOS 27, macOS 27, visionOS 27, *), let videoFormat {
+            status = MTAudioProcessingTapCreateWithPreferredFormat(kCFAllocatorDefault, &callbacks,
+                kMTAudioProcessingTapCreationFlag_PreEffects, videoFormat, &tapOut)
+        } else {
+            status = MTAudioProcessingTapCreate(kCFAllocatorDefault, &callbacks,
                                                 kMTAudioProcessingTapCreationFlag_PreEffects, &tapOut)
+        }
+        #else
+        status = MTAudioProcessingTapCreate(kCFAllocatorDefault, &callbacks,
+                                            kMTAudioProcessingTapCreationFlag_PreEffects, &tapOut)
+        #endif
         guard status == noErr, let tapOut else {
             // The tap never took the context, so the retain above is ours to give back.
             Unmanaged<Context>.passUnretained(context).release()
@@ -142,24 +177,26 @@ final class NormalizationTap: @unchecked Sendable {
     }
 
     /// An audio mix that runs this tap on `track`.
-    func audioMix(for track: AVAssetTrack) -> AVAudioMix {
-        let parameters = AVMutableAudioMixInputParameters(track: track)
+    func audioMix(for track: AVAssetTrack?) -> AVAudioMix {
+        let parameters = track.map { AVMutableAudioMixInputParameters(track: $0) } ?? AVMutableAudioMixInputParameters()
         parameters.audioTapProcessor = tap
         let mix = AVMutableAudioMix()
         mix.inputParameters = [parameters]
         return mix
     }
 
-    private static func render(processor: NormalizationGainProcessor, interleaved: Bool,
-                               bufferList: UnsafeMutablePointer<AudioBufferList>, frames: Int) {
+    private static func render(channels: Int, interleaved: Bool,
+                               bufferList: UnsafeMutablePointer<AudioBufferList>, frames: Int,
+                               packed: (UnsafeMutablePointer<Float>, Int) -> Void,
+                               planar: (UnsafeBufferPointer<UnsafeMutablePointer<Float>>, Int) -> Void) {
         guard frames > 0 else { return }
         let buffers = UnsafeMutableAudioBufferListPointer(bufferList)
         if interleaved {
             guard buffers.count == 1, let data = buffers[0].mData else { return }
-            let available = Int(buffers[0].mDataByteSize) / (4 * processor.channels)
-            processor.process(interleaved: data.assumingMemoryBound(to: Float.self), frames: min(frames, available))
+            let available = Int(buffers[0].mDataByteSize) / (4 * channels)
+            packed(data.assumingMemoryBound(to: Float.self), min(frames, available))
         } else {
-            guard buffers.count == processor.channels else { return }
+            guard buffers.count == channels else { return }
             withUnsafeTemporaryAllocation(of: UnsafeMutablePointer<Float>.self, capacity: buffers.count) { planes in
                 var available = frames
                 for (index, buffer) in buffers.enumerated() {
@@ -167,7 +204,7 @@ final class NormalizationTap: @unchecked Sendable {
                     available = min(available, Int(buffer.mDataByteSize) / 4)
                     planes.initializeElement(at: index, to: data.assumingMemoryBound(to: Float.self))
                 }
-                processor.process(planes: UnsafeBufferPointer(planes), frames: available)
+                planar(UnsafeBufferPointer(planes), available)
             }
         }
     }

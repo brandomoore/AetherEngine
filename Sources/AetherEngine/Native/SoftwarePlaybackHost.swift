@@ -322,6 +322,10 @@ final class SoftwarePlaybackHost {
     /// Swapped per codec at load(): SoftwareVideoDecoder for AV1 and unsupported hardware formats, HardwareVideoDecoder for HEVC/VP9. Protocol keeps the demux loop codec-agnostic.
     private var videoDecoder: any VideoDecodingPipeline
     private var audioDecoder: (any SoftwareAudioProducing)?
+    var videoVolumeGain: VideoVolumeGain? {
+        if let decoder = audioDecoder as? AudioDecoder { return decoder.videoVolumeGain }
+        return (audioDecoder as? SoftwareEAC3AtmosDecoder)?.videoVolumeGain
+    }
     /// What the object renderer is doing on this host; nil unless TrueHD Atmos or DTS:X is rendered.
     var objectAudioActivity: ObjectAudioActivity? { audioDecoder?.objectAudioActivity }
     /// How this session's audio reaches the renderer (`SoftwareAtmosRoute`), for the logs and the tests.
