@@ -9,6 +9,7 @@
   extraction, and automatic runtime fallback to `SoftwareVideoDecoder` if lazy in-band initialization fails
   or detects an interlaced/unsupported SPS. Interlaced (#150), 3D MVC (#435), High 10 / 4:2:2 / 4:4:4, and
   inverse-telecine (#853) H.264 streams remain on `SoftwareVideoDecoder`.
+- **Limit upscaling to 720p sources.** Hosts can opt in to a 1280x720 ceiling for every scaler, including when a stream changes size.
 
 - **Keep upscaling running on first-generation Apple TV 4K.** The line-art and
   automatic scaler kernels no longer require nonuniform Metal threadgroups.

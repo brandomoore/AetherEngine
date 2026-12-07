@@ -49,16 +49,22 @@ struct UpscaleSizePolicy: Equatable, Sendable {
     var lowResolution: Bool
     var requested: UpscaleScaler
     var fullHD: Bool
+    var limitsTo720p: Bool
 
-    init(lowResolution: Bool, requested: UpscaleScaler, fullHD: Bool) {
+    init(lowResolution: Bool, requested: UpscaleScaler, fullHD: Bool, limitsTo720p: Bool = false) {
         self.lowResolution = lowResolution
         self.requested = requested
         self.fullHD = fullHD
+        self.limitsTo720p = limitsTo720p
     }
 
     init(_ options: LoadOptions) {
         self.init(lowResolution: options.upscalesLowResolutionVideo, requested: options.upscaleScaler,
-                  fullHD: options.upscalesFullHDVideo)
+                  fullHD: options.upscalesFullHDVideo, limitsTo720p: options.limitsUpscalingTo720p)
+    }
+
+    func exceedsLimit(width: Int, height: Int) -> Bool {
+        limitsTo720p && (width > 1280 || height > 720)
     }
 
     /// Line art where it is asked for and the size allows; else Lanczos for a 1080p source under
@@ -66,6 +72,7 @@ struct UpscaleSizePolicy: Equatable, Sendable {
     /// the requested scaler where `upscalesLowResolutionVideo` covers the size; else nil. An unknown size
     /// counts as covered, the geometry check refuses it.
     func scaler(width: Int, height: Int) -> UpscaleScaler? {
+        guard !exceedsLimit(width: width, height: height) else { return nil }
         let low = lowResolution && UpscaleRouteDecision.sizeAllowed(width: width, height: height, scaler: requested)
         if low, requested == .lineArt { return .lineArt }
         if fullHD, UpscaleRouteDecision.isFullHDClass(width: width, height: height) { return .lanczos }
@@ -102,6 +109,7 @@ enum UpscaleRouteDecision: Equatable {
         case largerThan1080p
         /// Only `upscalesFullHDVideo` is on, and the source is 1280x720 or smaller.
         case belowFullHD
+        case above720pLimit
         case displayNotLarger
         case wirelessAirPlayRoute
         case demuxedAudioLive
@@ -114,19 +122,22 @@ enum UpscaleRouteDecision: Equatable {
         display: CGSize, wirelessAirPlayRoute: Bool, demuxedAudioLive: Bool,
         mlScaleFactors: (Int, Int) -> [Float],
         scaler requested: UpscaleScaler = .automatic, isTenBit420: Bool = false, fullHD: Bool = false,
+        limitsTo720p: Bool = false,
         stageFailedEarlier: (UpscalePlan) -> Bool = { _ in false }
     ) -> UpscaleRouteDecision {
         guard preference || fullHD else { return .notTaken(.preferenceOff) }
         guard osSupportsStage else { return .notTaken(.unsupportedOS) }
         guard isSDR, !isDolbyVision else { return .notTaken(.hdrOrDolbyVision) }
-        let sized = UpscaleSizePolicy(lowResolution: preference, requested: requested, fullHD: fullHD)
-            .scaler(width: source.width, height: source.height)
+        let sizePolicy = UpscaleSizePolicy(lowResolution: preference, requested: requested, fullHD: fullHD,
+                                          limitsTo720p: limitsTo720p)
+        let sized = sizePolicy.scaler(width: source.width, height: source.height)
         switch sized ?? (preference ? requested : .lanczos) {
         case .automatic: guard isEightBit420 else { return .notTaken(.notEightBit420) }
         case .lineArt, .lanczos: guard isEightBit420 || isTenBit420 else { return .notTaken(.notFourTwoZero) }
         }
         guard source.width > 0, source.height > 0 else { return .notTaken(.geometryUnknown) }
         guard let scaler = sized else {
+            if sizePolicy.exceedsLimit(width: source.width, height: source.height) { return .notTaken(.above720pLimit) }
             return .notTaken(sizeRefusal(source, preference: preference, requested: requested, fullHD: fullHD))
         }
         guard let plan = makePlan(source: source, display: display, mlScaleFactors: mlScaleFactors, scaler: scaler),
@@ -336,6 +347,7 @@ extension UpscaleRouteDecision.Reason {
         case .notBelow1080p: return "source is not below 1080p"
         case .largerThan1080p: return "source is larger than 1920x1080"
         case .belowFullHD: return "source is 720p or smaller and upscalesLowResolutionVideo is off"
+        case .above720pLimit: return "source exceeds the host's 1280x720 upscaling limit"
         case .displayNotLarger: return "display is not larger than the source"
         case .wirelessAirPlayRoute: return "a wireless AirPlay receiver holds the audio route"
         case .demuxedAudioLive: return "live stream with demuxed audio"

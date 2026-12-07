@@ -63,6 +63,7 @@ extension AetherEngine {
                 display: display,
                 wirelessAirPlayRoute: wirelessAirPlayRoute, demuxedAudioLive: demuxedAudioLive,
                 mlScaleFactors: mlScaleFactors, scaler: scaler, isTenBit420: isTenBit420, fullHD: fullHD,
+                limitsTo720p: options.limitsUpscalingTo720p,
                 stageFailedEarlier: { UpscaleFailureMemory.contains($0, frameRate: frameRate) })
         }
         let decision = decide(options.upscaleScaler)
