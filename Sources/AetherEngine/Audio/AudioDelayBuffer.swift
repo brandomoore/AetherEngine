@@ -24,7 +24,10 @@ struct AudioDelayBuffer {
         byteCount = 0
     }
 
-    mutating func append(_ buffer: CMSampleBuffer, clock: Double) {
+    mutating func append(_ buffer: CMSampleBuffer, clock: Double, preserveQueuedPCM: Bool = false) {
+        // Four seconds of 192 kHz 7.1 Float32 alone exceeds the normal 16 MiB history.
+        // Allow headroom only for unplayed source, never for extra historical audio.
+        let pendingLimit = preserveQueuedPCM ? 4 * Self.maximumBytes : Self.maximumBytes
         guard let format = CMSampleBufferGetFormatDescription(buffer),
               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
               asbd.mFormatID == kAudioFormatLinearPCM,
@@ -40,7 +43,7 @@ struct AudioDelayBuffer {
         let bytes = CMBlockBufferGetDataLength(data)
         let end = start + Double(samples) / asbd.mSampleRate
         guard start.isFinite, end.isFinite, end > start, bytes > 0,
-              bytes <= Self.maximumBytes, samples <= bytes / Int(asbd.mBytesPerFrame) else {
+              bytes <= pendingLimit, samples <= bytes / Int(asbd.mBytesPerFrame) else {
             removeAll()
             return
         }
@@ -59,7 +62,8 @@ struct AudioDelayBuffer {
         let floor = max(historyFloor, end - Self.maximumDuration)
         var removed = 0
         while removed < entries.count,
-              entries[removed].end < floor || byteCount > Self.maximumBytes
+              entries[removed].end < floor || byteCount > pendingLimit
+                || (byteCount > Self.maximumBytes && entries[removed].end <= clock)
                 || entries.count - removed > Self.maximumEntries {
             byteCount -= entries[removed].bytes
             removed += 1

@@ -159,6 +159,12 @@ the public-API contract.
   Late native-HLS format updates retain the current policy, and an outgoing
   engine cannot clear a newer engine's display criteria.
 
+- **A file that runs its video far ahead of its audio plays on the software path (AE#1152).** A Matroska file
+  read 501 video packets between two audio packets, and the 256-packet cap held the read short of the next
+  audio. The clock crawled at a third of real time behind endless rebuffer pauses. On VOD the read now goes past
+  the cap while audio is short of its lead, up to 192 MB or 60 s of parked video, and only while the renderer
+  keeps taking it.
+
 - **Avoid an active-picture teardown crash on older runtimes.** Synchronous engine
   or native-analyzer destruction no longer enters the isolated-deinit
   back-deployment trampoline. A separate lifetime owner removes the notification
@@ -216,6 +222,57 @@ the public-API contract.
   the tune transport invalidates on failed loads, `stop()`, and background pipeline release.
   Closing companion audio leaves a shared key request running for video. Rejecting a software
   reload with an authored playback range closes its preopened demuxer once, off the main thread.
+
+## [7.78.0] - 2026-11-30
+
+### Added
+
+- **A remote HLS stream that starts mid-item plays on the item's timeline (`LoadOptions.timelineOrigin`).**
+  A server that restarts a remux at a resume point numbers it from zero, so AVPlayer, AVKit's Now Playing
+  and sidecar subtitles ran that many seconds early or late. With the origin set, the relay serves every
+  media playlist with `#EXT-X-GAP` entries in front, and everything reads item time. A seek before the
+  origin is reported on `timelineGapSeek` instead of performed. `aetherctl play --timeline-origin`.
+- **The state of a native subtitle select is published (AE#1141).** A select first fills the rendition and
+  then deselects and reselects, so AVKit's legible selection reads empty for up to seconds, which a host
+  following AVKit's menu could not tell from the viewer picking Off. `nativeSubtitleSelectionState` reads
+  `idle`, `preparing`, `selected` or `refused` (`NativeSubtitleSelectionState`), and
+  `emptySelectionMeansOff` holds the rule. A refused pick, empty at the playhead, was silent before.
+
+### Fixed
+
+- **Stopping the relay while it serves a request no longer crashes the app.** A fetch that started after
+  `HLSOriginRelay.stop()` created a task on the invalidated session, which raises an uncaught exception.
+  It now fails with a 502.
+- **AV1 shows a picture on the Apple TV 4K (4th generation) (AE#1144).** It is the first Apple TV with
+  hardware AV1, so AV1 took the native route, and there AVPlayer played the sound over a black picture,
+  with no error to fall back on. tvOS now keeps AV1 on dav1d, the route every earlier Apple TV takes,
+  Dolby Vision 10.1 included. `AetherEngine.usesHardwareAV1OnTVOS` (`@_spi(Diagnostics)`) lifts that for
+  a test on a later tvOS.
+- **A panel that refuses the HDR master pays for it once, not on every start (AE#1143).** After a display
+  switch, the startup readiness gate held the refusal, reloaded the master, tried the reduced master and
+  only then fell back, without recording what it had learned. Behind a cable that could not carry the HDR
+  link, the first HDR start took about 14 s and the next about 26 s. A refusal now skips the master reload (and the
+  reduced master too, unless it drops Dolby Vision the refused one carried), and the gate's media fallback latches the refusal like the reactive path, so later HDR titles go
+  media-direct until the next return from the background. The gate's reloads also stay on the loopback
+  address unless a receiver is involved; they went to the LAN address on every run.
+- **A `play()` during a load waits for the load (AE#1117).** It used to reach AVPlayer and write
+  `.playing` at once: on the harness 30 ms into the load, about 2 s before the first frame, so a host
+  spinner fell early and a mounted item could start ahead of the display switch. The press is now held
+  and only the end of the load acts on it. An autostarting load needs nothing from it; a paused mount
+  starts playing when `load()` returns. A `pause()` or a second `togglePlayPause()` withdraws it. On a
+  paused mount the press used to be lost: the state read `.playing` for a moment, then the session sat
+  paused.
+- **A sparse first subtitle track no longer parks the side readers at its first cue (AE#1142).** Both
+  subtitle side readers anchored their seek on the lowest routed track, and Matroska raises a seek target
+  to the anchor's first cue. On an MKV whose first track is a forced track starting at 900 s, the native
+  readers jumped there and every pick on an Apple TV ended `cues=0 exit=deadline`. The anchor is now a
+  track whose index reaches the target. Measured with aetherctl on the reporter's synthetic file, the
+  readers parked at `demuxPos=900.0s` with `totalCues=0` before. After, the pre-fill ends `exit=target` in
+  160 ms and the forward prefetch harvests 30 packets instead of 0.
+- **Subtitles off during a native pre-fill stays off (AE#1141).** `clearSubtitle()` while the rendition was
+  the display deselected the item, but a select still waiting on its pre-fill landed a second later and
+  turned the rendition back on with nothing feeding it. Measured with aetherctl (`nativerender@8,subsoff@8`):
+  `selected=English engineActive=nil` before, `selected=none` after.
 
 ## [7.77.0] - 2026-11-28
 

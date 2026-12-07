@@ -38,6 +38,10 @@ final class AudioOutput: @unchecked Sendable {
     private var presentationOffset: CMTime = .zero
     private let retainsAudioForLiveSync: Bool
     private var audioDelayBuffer = AudioDelayBuffer()
+    private var videoGain: VideoVolumeGain?
+    private var gainAmplitude: Float = 1
+    private var firstQueuedSourceTime: Double?
+    var appliedVideoGain: Float { lock.withLock { gainAmplitude } }
 
     /// One line per offset change, not per buffer. Reset by `setPresentationOffset`.
     private var loggedOffsetInEffect = false
@@ -53,9 +57,10 @@ final class AudioOutput: @unchecked Sendable {
     }
 
     init(outputLatency: @escaping @Sendable () -> Double = AudioOutput.sessionOutputLatency,
-         retainsAudioForLiveSync: Bool = false) {
+         retainsAudioForLiveSync: Bool = false, supportsVideoGain: Bool = false) {
         self.outputLatency = outputLatency
         self.retainsAudioForLiveSync = retainsAudioForLiveSync
+        videoGain = supportsVideoGain ? VideoVolumeGain() : nil
         renderer = AVSampleBufferAudioRenderer()
         synchronizer = AVSampleBufferRenderSynchronizer()
         synchronizer.addRenderer(renderer)
@@ -167,6 +172,7 @@ final class AudioOutput: @unchecked Sendable {
                 _automaticFlushCount += 1
                 let count = _automaticFlushCount
                 audioDelayBuffer.removeAll()
+                firstQueuedSourceTime = nil
                 renderer.flush()
                 lock.unlock()
                 EngineLog.emit(
@@ -351,19 +357,74 @@ final class AudioOutput: @unchecked Sendable {
               let replay = audioDelayBuffer.replay(
                 sourceTime: now - seconds,
                 shift: CMTimeSubtract(offset, RendererTimeline.cmTime(origin))
-              ) else { return false }
+              ), let delivered = prepareAudio(replay, gain: videoGain, amplitude: gainAmplitude) else { return false }
         renderer.flush()
         presentationOffset = offset
         loggedOffsetInEffect = false
-        for buffer in replay {
-            renderer.enqueue(buffer)
-            #if DEBUG
-            didEnqueueSampleBufferForTesting?(buffer)
-            #endif
-        }
+        for buffer in delivered { submit(buffer) }
         EngineLog.emit("[AudioOutput] audio delay applied without seeking: "
                        + String(format: "%+.0f ms", seconds * 1000), category: .swPlayback)
         return true
+    }
+
+    /// Replace the queued audio from the playhead, not just PCM decoded after the adjustment.
+    /// The existing video synchronizer, demux cursor, feed epoch and pause state stay untouched.
+    func setVideoGain(_ amplitude: Float) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard videoGain != nil, (1...4).contains(amplitude) else { return false }
+        if amplitude == gainAmplitude { return true }
+        let next = VideoVolumeGain(previous: gainAmplitude)
+        next.set(amplitude)
+        let now = currentTime.seconds - presentationOffset.seconds
+        let playedThrough = audioDelayBuffer.entries.last.map { now >= $0.end } ?? false
+        if firstQueuedSourceTime != nil && !playedThrough {
+            if let first = audioDelayBuffer.entries.first, let origin = timeline.origin,
+               now.isFinite, (now >= first.start || firstQueuedSourceTime == first.start || amplitude == 1),
+               let replay = audioDelayBuffer.replay(sourceTime: max(now, first.start),
+                   shift: CMTimeSubtract(presentationOffset, RendererTimeline.cmTime(origin))) {
+                let prepared = prepareAudio(replay, gain: next, amplitude: amplitude)
+                guard let delivered = prepared ?? (amplitude == 1 ? replay : nil) else {
+                    EngineLog.emit("[AudioOutput] Gain change refused: cannot prepare queued PCM", category: .swPlayback)
+                    return false
+                }
+                if now < first.start && firstQueuedSourceTime != first.start {
+                    EngineLog.emit("[AudioOutput] Restoring unity from first available PCM; queued prefix unavailable",
+                                   category: .swPlayback)
+                }
+                renderer.flush()
+                for buffer in delivered { submit(buffer) }
+            } else if amplitude == 1 {
+                // A shared-output transition must never keep playing amplified audio, even
+                // after a discontinuity or when the source queue could not be reconstructed.
+                EngineLog.emit("[AudioOutput] Restoring unity without queued PCM", category: .swPlayback)
+                renderer.flush()
+            } else {
+                EngineLog.emit("[AudioOutput] Gain change refused: queued PCM is not available", category: .swPlayback)
+                return false
+            }
+        }
+        videoGain = next
+        gainAmplitude = amplitude
+        return true
+    }
+
+    private func prepareAudio(_ replay: [CMSampleBuffer], gain: VideoVolumeGain?, amplitude: Float) -> [CMSampleBuffer]? {
+        guard let gain else { return replay }
+        var delivered = [CMSampleBuffer]()
+        delivered.reserveCapacity(replay.count)
+        for buffer in replay {
+            guard let rendered = gain.copyForOutput(buffer, amplitude: amplitude) else { return nil }
+            delivered.append(rendered)
+        }
+        return delivered
+    }
+
+    private func submit(_ buffer: CMSampleBuffer) {
+        renderer.enqueue(buffer)
+        #if DEBUG
+        didEnqueueSampleBufferForTesting?(buffer)
+        #endif
     }
 
     /// Enqueue a decoded audio CMSampleBuffer. Always enqueues (renderer buffers internally); gating on
@@ -385,8 +446,10 @@ final class AudioOutput: @unchecked Sendable {
             lock.unlock()
             return false
         }
-        if retainsAudioForLiveSync {
-            audioDelayBuffer.append(sampleBuffer, clock: currentTime.seconds - presentationOffset.seconds)
+        if retainsAudioForLiveSync || videoGain != nil {
+            if firstQueuedSourceTime == nil { firstQueuedSourceTime = sampleBuffer.presentationTimeStamp.seconds }
+            audioDelayBuffer.append(sampleBuffer, clock: currentTime.seconds - presentationOffset.seconds,
+                                    preserveQueuedPCM: videoGain != nil)
         }
         let offset = presentationOffset
         // AE#395: the lip-sync offset and the move onto the renderer axis are one retime, not two copies.
@@ -403,10 +466,17 @@ final class AudioOutput: @unchecked Sendable {
                 + String(format: "%+.0f ms", offset.seconds * 1000)
                 + String(format: " (sample at %.3fs delivered at %.3fs)", source, source + offset.seconds)
         }
-        renderer.enqueue(delivered)
+        if let videoGain {
+            if let rendered = videoGain.copyForOutput(delivered, amplitude: gainAmplitude) { submit(rendered) }
+            else {
+                EngineLog.emit("[AudioOutput] Gain unavailable; preserving the unmodified PCM", category: .swPlayback)
+                self.videoGain = VideoVolumeGain()
+                gainAmplitude = 1
+                submit(delivered)
+            }
+        } else { submit(delivered) }
         #if DEBUG
         afterRendererEnqueueForTesting?()
-        didEnqueueSampleBufferForTesting?(delivered)
         #endif
         lock.unlock()
         if let offsetLine { EngineLog.emit(offsetLine, category: .swPlayback) }
@@ -556,6 +626,7 @@ final class AudioOutput: @unchecked Sendable {
         _clockCommandRevision &+= 1
         _epoch &+= 1
         audioDelayBuffer.removeAll()
+        firstQueuedSourceTime = nil
         renderer.flush()
     }
 
@@ -579,6 +650,7 @@ final class AudioOutput: @unchecked Sendable {
         _clockCommandRevision &+= 1
         _epoch &+= 1
         audioDelayBuffer.removeAll()
+        firstQueuedSourceTime = nil
         playbackEnabled = false
         endPreroll()
         // Hosts discard the output after stop. An already-paused clock needs no time reset;

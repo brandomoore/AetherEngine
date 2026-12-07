@@ -224,8 +224,8 @@ final class SoftwareEAC3AtmosDecoder: SoftwareAudioProducing, @unchecked Sendabl
         let seconds = anchor + Double(producedFrames + Self.leadingFrameOffset) / Self.sampleRate
         producedFrames += Int64(frames)
         let count = frames * bytesPerFrame
-        return output.withUnsafeBytes {
-            AudioSampleBuffers.make(bytes: UnsafeRawBufferPointer(rebasing: $0.prefix(count)), seconds: seconds,
+        return output.withUnsafeBytes { raw in
+            AudioSampleBuffers.make(bytes: UnsafeRawBufferPointer(rebasing: raw.prefix(count)), seconds: seconds,
                                     formatDescription: bedFormat, sampleCount: frames, compressedPacket: false)
         }
     }
