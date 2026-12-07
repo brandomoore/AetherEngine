@@ -178,7 +178,7 @@ final class StreamingVideoGain: StreamingGainOutput {
     @concurrent
     static func copyBoosted(_ input: CMReadySampleBuffer<CMSampleBuffer.DynamicContent>,
                             format: CMAudioFormatDescription, gain: VideoVolumeGain, skip: Int) async
-        -> CMReadySampleBuffer<CMSampleBuffer.DynamicContent>? {
+        -> CMReadySampleBuffer<CMReadOnlyDataBlockBuffer>? {
         input.withUnsafeSampleBuffer { sample in
             guard let desc = sample.formatDescription,
                   let actual = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee,
@@ -198,9 +198,9 @@ final class StreamingVideoGain: StreamingGainOutput {
                       CMBlockBufferCopyDataBytes(data, atOffset: skip * Int(expected.mBytesPerFrame),
                                                  dataLength: values.count * 4, destination: first) == noErr else { return nil }
                 gain.process(first, frames: frames, channels: channels, rate: expected.mSampleRate)
-                return AudioSampleBuffers.make(bytes: UnsafeRawBufferPointer(values), seconds: seconds,
-                                               formatDescription: outputFormat, sampleCount: frames,
-                                               compressedPacket: false).map { .init(unsafeBuffer: $0) }
+                return .init(audioDataBuffer: CMReadOnlyDataBlockBuffer(Data(buffer: values)),
+                             formatDescription: outputFormat, sampleCount: frames,
+                             presentationTimeStamp: CMTime(seconds: seconds, preferredTimescale: Int32(expected.mSampleRate)))
             }
         }
     }
