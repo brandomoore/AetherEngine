@@ -25,6 +25,7 @@ final class StreamingVideoGain: StreamingGainOutput {
     private var amplitude: Float
     private var enqueuedAmplitude: Float?
     private var task: Task<Void, Never>?
+    private var jumpObserver: NSObjectProtocol?
     private var firstPTS: Double?
     private var queuedUntil: Double?
     private var lastRate: Float?
@@ -57,6 +58,10 @@ final class StreamingVideoGain: StreamingGainOutput {
         sync.delaysRateChangeUntilHasSufficientMediaData = false
         sync.addRenderer(renderer)
         item.add(output)
+        jumpObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.timeJumpedNotification,
+                                                             object: item, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.resetQueue() }
+        }
         task = Task { [weak self] in
             while !Task.isCancelled {
                 guard let delay = await self?.feed() else { return }
@@ -86,6 +91,7 @@ final class StreamingVideoGain: StreamingGainOutput {
         guard task != nil else { return }
         task?.cancel()
         task = nil
+        if let jumpObserver { NotificationCenter.default.removeObserver(jumpObserver); self.jumpObserver = nil }
         restoreNative()
         sync.rate = 0
         renderer.flush()
@@ -93,6 +99,20 @@ final class StreamingVideoGain: StreamingGainOutput {
     }
 
     isolated deinit { stop() }
+
+    private var queueGeneration = 0
+
+    private func resetQueue() {
+        let wasActive = nativeVolume != nil
+        restoreNative()
+        renderer.flush()
+        queueGeneration += 1
+        firstPTS = nil
+        queuedUntil = nil
+        lastRate = nil
+        enqueuedAmplitude = nil
+        if wasActive { changed() }
+    }
 
     private func feed() async -> Duration? {
         guard let player, player.currentItem === item, item.audioMix == nil, !player.isExternalPlaybackActive,
@@ -122,13 +142,7 @@ final class StreamingVideoGain: StreamingGainOutput {
         // A seek may move outside the queued range before the output delivers its
         // restart marker. Never leave pre-seek audio running across that jump.
         if let end = queuedUntil, now < end - 1 || now > end + 0.4 {
-            if appliedAmplitude != nil {
-                restoreNative()
-                renderer.flush()
-                firstPTS = nil
-                queuedUntil = nil
-                changed()
-            }
+            resetQueue()
         }
         if let first = firstPTS, let end = queuedUntil, appliedAmplitude == nil,
            renderer.status == .rendering, first <= now + 0.020, end > now {
@@ -141,15 +155,8 @@ final class StreamingVideoGain: StreamingGainOutput {
         if (queuedUntil ?? -.infinity) < now + 0.28, renderer.isReadyForMoreMediaData,
            let result = output.nextAvailableSampleBuffer() {
             if result.sequenceWasRestarted && !firstBuffer {
-                let wasActive = nativeVolume != nil
-                restoreNative()
-                renderer.flush()
-                firstPTS = nil
-                queuedUntil = nil
-                lastRate = nil
-                if wasActive { changed() }
+                resetQueue()
                 lastData = .now
-                return .zero
             }
             firstBuffer = false
             if result.sampleBuffer.sampleCount == 0 { return .milliseconds(5) }
@@ -163,12 +170,14 @@ final class StreamingVideoGain: StreamingGainOutput {
             let skip = min(sample.sampleCount, Int(max(0, (floor - start) * format.sampleRate).rounded()))
             guard skip < sample.sampleCount else { return .milliseconds(1) }
             let level = amplitude
+            let epoch = queueGeneration
             gain.set(level)
             guard let processed = await Self.copyBoosted(sample, format: format.formatDescription, gain: gain, skip: skip) else {
                 if !Task.isCancelled { failed("Decoded PCM does not match the requested speaker format") }
                 return nil
             }
             guard !Task.isCancelled else { return nil }
+            guard epoch == queueGeneration else { return .zero }
             processed.withUnsafeSampleBuffer { renderer.enqueue($0) }
             let old = appliedAmplitude
             enqueuedAmplitude = level
