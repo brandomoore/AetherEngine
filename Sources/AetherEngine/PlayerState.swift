@@ -939,6 +939,21 @@ public struct LoadOptions: Sendable, Equatable {
     /// AVPlayer's own policy for the join.
     public var liveJoinStartsImmediately: Bool = true
 
+    /// EXPERIMENTAL, opt-in: cuts live-join startup waits short on both `NativeAVPlayerHost` and
+    /// `SoftwarePlaybackHost`. Default `false` keeps every other host on today's join.
+    ///
+    /// On `NativeAVPlayerHost`, the AE#440 hold witness polls every 0.03 s
+    /// (`NativeAVPlayerHost.liveFastJoinWitnessInterval`, instead of 0.25 s) and calls
+    /// `playImmediately(atRate:)` the moment the item is ready and 0.8 s
+    /// (`NativeAVPlayerHost.liveFastJoinMinimumBufferAhead`, instead of 1.5 s) is buffered ahead of
+    /// the playhead while AVPlayer is still in its stall-avoidance wait.
+    ///
+    /// On `SoftwarePlaybackHost`, it shortens the pre-keyframe audio alignment drop wait to 0.45 s
+    /// (`SoftwareLiveJoinPolicy.directLiveFastJoinAlignmentWaitSeconds`, instead of 3 s) and
+    /// bypasses the cushion-only DVR ring when `liveEdgeCushionSeconds` is set without
+    /// `dvrWindowSeconds`. Ignored for VOD.
+    public var liveFastJoin: Bool = false
+
     /// Join a live HLS ingest at the oldest segment its playlist lists instead of near the live edge.
     /// Default `false` (AE#1090).
     ///
@@ -1439,6 +1454,7 @@ public struct LoadOptions: Sendable, Equatable {
         liveStartupSingleSegmentMinimumSeconds: Double? = nil,
         liveEdgeCushionSeconds: Double? = nil,
         liveJoinStartsImmediately: Bool = true,
+        liveFastJoin: Bool = false,
         liveJoinsAtPlaylistStart: Bool = false,
         clampsLiveResumeToWindow: Bool = true,
         nativeRemoteHLS: Bool = false,
@@ -1521,6 +1537,7 @@ public struct LoadOptions: Sendable, Equatable {
         self.liveStartupSingleSegmentMinimumSeconds = liveStartupSingleSegmentMinimumSeconds
         self.liveEdgeCushionSeconds = liveEdgeCushionSeconds
         self.liveJoinStartsImmediately = liveJoinStartsImmediately
+        self.liveFastJoin = liveFastJoin
         self.liveJoinsAtPlaylistStart = liveJoinsAtPlaylistStart
         self.clampsLiveResumeToWindow = clampsLiveResumeToWindow
         self.nativeRemoteHLS = nativeRemoteHLS
