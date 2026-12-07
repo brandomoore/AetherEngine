@@ -659,7 +659,11 @@ public final class AetherEngine: ObservableObject {
     @Published public private(set) var metadata: MediaMetadata?
     /// Active audio stream index (matches TrackInfo.id), or nil when no audio is wired. Updated synchronously
     /// on `selectAudioTrack` reload so the picker reflects the actual muxed track.
-    @Published public internal(set) var activeAudioTrackIndex: Int?
+    @Published public internal(set) var activeAudioTrackIndex: Int? {
+        didSet {
+            if let surroundGainTrackID, activeAudioTrackIndex != surroundGainTrackID { clearVideoGainMix() }
+        }
+    }
     @Published public internal(set) var videoFormat: VideoFormat = .sdr
 
     /// Source video format before panel clamping. Differs from `videoFormat` when the panel can't present the
@@ -8470,6 +8474,8 @@ public final class AetherEngine: ObservableObject {
     weak var refusedVideoGainItem: AVPlayerItem?
     weak var videoGainItem: AVPlayerItem?
     var videoGainTap: NormalizationTap?
+    var surroundGainTrackID: Int?
+    var videoGainInstallation: UUID?
     /// Item currently loaded into `currentAVPlayer` (#260). Published separately because items are swapped in
     /// place (`replaceCurrentItem`, on every audio-track reload and episode autoplay) without the player itself
     /// changing, so a host holding the item or its timebase gets no signal from `currentAVPlayer` alone.

@@ -5,13 +5,35 @@ extension AetherEngine {
     public var supportsVideoVolumeGain: Bool {
         guard isSessionReady, playbackBackend != .audio else { return false }
         if softwareHost?.videoVolumeGain != nil { return true }
+        return canMixVideoAudio && Self.videoMixLayout(audioTracks) != nil
+    }
+
+    /// Only an explicit viewer choice may replace native object playback with channel PCM.
+    public var supportsSurroundVideoVolumeGain: Bool {
+        canMixVideoAudio && audioDelivery == .streamCopy && surroundGainTrack != nil
+    }
+
+    private var surroundGainTrack: TrackInfo? {
+        guard let track = audioTracks.first(where: { $0.id == activeAudioTrackIndex }),
+              track.codec == "eac3", track.isAtmos, track.sampleRate > 0,
+              (track.channels == 6 && ["5.1", "5.1(side)"].contains(track.channelLayout ?? "")
+                || track.channels == 8 && track.channelLayout == "7.1") else { return nil }
+        return track
+    }
+
+    public var isUsingSurroundVideoVolumeGain: Bool {
+        guard surroundGainTrackID != nil, let item = videoGainItem else { return false }
+        return item === currentAVPlayerItem && ownsVideoGainMix(item)
+    }
+
+    private var canMixVideoAudio: Bool {
         #if compiler(>=6.4)
         guard #available(iOS 27, tvOS 27, macOS 27, visionOS 27, *),
+              isSessionReady, playbackBackend != .audio,
               videoRoute == .loopback, audioDelivery == .streamCopy || audioDelivery == .bridged,
               let player = currentAVPlayer, !externalPlaybackHoldsThePicture,
               let item = player.currentItem, item === currentAVPlayerItem, item !== refusedVideoGainItem,
-              item.audioMix == nil || item === videoGainItem && ownsVideoGainMix(item),
-              Self.videoMixLayout(audioTracks) != nil else { return false }
+              item.audioMix == nil || item === videoGainItem && ownsVideoGainMix(item) else { return false }
         if case .unsupported = videoGainTap?.context.preparation { return false }
         return true
         #else
@@ -42,21 +64,39 @@ extension AetherEngine {
             return true
         }
         guard supportsVideoVolumeGain, let item = currentAVPlayerItem else {
-            clearVideoGainMix()
+            if amplitude == 1 { clearVideoGainMix() }
             return false
         }
+        guard let track = audioTracks.first, let layout = Self.videoMixLayout(audioTracks) else { return false }
+        return setStreamingGain(amplitude, on: item, track: track, layout: layout, surround: false)
+    }
+
+    /// At unity remove the mix itself so Apple can render the original spatial presentation again.
+    @discardableResult public func setSurroundVideoVolumeGain(_ amplitude: Float) -> Bool {
+        guard (1...4).contains(amplitude), supportsSurroundVideoVolumeGain,
+              let item = currentAVPlayerItem, let track = surroundGainTrack else { return false }
+        if amplitude == 1 {
+            clearVideoGainMix()
+            return true
+        }
+        return setStreamingGain(amplitude, on: item, track: track,
+                                layout: audioChannelLayoutTag(for: Int32(track.channels)), surround: true)
+    }
+
+    private func setStreamingGain(_ amplitude: Float, on item: AVPlayerItem, track: TrackInfo,
+                                  layout: AudioChannelLayoutTag, surround: Bool) -> Bool {
         if item !== videoGainItem { clearVideoGainMix() }
         if let stage = videoGainTap?.context.videoGain {
             stage.set(amplitude)
             return true
         }
         guard amplitude != 1 else { return true }
-        guard let layout = Self.videoMixLayout(audioTracks), let track = audioTracks.first,
-              let channelLayout = AVAudioChannelLayout(layoutTag: layout) else { return false }
+        guard let channelLayout = AVAudioChannelLayout(layoutTag: layout) else { return false }
         let format = AVAudioFormat(standardFormatWithSampleRate: Double(track.sampleRate), channelLayout: channelLayout)
+        let installation = UUID()
         guard let tap = NormalizationTap(gainDB: 0, videoFormat: format.formatDescription, onVideoFormatFailure: { [weak self, weak item] in
             Task { @MainActor in
-                guard let self, let item, self.videoGainItem === item else { return }
+                guard let self, let item, self.videoGainItem === item, self.videoGainInstallation == installation else { return }
                 self.refuseVideoGain(on: item)
             }
         }),
@@ -66,6 +106,8 @@ extension AetherEngine {
         }
 
         stage.set(amplitude)
+        surroundGainTrackID = surround ? track.id : nil
+        videoGainInstallation = installation
         videoGainTap = tap
         videoGainItem = item
         item.audioMix = tap.audioMix(for: nil)
@@ -89,5 +131,7 @@ extension AetherEngine {
         if let item = videoGainItem, ownsVideoGainMix(item) { item.audioMix = nil }
         videoGainItem = nil
         videoGainTap = nil
+        surroundGainTrackID = nil
+        videoGainInstallation = nil
     }
 }
