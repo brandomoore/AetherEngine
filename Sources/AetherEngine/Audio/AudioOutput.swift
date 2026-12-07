@@ -376,20 +376,32 @@ final class AudioOutput: @unchecked Sendable {
         if amplitude == gainAmplitude { return true }
         let next = VideoVolumeGain(previous: gainAmplitude)
         next.set(amplitude)
-        if let first = audioDelayBuffer.entries.first, let last = audioDelayBuffer.entries.last,
-           let origin = timeline.origin {
-            let now = currentTime.seconds - presentationOffset.seconds
-            if now < last.end {
-                // Before preroll starts it is safe to replay the first entry only if nothing was evicted.
-                guard now >= first.start || firstQueuedSourceTime == first.start,
-                      let replay = audioDelayBuffer.replay(sourceTime: max(now, first.start),
-                          shift: CMTimeSubtract(presentationOffset, RendererTimeline.cmTime(origin))),
-                      let delivered = prepareAudio(replay, gain: next, amplitude: amplitude) else {
-                    EngineLog.emit("[AudioOutput] Gain change refused: queued PCM is not available", category: .swPlayback)
+        let now = currentTime.seconds - presentationOffset.seconds
+        let playedThrough = audioDelayBuffer.entries.last.map { now >= $0.end } ?? false
+        if firstQueuedSourceTime != nil && !playedThrough {
+            if let first = audioDelayBuffer.entries.first, let origin = timeline.origin,
+               now.isFinite, (now >= first.start || firstQueuedSourceTime == first.start || amplitude == 1),
+               let replay = audioDelayBuffer.replay(sourceTime: max(now, first.start),
+                   shift: CMTimeSubtract(presentationOffset, RendererTimeline.cmTime(origin))) {
+                let prepared = prepareAudio(replay, gain: next, amplitude: amplitude)
+                guard let delivered = prepared ?? (amplitude == 1 ? replay : nil) else {
+                    EngineLog.emit("[AudioOutput] Gain change refused: cannot prepare queued PCM", category: .swPlayback)
                     return false
+                }
+                if now < first.start && firstQueuedSourceTime != first.start {
+                    EngineLog.emit("[AudioOutput] Restoring unity from first available PCM; queued prefix unavailable",
+                                   category: .swPlayback)
                 }
                 renderer.flush()
                 for buffer in delivered { submit(buffer) }
+            } else if amplitude == 1 {
+                // A shared-output transition must never keep playing amplified audio, even
+                // after a discontinuity or when the source queue could not be reconstructed.
+                EngineLog.emit("[AudioOutput] Restoring unity without queued PCM", category: .swPlayback)
+                renderer.flush()
+            } else {
+                EngineLog.emit("[AudioOutput] Gain change refused: queued PCM is not available", category: .swPlayback)
+                return false
             }
         }
         videoGain = next
@@ -436,7 +448,8 @@ final class AudioOutput: @unchecked Sendable {
         }
         if retainsAudioForLiveSync || videoGain != nil {
             if firstQueuedSourceTime == nil { firstQueuedSourceTime = sampleBuffer.presentationTimeStamp.seconds }
-            audioDelayBuffer.append(sampleBuffer, clock: currentTime.seconds - presentationOffset.seconds)
+            audioDelayBuffer.append(sampleBuffer, clock: currentTime.seconds - presentationOffset.seconds,
+                                    preserveQueuedPCM: videoGain != nil)
         }
         let offset = presentationOffset
         // AE#395: the lip-sync offset and the move onto the renderer axis are one retime, not two copies.

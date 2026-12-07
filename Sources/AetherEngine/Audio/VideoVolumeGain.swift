@@ -25,7 +25,9 @@ final class VideoVolumeGain: @unchecked Sendable {
         let channels = Int(asbd.mChannelsPerFrame), frames = CMSampleBufferGetNumSamples(input)
         let length = CMBlockBufferGetDataLength(data)
         guard float || packed, channels > 0, frames > 0,
+              asbd.mSampleRate.isFinite, (1...768_000).contains(asbd.mSampleRate),
               Int(asbd.mBytesPerFrame) == channels * (float ? 4 : 3),
+              length.isMultiple(of: Int(asbd.mBytesPerFrame)),
               length / Int(asbd.mBytesPerFrame) == frames else { return nil }
         var storage: CMBlockBuffer?
         guard CMBlockBufferCreateContiguous(allocator: kCFAllocatorDefault, sourceBuffer: data,
