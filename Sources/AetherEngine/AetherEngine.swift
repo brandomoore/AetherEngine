@@ -8471,9 +8471,10 @@ public final class AetherEngine: ObservableObject {
     var atmosOutputActivator: AtmosOutputActivator?
 
     public var onVideoVolumeGainUnavailable: (@MainActor () -> Void)?
+    public var onStreamingVideoGainChanged: (@MainActor () -> Void)?
     weak var refusedVideoGainItem: AVPlayerItem?
     weak var videoGainItem: AVPlayerItem?
-    var videoGainTap: NormalizationTap?
+    var streamingGain: (any StreamingGainOutput)?
     var surroundGainTrackID: Int?
     var videoGainInstallation: UUID?
     /// Item currently loaded into `currentAVPlayer` (#260). Published separately because items are swapped in
@@ -8767,6 +8768,7 @@ public final class AetherEngine: ObservableObject {
     }
 
     private func handleExternalPlaybackChange(active: Bool) {
+        if active, streamingGain != nil { clearVideoGainMix(); onVideoVolumeGainUnavailable?() }
         // The AVPlayer-output FEL route draws the picture in a layer of this device; a screen that takes
         // the picture does not show it. Hand the picture back to AVPlayer (the 8.1 base layer) first, so
         // the reload or item swap below starts from a player that renders its own frames again.

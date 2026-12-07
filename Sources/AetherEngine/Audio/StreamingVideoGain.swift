@@ -1,0 +1,208 @@
+import AVFoundation
+
+@MainActor
+protocol StreamingGainOutput: AnyObject {
+    var appliedAmplitude: Float? { get }
+    func set(_ amplitude: Float)
+    func stop()
+}
+
+#if compiler(>=6.4)
+/// AVPlayer keeps the picture and the master clock. Preroll decoded audio alongside
+/// native playback before attaching an audio-only output that takes over rendering.
+@available(iOS 27, tvOS 27, macOS 27, visionOS 27, *)
+@MainActor
+final class StreamingVideoGain: StreamingGainOutput {
+    private let item: AVPlayerItem
+    private weak var player: AVPlayer?
+    private let format: AVAudioFormat
+    private let config = AVPlayerItemSampleBufferOutputAudioConfiguration()
+    private var output: AVPlayerItemSampleBufferOutput
+    private let renderer = AVSampleBufferAudioRenderer()
+    private let sync = AVSampleBufferRenderSynchronizer()
+    private let gain = VideoVolumeGain()
+    private var amplitude: Float
+    private var enqueuedAmplitude: Float?
+    private var task: Task<Void, Never>?
+    private var firstPTS: Double?
+    private var queuedUntil: Double?
+    private var lastRate: Float?
+    private var firstBuffer = true
+    private var lastData = ContinuousClock.now
+    private let changed: @MainActor () -> Void
+    private let failed: @MainActor (String) -> Void
+
+    var appliedAmplitude: Float? { output.suppressesPlayerRendering ? enqueuedAmplitude : nil }
+
+    init?(player: AVPlayer, item: AVPlayerItem, sampleRate: Double, layout: AudioChannelLayoutTag,
+          amplitude: Float, changed: @escaping @MainActor () -> Void, failed: @escaping @MainActor (String) -> Void) {
+        guard let channels = AVAudioChannelLayout(layoutTag: layout) else { return nil }
+        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate,
+                                   interleaved: true, channelLayout: channels)
+        self.format = format
+        self.player = player
+        self.item = item
+        self.changed = changed
+        self.failed = failed
+        self.amplitude = amplitude
+        gain.set(amplitude)
+        config.requestedAudioFormat = format.formatDescription
+        output = AVPlayerItemSampleBufferOutput(configuration: config)
+        renderer.isMuted = true
+        renderer.allowedAudioSpatializationFormats = .multichannel
+        AudioRatePolicy.apply(to: renderer)
+        sync.delaysRateChangeUntilHasSufficientMediaData = false
+        sync.addRenderer(renderer)
+        item.add(output)
+        task = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let delay = await self?.feed() else { return }
+                try? await Task.sleep(for: delay)
+            }
+        }
+    }
+
+    func set(_ amplitude: Float) {
+        self.amplitude = amplitude
+    }
+
+    func stop() {
+        task?.cancel()
+        task = nil
+        renderer.isMuted = true
+        sync.rate = 0
+        renderer.flush()
+        if item.outputs.contains(output) { item.remove(output) }
+    }
+
+    isolated deinit { stop() }
+
+    private func replaceOutput(suppressNative: Bool) {
+        let next = AVPlayerItemSampleBufferOutput(configuration: config)
+        next.suppressesPlayerRendering = suppressNative
+        item.add(next)
+        item.remove(output)
+        output = next
+        firstBuffer = true
+    }
+
+    private func feed() async -> Duration? {
+        guard let player, player.currentItem === item, item.audioMix == nil, !player.isExternalPlaybackActive,
+              item.status != .failed, renderer.status != .failed, item.outputs.contains(output) else {
+            failed("Playback route or renderer changed")
+            return nil
+        }
+        guard let base = item.timebase else {
+            failed("No item timebase")
+            return nil
+        }
+        let time = CMTimebaseGetTime(base)
+        let now = time.seconds
+        let rate = Float(CMTimebaseGetEffectiveRate(base))
+        guard now.isFinite, now >= 0, rate.isFinite, rate >= 0 else {
+            failed("Unsupported playback clock")
+            return nil
+        }
+        let drift = abs(sync.currentTime().seconds - now)
+        if rate != lastRate || drift > 0.040 {
+            sync.setRate(rate, time: time)
+            lastRate = rate
+        }
+        renderer.volume = player.volume
+        renderer.isMuted = appliedAmplitude == nil || player.isMuted
+
+        // A seek may move outside the queued range before the output delivers its
+        // restart marker. Never leave pre-seek audio running across that jump.
+        if let end = queuedUntil, now < end - 1 || now > end + 0.4 {
+            if appliedAmplitude != nil {
+                failed("Playback left the buffered audio range")
+                return nil
+            }
+        }
+        if let first = firstPTS, let end = queuedUntil, appliedAmplitude == nil,
+           renderer.status == .rendering, first <= now + 0.020, end > now {
+            replaceOutput(suppressNative: true)
+            renderer.isMuted = player.isMuted
+            changed()
+        }
+        if (queuedUntil ?? -.infinity) < now + 0.28, renderer.isReadyForMoreMediaData,
+           let result = output.nextAvailableSampleBuffer() {
+            if result.sequenceWasRestarted && !firstBuffer {
+                renderer.isMuted = true
+                renderer.flush()
+                firstPTS = nil
+                queuedUntil = nil
+                lastRate = nil
+                if appliedAmplitude != nil { replaceOutput(suppressNative: false); changed() }
+                lastData = .now
+                return .zero
+            }
+            firstBuffer = false
+            if result.sampleBuffer.sampleCount == 0 { return .milliseconds(5) }
+            let sample = result.sampleBuffer
+            let start = sample.withUnsafeSampleBuffer { $0.outputPresentationTimeStamp.seconds }
+            guard start.isFinite else { failed("Invalid audio timestamp"); return nil }
+            let end = start + Double(sample.sampleCount) / format.sampleRate
+            // The replacement output may begin in the preroll we already enqueued.
+            let floor = max(now, queuedUntil ?? -.infinity)
+            guard end > floor else { return .milliseconds(1) }
+            let skip = min(sample.sampleCount, Int(max(0, (floor - start) * format.sampleRate).rounded()))
+            guard skip < sample.sampleCount else { return .milliseconds(1) }
+            let level = amplitude
+            gain.set(level)
+            guard let processed = await Self.copyBoosted(sample, format: format.formatDescription, gain: gain, skip: skip) else {
+                if !Task.isCancelled { failed("Decoded PCM does not match the requested speaker format") }
+                return nil
+            }
+            guard !Task.isCancelled else { return nil }
+            processed.withUnsafeSampleBuffer { renderer.enqueue($0) }
+            let old = appliedAmplitude
+            enqueuedAmplitude = level
+            if old != appliedAmplitude { changed() }
+            if firstPTS == nil { firstPTS = start + Double(skip) / format.sampleRate }
+            queuedUntil = end
+            lastData = .now
+            return .zero
+        }
+        if rate == 0 { lastData = .now }
+        if ContinuousClock.now - lastData > .seconds(3) {
+            failed("No playable decoded audio")
+            return nil
+        }
+        return .milliseconds(rate == 0 ? 80 : 15)
+    }
+
+    /// Never mutate the decoder's shared storage. Preserve any supplied speaker
+    /// layout; when AVFoundation supplies only the requested ASBD, use the
+    /// corresponding standard AudioUnit mono/stereo/5.1/7.1 layout.
+    @concurrent
+    static func copyBoosted(_ input: CMReadySampleBuffer<CMSampleBuffer.DynamicContent>,
+                            format: CMAudioFormatDescription, gain: VideoVolumeGain, skip: Int) async
+        -> CMReadySampleBuffer<CMSampleBuffer.DynamicContent>? {
+        input.withUnsafeSampleBuffer { sample in
+            guard let desc = sample.formatDescription,
+                  let actual = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee,
+                  let expected = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
+                  actual.mFormatID == expected.mFormatID, actual.mFormatFlags == expected.mFormatFlags,
+                  actual.mSampleRate == expected.mSampleRate, actual.mChannelsPerFrame == expected.mChannelsPerFrame,
+                  actual.mBytesPerFrame == expected.mBytesPerFrame, actual.mBitsPerChannel == 32,
+                  let data = sample.dataBuffer, skip >= 0, skip < sample.numSamples,
+                  sample.numSamples <= Int(expected.mSampleRate),
+                  data.dataLength == sample.numSamples * Int(expected.mBytesPerFrame) else { return nil }
+            let frames = sample.numSamples - skip, channels = Int(expected.mChannelsPerFrame)
+            let outputFormat = CMAudioFormatDescriptionGetChannelLayout(desc, sizeOut: nil) == nil ? format : desc
+            let seconds = sample.outputPresentationTimeStamp.seconds + Double(skip) / expected.mSampleRate
+            var samples = [Float](repeating: 0, count: frames * channels)
+            return samples.withUnsafeMutableBufferPointer { values in
+                guard let first = values.baseAddress,
+                      CMBlockBufferCopyDataBytes(data, atOffset: skip * Int(expected.mBytesPerFrame),
+                                                 dataLength: values.count * 4, destination: first) == noErr else { return nil }
+                gain.process(first, frames: frames, channels: channels, rate: expected.mSampleRate)
+                return AudioSampleBuffers.make(bytes: UnsafeRawBufferPointer(values), seconds: seconds,
+                                               formatDescription: outputFormat, sampleCount: frames,
+                                               compressedPacket: false).map { .init(unsafeBuffer: $0) }
+            }
+        }
+    }
+}
+#endif

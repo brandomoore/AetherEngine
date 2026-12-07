@@ -21,10 +21,8 @@ extension AetherEngine {
         return track
     }
 
-    public var isUsingSurroundVideoVolumeGain: Bool {
-        guard surroundGainTrackID != nil, let item = videoGainItem else { return false }
-        return item === currentAVPlayerItem && ownsVideoGainMix(item)
-    }
+    public var appliedStreamingVideoGain: Float? { streamingGain?.appliedAmplitude }
+    public var hasStreamingVideoGainOutput: Bool { streamingGain != nil }
 
     private var canMixVideoAudio: Bool {
         #if compiler(>=6.4)
@@ -33,15 +31,14 @@ extension AetherEngine {
               videoRoute == .loopback, audioDelivery == .streamCopy || audioDelivery == .bridged,
               let player = currentAVPlayer, !externalPlaybackHoldsThePicture,
               let item = player.currentItem, item === currentAVPlayerItem, item !== refusedVideoGainItem,
-              item.audioMix == nil || item === videoGainItem && ownsVideoGainMix(item) else { return false }
-        if case .unsupported = videoGainTap?.context.preparation { return false }
+              item.audioMix == nil else { return false }
         return true
         #else
         return false
         #endif
     }
 
-    // A track-mix tap requests a specific layout. Never make an object stream,
+    // Decoded streaming output requests a specific layout. Never make an object stream,
     // an unknown alternate, or a different speaker bed negotiate a new layout for gain.
     nonisolated static func videoMixLayout(_ tracks: [TrackInfo]) -> AudioChannelLayoutTag? {
         guard let first = tracks.first, first.sampleRate > 0,
@@ -63,10 +60,8 @@ extension AetherEngine {
             stage.set(amplitude)
             return true
         }
-        guard supportsVideoVolumeGain, let item = currentAVPlayerItem else {
-            if amplitude == 1 { clearVideoGainMix() }
-            return false
-        }
+        if amplitude == 1 { clearVideoGainMix(); return true }
+        guard supportsVideoVolumeGain, let item = currentAVPlayerItem else { return false }
         guard let track = audioTracks.first, let layout = Self.videoMixLayout(audioTracks) else { return false }
         return setStreamingGain(amplitude, on: item, track: track, layout: layout, surround: false)
     }
@@ -86,51 +81,46 @@ extension AetherEngine {
     private func setStreamingGain(_ amplitude: Float, on item: AVPlayerItem, track: TrackInfo,
                                   layout: AudioChannelLayoutTag, surround: Bool) -> Bool {
         if item !== videoGainItem { clearVideoGainMix() }
-        if let stage = videoGainTap?.context.videoGain {
-            stage.set(amplitude)
+        if let streamingGain {
+            streamingGain.set(amplitude)
             return true
         }
         guard amplitude != 1 else { return true }
-        guard let channelLayout = AVAudioChannelLayout(layoutTag: layout) else { return false }
-        let format = AVAudioFormat(standardFormatWithSampleRate: Double(track.sampleRate), channelLayout: channelLayout)
-        let installation = UUID()
-        guard let tap = NormalizationTap(gainDB: 0, videoFormat: format.formatDescription, onVideoFormatFailure: { [weak self, weak item] in
-            Task { @MainActor in
-                guard let self, let item, self.videoGainItem === item, self.videoGainInstallation == installation else { return }
-                self.refuseVideoGain(on: item)
-            }
-        }),
-              let stage = tap.context.videoGain else {
-            refuseVideoGain(on: item)
+        #if compiler(>=6.4)
+        guard #available(iOS 27, tvOS 27, macOS 27, visionOS 27, *), let player = currentAVPlayer else { return false }
+        let id = UUID()
+        guard let output = StreamingVideoGain(player: player, item: item, sampleRate: Double(track.sampleRate),
+                                              layout: layout, amplitude: amplitude, changed: { [weak self] in
+            guard let self, self.videoGainInstallation == id else { return }
+            self.onStreamingVideoGainChanged?()
+        }, failed: { [weak self, weak item] reason in
+            guard let self, let item, self.videoGainInstallation == id else { return }
+            self.refuseVideoGain(on: item, reason: reason)
+        }) else {
+            refuseVideoGain(on: item, reason: "Unsupported audio format")
             return false
         }
-
-        stage.set(amplitude)
         surroundGainTrackID = surround ? track.id : nil
-        videoGainInstallation = installation
-        videoGainTap = tap
+        videoGainInstallation = id
         videoGainItem = item
-        item.audioMix = tap.audioMix(for: nil)
+        streamingGain = output
         return true
+        #else
+        return false
+        #endif
     }
 
-    private func refuseVideoGain(on item: AVPlayerItem) {
+    private func refuseVideoGain(on item: AVPlayerItem, reason: String) {
         refusedVideoGainItem = item
         clearVideoGainMix()
-        EngineLog.emit("[VideoGain] Streaming output refused the gain tap; leaving audio unchanged", category: .engine)
+        EngineLog.emit("[VideoGain] Restoring native audio: \(reason)", category: .engine)
         onVideoVolumeGainUnavailable?()
     }
 
-    private func ownsVideoGainMix(_ item: AVPlayerItem) -> Bool {
-        guard let tap = videoGainTap?.tap, let params = item.audioMix?.inputParameters,
-              params.count == 1 else { return false }
-        return params[0].audioTapProcessor === tap
-    }
-
     func clearVideoGainMix() {
-        if let item = videoGainItem, ownsVideoGainMix(item) { item.audioMix = nil }
+        streamingGain?.stop()
+        streamingGain = nil
         videoGainItem = nil
-        videoGainTap = nil
         surroundGainTrackID = nil
         videoGainInstallation = nil
     }
