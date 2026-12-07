@@ -31,6 +31,7 @@ final class StreamingVideoGain: StreamingGainOutput {
     private var lastRate: Float?
     private var firstBuffer = true
     private var lastData = ContinuousClock.now
+    private var waitingForClockSince: ContinuousClock.Instant?
     private let changed: @MainActor () -> Void
     private let failed: @MainActor (String) -> Void
 
@@ -120,16 +121,18 @@ final class StreamingVideoGain: StreamingGainOutput {
             failed("Playback route or renderer changed")
             return nil
         }
-        guard let base = item.timebase else {
-            failed("No item timebase")
-            return nil
-        }
+        guard let base = item.timebase else { return waitForClock() }
         let time = CMTimebaseGetTime(base)
         let now = time.seconds
         let rate = Float(CMTimebaseGetEffectiveRate(base))
-        guard now.isFinite, now >= 0, rate.isFinite, rate >= 0 else {
+        guard now.isFinite, now >= 0 else { return waitForClock() }
+        guard rate.isFinite, rate >= 0 else {
             failed("Unsupported playback clock")
             return nil
+        }
+        if waitingForClockSince != nil {
+            waitingForClockSince = nil
+            lastData = .now
         }
         let drift = abs(sync.currentTime().seconds - now)
         if rate != lastRate || drift > 0.040 {
@@ -193,6 +196,21 @@ final class StreamingVideoGain: StreamingGainOutput {
             return nil
         }
         return .milliseconds(rate == 0 ? 80 : 15)
+    }
+
+    // A ready live item can still have an unanchored timebase during preroll.
+    // Keep native audio in charge until its item clock is usable.
+    private func waitForClock() -> Duration? {
+        if let since = waitingForClockSince {
+            if ContinuousClock.now - since >= .seconds(3) {
+                failed("No playable item clock")
+                return nil
+            }
+        } else {
+            waitingForClockSince = .now
+            resetQueue()
+        }
+        return .milliseconds(20)
     }
 
     /// Never mutate the decoder's shared storage. Preserve any supplied speaker
