@@ -57,7 +57,6 @@ final class AudioDecoder: @unchecked Sendable {
 
     /// AE#923. Set before `open`; a change mid-session arrives as a new decoder or a re-anchor.
     var shaping = AudioShaping()
-    var videoVolumeGain: VideoVolumeGain?
     private var shapingStage: AudioShapingStage?
 
     /// Sodalite#242: the track's loudness correction in dB, nil for none. Can change mid-session; the
@@ -490,11 +489,6 @@ final class AudioDecoder: @unchecked Sendable {
         }
         #endif
         guard convertedSamples > 0 else { return }
-        if let gain = videoVolumeGain {
-            tempBuffer.withMemoryRebound(to: Float.self, capacity: Int(convertedSamples) * Int(mixChannels)) {
-                gain.process($0, frames: Int(convertedSamples), channels: Int(mixChannels), rate: Double(sampleRate))
-            }
-        }
         if let processor = normalizationProcessor() {
             tempBuffer.withMemoryRebound(to: Float.self, capacity: Int(convertedSamples) * Int(mixChannels)) {
                 processor.process(interleaved: $0, frames: Int(convertedSamples))

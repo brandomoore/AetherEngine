@@ -26,7 +26,6 @@ extension SoftwarePlaybackHost {
         let shapes = audioShaping.isActive(forSourceChannels: par.pointee.ch_layout.nb_channels)
         func pcm() throws -> (producer: any SoftwareAudioProducing, route: SoftwareAtmosRoute) {
             let decoder = AudioDecoder()
-            decoder.videoVolumeGain = VideoVolumeGain()
             decoder.shaping = audioShaping
             try decoder.open(stream: stream)
             return (decoder, .pcm)

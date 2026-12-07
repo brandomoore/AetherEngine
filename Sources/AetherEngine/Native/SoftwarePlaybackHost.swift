@@ -322,10 +322,8 @@ final class SoftwarePlaybackHost {
     /// Swapped per codec at load(): SoftwareVideoDecoder for AV1 and unsupported hardware formats, HardwareVideoDecoder for HEVC/VP9. Protocol keeps the demux loop codec-agnostic.
     private var videoDecoder: any VideoDecodingPipeline
     private var audioDecoder: (any SoftwareAudioProducing)?
-    var videoVolumeGain: VideoVolumeGain? {
-        if let decoder = audioDecoder as? AudioDecoder { return decoder.videoVolumeGain }
-        return (audioDecoder as? SoftwareEAC3AtmosDecoder)?.videoVolumeGain
-    }
+    private var producesGainPCM: Bool { audioDecoder is AudioDecoder || audioDecoder is SoftwareEAC3AtmosDecoder }
+    var videoGainOutput: AudioOutput? { producesGainPCM ? audioOutput : nil }
     /// What the object renderer is doing on this host; nil unless TrueHD Atmos or DTS:X is rendered.
     var objectAudioActivity: ObjectAudioActivity? { audioDecoder?.objectAudioActivity }
     /// How this session's audio reaches the renderer (`SoftwareAtmosRoute`), for the logs and the tests.
@@ -1810,7 +1808,7 @@ final class SoftwarePlaybackHost {
         subtitleHeaderEventSink?(dem.subtitleTrackInfos())
 
         // AudioOutput owns the AVSampleBufferRenderSynchronizer (master clock). Created unconditionally: video-only previously got no clock (frozen frame, currentTime=0). Layer attached in play() after the engine hangs it in the view hierarchy (attaching free-floating fails FigVideoQueueRemote -12080 on tvOS 26+).
-        let audioOutput = AudioOutput(retainsAudioForLiveSync: !isLive)
+        let audioOutput = AudioOutput(retainsAudioForLiveSync: !isLive, supportsVideoGain: producesGainPCM)
         self.audioOutput = audioOutput
         renderer.setTimeline(audioOutput.timeline)   // AE#395
         self.audioOutput?.volume = volume

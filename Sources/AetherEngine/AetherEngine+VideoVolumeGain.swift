@@ -4,7 +4,7 @@ extension AetherEngine {
     /// A gain stage on the current output, never a reason to change the delivery route.
     public var supportsVideoVolumeGain: Bool {
         guard isSessionReady, playbackBackend != .audio else { return false }
-        if softwareHost?.videoVolumeGain != nil { return true }
+        if softwareHost?.videoGainOutput != nil { return true }
         return canMixVideoAudio && Self.videoMixLayout(audioTracks) != nil
     }
 
@@ -22,6 +22,7 @@ extension AetherEngine {
     }
 
     public var appliedStreamingVideoGain: Float? { streamingGain?.appliedAmplitude }
+    public var appliedSoftwareVideoGain: Float? { softwareHost?.videoGainOutput?.appliedVideoGain }
     public var hasStreamingVideoGainOutput: Bool { streamingGain != nil }
 
     private var canMixVideoAudio: Bool {
@@ -56,9 +57,8 @@ extension AetherEngine {
     /// Linear amplitude: 1 means original samples; 4 means +300%. No seek or item reload.
     @discardableResult public func setVideoVolumeGain(_ amplitude: Float) -> Bool {
         guard (1...4).contains(amplitude) else { return false }
-        if let stage = softwareHost?.videoVolumeGain {
-            stage.set(amplitude)
-            return true
+        if let output = softwareHost?.videoGainOutput {
+            return output.setVideoGain(amplitude)
         }
         if amplitude == 1 { clearVideoGainMix(); return true }
         guard supportsVideoVolumeGain, let item = currentAVPlayerItem else { return false }

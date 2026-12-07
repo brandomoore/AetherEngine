@@ -1,12 +1,58 @@
 import Foundation
+import AVFoundation
 import os
 
 /// A live fader for video PCM. Unlike music normalization this must not introduce
 /// lookahead latency when enabled, or keep limiting the original signal at unity.
 final class VideoVolumeGain: @unchecked Sendable {
     private let target = OSAllocatedUnfairLock(initialState: Float(1))
-    private var previous: Float = 1
+    private var previous: Float
     private var envelope: Float = 1
+
+    init(previous: Float = 1) { self.previous = previous }
+
+    /// Software output retains source PCM for queue replacements. Never modify a shared block,
+    /// including one that a trimmed replay buffer still references.
+    func copyForOutput(_ input: CMSampleBuffer, amplitude: Float) -> CMSampleBuffer? {
+        if amplitude == 1, previous == 1 { return input }
+        guard let format = CMSampleBufferGetFormatDescription(input),
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
+              asbd.mFormatID == kAudioFormatLinearPCM,
+              asbd.mFormatFlags & (kAudioFormatFlagIsNonInterleaved | kAudioFormatFlagIsBigEndian) == 0,
+              let data = input.dataBuffer else { return nil }
+        let float = asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0 && asbd.mBitsPerChannel == 32
+        let packed = asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger != 0 && asbd.mBitsPerChannel == 24
+        let channels = Int(asbd.mChannelsPerFrame), frames = CMSampleBufferGetNumSamples(input)
+        let length = CMBlockBufferGetDataLength(data)
+        guard float || packed, channels > 0, frames > 0,
+              Int(asbd.mBytesPerFrame) == channels * (float ? 4 : 3),
+              length / Int(asbd.mBytesPerFrame) == frames else { return nil }
+        var storage: CMBlockBuffer?
+        guard CMBlockBufferCreateContiguous(allocator: kCFAllocatorDefault, sourceBuffer: data,
+              blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0,
+              dataLength: length, flags: kCMBlockBufferAlwaysCopyDataFlag, blockBufferOut: &storage) == noErr,
+              let storage else { return nil }
+        var address: UnsafeMutablePointer<Int8>?
+        var result: CMSampleBuffer?
+        guard CMBlockBufferGetDataPointer(storage, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: nil,
+                                          dataPointerOut: &address) == noErr, let address,
+              CMAudioSampleBufferCreateReadyWithPacketDescriptions(allocator: kCFAllocatorDefault,
+                  dataBuffer: storage, formatDescription: format, sampleCount: frames,
+                  presentationTimeStamp: input.presentationTimeStamp, packetDescriptions: nil,
+                  sampleBufferOut: &result) == noErr, let result else { return nil }
+        if let attachments = CMCopyDictionaryOfAttachments(allocator: kCFAllocatorDefault, target: input,
+                                                           attachmentMode: kCMAttachmentMode_ShouldPropagate) {
+            CMSetAttachments(result, attachments: attachments, attachmentMode: kCMAttachmentMode_ShouldPropagate)
+        }
+        if float {
+            process(UnsafeMutableRawPointer(address).assumingMemoryBound(to: Float.self),
+                    frames: frames, channels: channels, rate: asbd.mSampleRate)
+        } else {
+            processPacked24(UnsafeMutableRawPointer(address).assumingMemoryBound(to: UInt8.self),
+                            frames: frames, channels: channels, rate: asbd.mSampleRate)
+        }
+        return result
+    }
 
     func set(_ amplitude: Float) {
         target.withLock { $0 = amplitude }
