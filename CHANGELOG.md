@@ -3,6 +3,13 @@
 ## [Unreleased]
 
 - **Faster live joins (`LoadOptions.liveFastJoin`), off-MainActor teardown, dynamic ringless software live buffers, and escalating rebuffer cushion.** Opt-in `LoadOptions.liveFastJoin` tightens `NativeAVPlayerHost`'s hold-witness poll (`0.03 s`) and start floor (`0.8 s`), shortens `SoftwarePlaybackHost`'s pre-keyframe audio alignment drop wait to `0.45 s`, and bypasses the cushion-only DVR ring when `liveEdgeCushionSeconds` is set without `dvrWindowSeconds`; software teardown silences audio immediately and finishes `AudioOutput.stop()` off the main actor. `DirectLiveAudioReadAhead` increases its compressed forward reservoir to 16 s / 24 MiB (16 MiB parked video headroom) so burst deliveries accumulate cushion instead of stalling at 4 s, and mid-stream underruns step the resume target progressively (`2 -> 4 -> 6 -> 8 s`) with matching read-gate headroom to eliminate periodic rebuffering on long-running streams.
+- **VideoToolbox hardware decode for progressive 8-bit 4:2:0 H.264 on `SoftwarePlaybackHost`.** Annex-B
+  (MPEG-TS) and AVCC H.264 streams on the software host now decode in hardware through `HardwareVideoDecoder`,
+  with keyed multi-SPS/PPS tracking, mid-stream PAR/colorimetry refresh, A53 (`GA94`) SEI closed-caption
+  extraction, and automatic runtime fallback to `SoftwareVideoDecoder` if lazy in-band initialization fails
+  or detects an interlaced/unsupported SPS. Interlaced (#150), 3D MVC (#435), High 10 / 4:2:2 / 4:4:4, and
+  inverse-telecine (#853) H.264 streams remain on `SoftwareVideoDecoder`.
+
 - **Keep upscaling running on first-generation Apple TV 4K.** The line-art and
   automatic scaler kernels no longer require nonuniform Metal threadgroups.
 - **Fix a crash sampling the active picture during software playback.** The
