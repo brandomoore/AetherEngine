@@ -119,6 +119,19 @@ struct LanczosUpscaleRouteTests {
         #expect(policy(fullHD: true).scaler(width: 1280, height: 720) == nil)
     }
 
+    @Test func cappedSizePolicySurvivesSizeChangesAndPlanReuse() throws {
+        let fullHDPlan = try #require(decide().plan)
+        for scaler in [UpscaleScaler.automatic, .lineArt] {
+            let capped = UpscaleSizePolicy(LoadOptions(upscalesLowResolutionVideo: true, upscaleScaler: scaler,
+                                                      upscalesFullHDVideo: true, limitsUpscalingTo720p: true))
+            for (w, h) in [(1282, 720), (1280, 722), (1920, 800), (1920, 1080)] {
+                #expect(capped.scaler(width: w, height: h) == nil)
+            }
+            #expect(capped.scaler(width: 1280, height: 720) == scaler)
+            #expect(!capped.covers(fullHDPlan))
+        }
+    }
+
     /// A plan whose one axis would shrink is not taken: the Lanczos stage only scales up.
     @Test func aPlanThatShrinksAnAxisIsNotTaken() {
         #expect(decide(source: geo(1920, 1080, 2, 3), display: CGSize(width: 2560, height: 1440))

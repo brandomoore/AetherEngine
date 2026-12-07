@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **Limit upscaling to 720p sources.** Hosts can opt in to a 1280x720 ceiling for every scaler, including when a stream changes size.
+
 - **Keep upscaling running on first-generation Apple TV 4K.** The line-art and
   automatic scaler kernels no longer require nonuniform Metal threadgroups.
 - **Fix a crash sampling the active picture during software playback.** The

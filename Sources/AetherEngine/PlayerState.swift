@@ -688,6 +688,10 @@ public struct LoadOptions: Sendable, Equatable {
     /// Default false. A tuning field like `upscalesLowResolutionVideo`.
     public var upscalesFullHDVideo: Bool = false
 
+    /// Limit every enabled scaler to source pictures no wider than 1280 and no taller than 720.
+    /// Applies to the initial route and later decoded size changes. Does not limit display output.
+    public var limitsUpscalingTo720p: Bool = false
+
     /// Opt in to picture processing for HDR10 titles brighter than the display (#957). nil (the default)
     /// is off.
     ///
@@ -1439,6 +1443,7 @@ public struct LoadOptions: Sendable, Equatable {
         upscalesLowResolutionVideo: Bool = false,
         upscaleScaler: UpscaleScaler = .automatic,
         upscalesFullHDVideo: Bool = false,
+        limitsUpscalingTo720p: Bool = false,
         videoProcessing: VideoProcessingOptions? = nil,
         matchContentEnabled: Bool = true,
         panelIsInHDRMode: Bool = false,
@@ -1522,6 +1527,7 @@ public struct LoadOptions: Sendable, Equatable {
         self.upscalesLowResolutionVideo = upscalesLowResolutionVideo
         self.upscaleScaler = upscaleScaler
         self.upscalesFullHDVideo = upscalesFullHDVideo
+        self.limitsUpscalingTo720p = limitsUpscalingTo720p
         self.videoProcessing = videoProcessing
         self.matchContentEnabled = matchContentEnabled
         self.panelIsInHDRMode = panelIsInHDRMode

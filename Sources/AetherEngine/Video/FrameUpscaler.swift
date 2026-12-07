@@ -494,12 +494,12 @@ final class FrameUpscaler: @unchecked Sendable {
 
     private func rebuild(for input: CVPixelBuffer, width: Int, height: Int) -> Bool {
         // The options decide the scaler for the new size, unless an overrun already moved the stage down.
-        if let sizePolicy, !fellBack {
+        if let sizePolicy {
             guard let next = sizePolicy.scaler(width: width, height: height) else {
                 notePassThrough("no upscale option takes \(width)x\(height)")
                 return false
             }
-            scaler = next
+            if !fellBack { scaler = next }
         }
         guard UpscaleRouteDecision.sizeAllowed(width: width, height: height, scaler: scaler) else {
             notePassThrough("\(width)x\(height) is " + (scaler == .automatic ? "not below 1080p" : "larger than 1920x1080"))
