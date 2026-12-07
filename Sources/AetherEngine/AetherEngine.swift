@@ -9190,10 +9190,11 @@ public final class AetherEngine: ObservableObject {
     /// Playback volume (0.0-1.0). Routes to the active host only; writing all hosts changed subsequent music
     /// sessions. Remembered by `desiredVolume` so a pre-session write (e.g. app-init restore) isn't a no-op.
     public var volume: Float {
-        get { activeTransportHost?.volume ?? desiredVolume ?? 1.0 }
+        get { streamingGain?.nativeVolume ?? activeTransportHost?.volume ?? desiredVolume ?? 1.0 }
         set {
             desiredVolume = newValue
-            activeTransportHost?.volume = newValue
+            if let streamingGain { streamingGain.setVolume(newValue) }
+            else { activeTransportHost?.volume = newValue }
         }
     }
 

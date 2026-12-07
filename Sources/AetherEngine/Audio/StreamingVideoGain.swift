@@ -3,21 +3,22 @@ import AVFoundation
 @MainActor
 protocol StreamingGainOutput: AnyObject {
     var appliedAmplitude: Float? { get }
+    var nativeVolume: Float? { get }
+    func setVolume(_ volume: Float)
     func set(_ amplitude: Float)
     func stop()
 }
 
 #if compiler(>=6.4)
 /// AVPlayer keeps the picture and the master clock. Preroll decoded audio alongside
-/// native playback before attaching an audio-only output that takes over rendering.
+/// native playback before silencing just the native player's audio.
 @available(iOS 27, tvOS 27, macOS 27, visionOS 27, *)
 @MainActor
 final class StreamingVideoGain: StreamingGainOutput {
     private let item: AVPlayerItem
     private weak var player: AVPlayer?
     private let format: AVAudioFormat
-    private let config = AVPlayerItemSampleBufferOutputAudioConfiguration()
-    private var output: AVPlayerItemSampleBufferOutput
+    private let output: AVPlayerItemSampleBufferOutput
     private let renderer = AVSampleBufferAudioRenderer()
     private let sync = AVSampleBufferRenderSynchronizer()
     private let gain = VideoVolumeGain()
@@ -32,7 +33,8 @@ final class StreamingVideoGain: StreamingGainOutput {
     private let changed: @MainActor () -> Void
     private let failed: @MainActor (String) -> Void
 
-    var appliedAmplitude: Float? { output.suppressesPlayerRendering ? enqueuedAmplitude : nil }
+    private(set) var nativeVolume: Float?
+    var appliedAmplitude: Float? { nativeVolume == nil ? nil : enqueuedAmplitude }
 
     init?(player: AVPlayer, item: AVPlayerItem, sampleRate: Double, layout: AudioChannelLayoutTag,
           amplitude: Float, changed: @escaping @MainActor () -> Void, failed: @escaping @MainActor (String) -> Void) {
@@ -46,6 +48,7 @@ final class StreamingVideoGain: StreamingGainOutput {
         self.failed = failed
         self.amplitude = amplitude
         gain.set(amplitude)
+        let config = AVPlayerItemSampleBufferOutputAudioConfiguration()
         config.requestedAudioFormat = format.formatDescription
         output = AVPlayerItemSampleBufferOutput(configuration: config)
         renderer.isMuted = true
@@ -66,25 +69,30 @@ final class StreamingVideoGain: StreamingGainOutput {
         self.amplitude = amplitude
     }
 
+    func setVolume(_ volume: Float) {
+        if nativeVolume != nil { nativeVolume = volume; renderer.volume = volume }
+        else { player?.volume = volume }
+    }
+
+    private func restoreNative() {
+        renderer.isMuted = true
+        if let nativeVolume {
+            player?.volume = nativeVolume
+            self.nativeVolume = nil
+        }
+    }
+
     func stop() {
+        guard task != nil else { return }
         task?.cancel()
         task = nil
-        renderer.isMuted = true
+        restoreNative()
         sync.rate = 0
         renderer.flush()
         if item.outputs.contains(output) { item.remove(output) }
     }
 
     isolated deinit { stop() }
-
-    private func replaceOutput(suppressNative: Bool) {
-        let next = AVPlayerItemSampleBufferOutput(configuration: config)
-        next.suppressesPlayerRendering = suppressNative
-        item.add(next)
-        item.remove(output)
-        output = next
-        firstBuffer = true
-    }
 
     private func feed() async -> Duration? {
         guard let player, player.currentItem === item, item.audioMix == nil, !player.isExternalPlaybackActive,
@@ -108,32 +116,38 @@ final class StreamingVideoGain: StreamingGainOutput {
             sync.setRate(rate, time: time)
             lastRate = rate
         }
-        renderer.volume = player.volume
-        renderer.isMuted = appliedAmplitude == nil || player.isMuted
+        let muted = nativeVolume == nil || player.isMuted
+        if renderer.isMuted != muted { renderer.isMuted = muted }
 
         // A seek may move outside the queued range before the output delivers its
         // restart marker. Never leave pre-seek audio running across that jump.
         if let end = queuedUntil, now < end - 1 || now > end + 0.4 {
             if appliedAmplitude != nil {
-                failed("Playback left the buffered audio range")
-                return nil
+                restoreNative()
+                renderer.flush()
+                firstPTS = nil
+                queuedUntil = nil
+                changed()
             }
         }
         if let first = firstPTS, let end = queuedUntil, appliedAmplitude == nil,
            renderer.status == .rendering, first <= now + 0.020, end > now {
-            replaceOutput(suppressNative: true)
+            nativeVolume = player.volume
+            renderer.volume = player.volume
+            player.volume = 0
             renderer.isMuted = player.isMuted
             changed()
         }
         if (queuedUntil ?? -.infinity) < now + 0.28, renderer.isReadyForMoreMediaData,
            let result = output.nextAvailableSampleBuffer() {
             if result.sequenceWasRestarted && !firstBuffer {
-                renderer.isMuted = true
+                let wasActive = nativeVolume != nil
+                restoreNative()
                 renderer.flush()
                 firstPTS = nil
                 queuedUntil = nil
                 lastRate = nil
-                if appliedAmplitude != nil { replaceOutput(suppressNative: false); changed() }
+                if wasActive { changed() }
                 lastData = .now
                 return .zero
             }
@@ -143,7 +157,7 @@ final class StreamingVideoGain: StreamingGainOutput {
             let start = sample.withUnsafeSampleBuffer { $0.outputPresentationTimeStamp.seconds }
             guard start.isFinite else { failed("Invalid audio timestamp"); return nil }
             let end = start + Double(sample.sampleCount) / format.sampleRate
-            // The replacement output may begin in the preroll we already enqueued.
+            // Drop expired or overlapping frames without replaying earlier audio.
             let floor = max(now, queuedUntil ?? -.infinity)
             guard end > floor else { return .milliseconds(1) }
             let skip = min(sample.sampleCount, Int(max(0, (floor - start) * format.sampleRate).rounded()))
