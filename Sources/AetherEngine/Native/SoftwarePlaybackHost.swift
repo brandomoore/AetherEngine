@@ -519,7 +519,7 @@ final class SoftwarePlaybackHost {
     /// Same construction path for the live decoder and controlled-source contract fixtures.
     @discardableResult
     func prepareLiveDVR(windowSeconds window: Double, retention: SoftwareDVRRetentionOptions? = nil,
-                        requestedBytes: Int? = nil) -> PacketRingBuffer? {
+                        requestedBytes: Int? = nil, awaitingPromotion: Bool = false) -> PacketRingBuffer? {
         let base = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
             .appendingPathComponent("aether-segments", isDirectory: true)
         let scratch = base.appendingPathComponent("dvr-\(UUID().uuidString)", isDirectory: true)
@@ -533,7 +533,7 @@ final class SoftwarePlaybackHost {
             }
             let budget = claim.bytes
             let ring = try PacketRingBuffer(windowSeconds: window, scratch: scratch,
-                                            byteBudget: budget, retention: retention)
+                                            byteBudget: budget, retention: retention, awaitingPromotion: awaitingPromotion)
             claim.track { [weak ring] in ring?.diskBytes ?? 0 }
             retentionClaims.append(claim)
             dvrRing = ring
@@ -552,6 +552,7 @@ final class SoftwarePlaybackHost {
         return ring.setLimits(limits, availableBytes: availableBytes)
     }
     var liveDVRBytes: Int? { dvrRing?.retainedBytes }
+    func promoteLiveDVR() -> Bool { dvrRing?.promotePlaybackCushion() == true }
 
     // MARK: - AE#1100 live audio switch in place
 
@@ -646,8 +647,8 @@ final class SoftwarePlaybackHost {
 
     var liveDVRWindowSeconds: Double? { dvrRingHoldsCushionOnly ? nil : dvrRing?.retainedWindowSeconds }
     var liveDVRResidentFloor: Double? {
-        guard !dvrRingHoldsCushionOnly else { return nil }
-        return internalDVRResidentFloor
+        guard !dvrRingHoldsCushionOnly, let pts = dvrRing?.oldestRewindKeyframePts else { return nil }
+        return liveSessionSeconds(forSource: pts)
     }
 
     /// AE#560: the live recording sink, read on the demux thread for every source packet.
@@ -1500,6 +1501,9 @@ final class SoftwarePlaybackHost {
         if isLive, let window = dvrWindowSeconds {
             _ = prepareLiveDVR(windowSeconds: window, retention: dvrRetention,
                                requestedBytes: liveDVRByteBudget)
+        } else if isLive, liveFastJoin, let window = dvrRetention?.promotionWindowSeconds {
+            _ = prepareLiveDVR(windowSeconds: window, retention: dvrRetention,
+                               requestedBytes: liveDVRByteBudget, awaitingPromotion: true)
         } else if isLive, !liveFastJoin, let cushion = LiveEdgePolicy.edgeCushion(liveEdgeCushionSeconds) {
             // The plain live feeder plays packets as the demuxer reads them, so there is nothing to
             // play behind. A ring as deep as the loopback's cushion window gives the join one, unless
@@ -3445,11 +3449,17 @@ final class SoftwarePlaybackHost {
             }
             // Where the live join starts, once the connect burst has landed (see the policy). Nil
             // while it is still landing; the feeder asks again a moment later.
+            let fastRingJoin = liveFastJoin && liveHoldback.deliveryUnitSeconds == nil && liveHoldback.edgeCushionSeconds == nil
             let liveJoinPlacement: @Sendable () -> SoftwareLiveJoinPolicy.Decision? = { [weak self] in
                 guard let self else { return .fromStart }
                 self.liveEdgeLock.lock()
                 defer { self.liveEdgeLock.unlock() }
                 guard self.sessionStartPts.isFinite, self.newestSourcePts.isFinite else { return nil }
+                if fastRingJoin, ring.firstKeyframeSeq() != nil {
+                    let lead = self.liveHoldback.joinLeadSeconds
+                    return self.newestSourcePts - self.sessionStartPts >= lead + SoftwareLiveJoinPolicy.minimumSkipSeconds
+                        ? .place(targetPts: self.newestSourcePts - lead) : .fromStart
+                }
                 return self.liveJoinPolicy.observe(firstPts: self.sessionStartPts,
                                                    newestPts: self.newestSourcePts,
                                                    at: ProcessInfo.processInfo.systemUptime,
@@ -3519,6 +3529,7 @@ final class SoftwarePlaybackHost {
                     advanceCursor: advanceCursor,
                     recoverCursor: recoverCursor,
                     liveJoinPlacement: liveJoinPlacement,
+                    fastRingJoin: fastRingJoin,
                     liveHoldback: liveHoldback,
                     newestSourcePts: newestSourcePts,
                     placeCursor: placeCursor,
@@ -3824,6 +3835,7 @@ final class SoftwarePlaybackHost {
         advanceCursor: @Sendable (Int) -> Void,
         recoverCursor: @Sendable (Int) -> Void,
         liveJoinPlacement: @Sendable () -> SoftwareLiveJoinPolicy.Decision? = { .fromStart },
+        fastRingJoin: Bool = false,
         liveHoldback: @Sendable () -> SoftwareLiveHoldback = { .continuous },
         newestSourcePts: @Sendable () -> Double = { .nan },
         placeCursor: @Sendable (Int, UInt64) -> Bool = { _, _ in false },
@@ -4077,8 +4089,10 @@ final class SoftwarePlaybackHost {
                 }
                 if !liveJoinPending {
                     liveJoinAlignSince = ProcessInfo.processInfo.systemUptime
-                    liveJoinAlignLead = SoftwareLiveJoinPolicy.alignmentLead(
+                    liveJoinAlignLead = fastRingJoin ? nil : SoftwareLiveJoinPolicy.alignmentLead(
                         cursorPts: ring.pts(atSeq: readCursor()), newestPts: newestSourcePts())
+                    // A connect burst may still be arriving behind the first picture.
+                    if fastRingJoin { resumePlacement = SoftwareLiveJoinPolicy() }
                 }
             }
             if let since = liveJoinAlignSince {

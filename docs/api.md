@@ -1786,6 +1786,16 @@ Hosts can supply other positive limits. Ordinary subtitle selection behaves as b
 
 `setSoftwareLiveDVRLimits(_:availableCapacityBytes:)` is the same lease for the software live spool.
 
+On a direct continuous live stream, `liveFastJoin` can start the DVR feeder at a buffered
+keyframe without waiting for the connect burst to finish. Explicit edge cushions and
+segmented delivery retain their normal placement. For a preview that may expand, set
+`SoftwareDVRRetentionOptions.promotionWindowSeconds` with a positive playback cushion,
+enable `liveFastJoin`, and leave `dvrWindowSeconds` nil. The software host retains only
+its byte- and time-bounded playback cushion and offers no rewind. On expansion call
+`promoteSoftwareLiveDVR()`: true means the existing source and decoders continue and the
+first *subsequent* keyframe starts the available history. Other routes, unprepared
+previews and repeat promotions return false. Stop or reload to release the DVR.
+
 - Expiry withdraws the seekable history and prunes at the next append. So while no packets arrive, the disk space is not freed at once.
 - A feeder whose cursor was evicted re-anchors through its normal seek before pumping again. A newer seek, pause, stop or source change wins over that recovery.
 

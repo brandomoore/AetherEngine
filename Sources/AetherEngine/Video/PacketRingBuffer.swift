@@ -100,6 +100,8 @@ final class PacketRingBuffer: @unchecked Sendable {
     private let startupMaximumBytes: Int
     private let playbackCushionBytes: Int
     private let playbackCushionSeconds: Double
+    private var awaitingPromotion: Bool
+    private var promotionFloorSeq: Int?
     private let retentionPolicy = LiveDVRRetentionPolicy()
     private let chunkTargetBytes: Int
     private let scratch: URL
@@ -139,12 +141,13 @@ final class PacketRingBuffer: @unchecked Sendable {
     // MARK: - Init / close
 
     init(windowSeconds: Double, scratch: URL, byteBudget: Int = .max,
-         retention: SoftwareDVRRetentionOptions? = nil, chunkTargetBytes: Int = 4 << 20,
+         retention: SoftwareDVRRetentionOptions? = nil, awaitingPromotion: Bool = false, chunkTargetBytes: Int = 4 << 20,
          writeAll: WriteAll? = nil) throws {
         self.windowSeconds = windowSeconds
         self.scratch = scratch
         self.byteBudget = max(0, byteBudget)
         self.strictRetention = retention != nil
+        self.awaitingPromotion = awaitingPromotion
         self.startupMaximumBytes = max(1, min(retention?.startupMaximumBytes ?? .max, self.byteBudget))
         self.playbackCushionBytes = retention?.playbackCushionBytes ?? 0
         self.playbackCushionSeconds = retention?.playbackCushionSeconds ?? 0
@@ -153,7 +156,8 @@ final class PacketRingBuffer: @unchecked Sendable {
         let target = retention == nil
             ? min(chunkTargetBytes, max(64 << 10, self.byteBudget / 16))
             : min(chunkTargetBytes, max(1, self.startupMaximumBytes / 16))
-        self.chunkTargetBytes = max(1, min(target, Int(UInt32.max / 2)))
+        self.chunkTargetBytes = max(1, min(target, awaitingPromotion ? self.playbackCushionBytes / 4 : target,
+                                            Int(UInt32.max / 2)))
         self.writeAll = writeAll ?? Self.pwriteAll
         self.markerFD = SessionDirectoryLiveness.acquire(sessionDir: scratch, logPrefix: "[PacketRingBuffer]")
     }
@@ -212,15 +216,14 @@ final class PacketRingBuffer: @unchecked Sendable {
             throw Failure.closed
         }
         let limits = strictRetention ? retentionPolicy.snapshot : nil
-        let cap = strictRetention
+        let (preview, suspended, waiting) = strictRetention ? lock.withLock {
+            (awaitingPromotion, writesSuspended, awaitingKeyframe)
+        } : (false, false, false)
+        let cap = preview ? min(byteBudget, playbackCushionBytes) : strictRetention
             ? min(byteBudget, limits.map { max(playbackCushionBytes, $0.retentionBytes) }
                             ?? startupMaximumBytes)
             : byteBudget
         if strictRetention {
-            lock.lock()
-            let suspended = writesSuspended
-            let waiting = awaitingKeyframe
-            lock.unlock()
             if suspended || (waiting && !(isVideo && isKeyframe)) { return }
             if bytes.count > cap {
                 lock.lock()
@@ -276,7 +279,8 @@ final class PacketRingBuffer: @unchecked Sendable {
             retainedDiskBytes += tailOffset - chunks[last].bytes
             chunks[last].bytes = tailOffset
         }
-        let doomed = evictLocked(window: limits?.windowSeconds ?? (strictRetention && limits != nil ? playbackCushionSeconds : windowSeconds),
+        let doomed = evictLocked(window: preview ? playbackCushionSeconds :
+                                    (limits?.windowSeconds ?? (strictRetention && limits != nil ? playbackCushionSeconds : windowSeconds)),
                                   maximumBytes: cap)
         let tailWasReleased = strictRetention && chunks.isEmpty
         lock.unlock()
@@ -303,8 +307,24 @@ final class PacketRingBuffer: @unchecked Sendable {
         return residentBytes
     }
 
+    func promotePlaybackCushion() -> Bool {
+        lock.withLock {
+            guard awaitingPromotion, !closed else { return false }
+            promotionFloorSeq = firstSeq + entries.count - head
+            awaitingPromotion = false
+            return true
+        }
+    }
+
+    var oldestRewindKeyframePts: Double? {
+        lock.withLock {
+            guard !awaitingPromotion else { return nil }
+            return keyframeLocked(atOrAfterSeq: promotionFloorSeq ?? firstSeq)?.pts
+        }
+    }
+
     var retainedWindowSeconds: Double? {
-        guard oldestKeyframePts != nil else { return nil }
+        guard oldestRewindKeyframePts != nil else { return nil }
         if let limits = retentionPolicy.snapshot { return limits.windowSeconds }
         return windowSeconds
     }
@@ -392,6 +412,10 @@ final class PacketRingBuffer: @unchecked Sendable {
     func keyframe(atOrAfterSeq seq: Int) -> (seq: Int, pts: Double)? {
         lock.lock()
         defer { lock.unlock() }
+        return keyframeLocked(atOrAfterSeq: seq)
+    }
+
+    private func keyframeLocked(atOrAfterSeq seq: Int) -> (seq: Int, pts: Double)? {
         var low = keyframeHead
         var high = keyframeSeqs.count
         while low < high {

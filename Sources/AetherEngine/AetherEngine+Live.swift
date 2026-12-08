@@ -547,6 +547,17 @@ extension AetherEngine {
     }
     public var softwareLiveDVRBytes: Int64? { softwareHost?.liveDVRBytes.map(Int64.init) }
 
+    /// Begin retaining future footage on an opted-in software preview, without rebuilding the player.
+    public func promoteSoftwareLiveDVR() -> Bool {
+        guard isLive, isSessionReady, !isSeeking, videoRoute == .software,
+              let window = loadedOptions.softwareDVRRetention?.promotionWindowSeconds,
+              softwareHost?.promoteLiveDVR() == true else { return false }
+        var options = loadedOptions
+        options.dvrWindowSeconds = window
+        applySessionOptionCorrection(options)
+        return true
+    }
+
     /// Finite pinned playback payload that may exceed the optional retention allowance.
     /// Does not include muxer staging, init/subtitle data, AVPlayer buffers, or recording output.
     public var nativeLiveDVRMandatoryBytes: Int64? {

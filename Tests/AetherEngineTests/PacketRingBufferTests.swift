@@ -3,6 +3,27 @@ import XCTest
 @testable import AetherEngine
 
 final class PacketRingBufferTests: XCTestCase {
+    func testPreviewCushionOnlyExposesKeyframesReceivedAfterPromotion() throws {
+        let ring = try PacketRingBuffer(windowSeconds: 30, scratch: tmpDir(), byteBudget: 4096,
+                                       retention: .init(startupMaximumBytes: 4096, playbackCushionBytes: 64,
+                                                        playbackCushionSeconds: 2), awaitingPromotion: true)
+        defer { ring.close() }
+        for i in 0..<20 {
+            try ring.append(pts: Double(i), isKeyframe: i.isMultiple(of: 2), isVideo: true, bytes: Data([1]))
+        }
+        XCTAssertLessThanOrEqual(ring.diskBytes, 64)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(ring.oldestKeyframePts), 16)
+        XCTAssertNil(ring.retainedWindowSeconds)
+        XCTAssertTrue(ring.promotePlaybackCushion())
+        XCTAssertFalse(ring.promotePlaybackCushion())
+        XCTAssertNil(ring.oldestRewindKeyframePts)
+        for i in 20..<40 {
+            try ring.append(pts: Double(i), isKeyframe: i.isMultiple(of: 2), isVideo: true, bytes: Data([1]))
+        }
+        XCTAssertEqual(ring.retainedWindowSeconds, 30)
+        XCTAssertEqual(ring.oldestRewindKeyframePts, 20)
+    }
+
     func testCancelledStillReadDoesNotReadPacketsOrChangeResidentRange() throws {
         let ring = try PacketRingBuffer(windowSeconds: 10, scratch: tmpDir())
         defer { ring.close() }
