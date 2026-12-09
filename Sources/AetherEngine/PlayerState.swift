@@ -958,6 +958,10 @@ public struct LoadOptions: Sendable, Equatable {
     /// `dvrWindowSeconds`. Ignored for VOD.
     public var liveFastJoin: Bool = false
 
+    /// Prefer the direct host for a fast join on a probed raw SDR H.264 transport stream.
+    /// Leave off when the host needs native video presentation, including a later AirPlay handoff.
+    public var prefersDirectLiveH264: Bool = false
+
     /// Join a live HLS ingest at the oldest segment its playlist lists instead of near the live edge.
     /// Default `false` (AE#1090).
     ///

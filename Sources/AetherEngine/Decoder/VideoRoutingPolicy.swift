@@ -7,6 +7,12 @@ import AetherLibavutil
 /// (bwdif) can deinterlace it. tvOS AVPlayer does not deinterlace, so 1080i broadcast otherwise combs.
 enum VideoRoutingPolicy {
 
+    static func usesDirectLiveH264(options: LoadOptions, isCustomSource: Bool, container: String?,
+                                   codecID: AVCodecID, format: VideoFormat) -> Bool {
+        options.isLive && options.liveFastJoin && options.prefersDirectLiveH264 && !isCustomSource
+            && container == "mpegts" && codecID == AV_CODEC_ID_H264 && format == .sdr
+    }
+
     /// HEVC Dolby Vision profiles whose base layer is IPT-PQ-c2 and has no colour of its own: Profile 5,
     /// and Profile 20, Dolby Vision on MV-HEVC (3D). Profile 20's base view is a Profile 5 base view
     /// with a Profile 5 RPU (`dovi_tool` reads the RPU of a real sample as 5), and its second view

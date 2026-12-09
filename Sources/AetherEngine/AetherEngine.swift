@@ -6778,6 +6778,11 @@ public final class AetherEngine: ObservableObject {
         }
         useSoftwarePath = VideoRoutingPolicy.usesSoftwarePath(
             routedSoftware: useSoftwarePath, preferred: options.preferredDecodePath)
+        if VideoRoutingPolicy.usesDirectLiveH264(options: options, isCustomSource: isCustomSource,
+                                                 container: sourceContainerFormat, codecID: detectedCodecID,
+                                                 format: detectedFormat) {
+            useSoftwarePath = true
+        }
         // #846: after every other routing decision, because this one only ever adds the software path and
         // the interlace refute probe above can take that path away again.
         let upscaleDecision = !options.upscalesLowResolutionVideo && !options.upscalesFullHDVideo
