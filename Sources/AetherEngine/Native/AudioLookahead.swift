@@ -107,13 +107,16 @@ enum AudioLookaheadPolicy {
         atRingEnd: Bool,
         sourceEnded: Bool,
         bufferedAheadSeconds: Double = .infinity,
-        resumeCushionSeconds: Double? = nil
+        resumeCushionSeconds: Double? = nil,
+        fastJoinStartup: Bool = false
     ) -> ClockAction {
         let lead = lastFedAudioPTS.isFinite ? lastFedAudioPTS - clockSeconds : 0
         if rebuffering {
             // sourceEnded: nothing more will arrive; resume and drain what is queued.
             if sourceEnded { return .resume }
-            guard lead >= rebufferResumeLeadSeconds else { return .none }
+            let requiredLead = fastJoinStartup && resumeCushionSeconds == nil
+                ? startupRebufferResumeLeadSeconds : rebufferResumeLeadSeconds
+            guard lead >= requiredLead else { return .none }
             if let cushion = resumeCushionSeconds, !(bufferedAheadSeconds >= cushion) { return .none }
             return .resume
         }

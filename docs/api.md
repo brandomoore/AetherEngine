@@ -1787,7 +1787,9 @@ Hosts can supply other positive limits. Ordinary subtitle selection behaves as b
 `setSoftwareLiveDVRLimits(_:availableCapacityBytes:)` is the same lease for the software live spool.
 
 On a direct continuous live stream, `liveFastJoin` can start the DVR feeder at a buffered
-keyframe without waiting for the connect burst to finish. Explicit edge cushions and
+keyframe without waiting for the connect burst to finish. If audio runs dry before
+building its normal lead, its first recovery uses the same half-second audio lead as
+the direct player. A seek or the first recovery ends that startup allowance. Explicit edge cushions and
 segmented delivery retain their normal placement. For a preview that may expand, set
 `SoftwareDVRRetentionOptions.promotionWindowSeconds` with a positive playback cushion,
 enable `liveFastJoin`, and leave `dvrWindowSeconds` nil. The software host retains only

@@ -3869,6 +3869,7 @@ final class SoftwarePlaybackHost {
         // by the video renderer queue (<1 s) and any feeder stall is an audible dropout.
         var preArmPacketsFed = 0
         var hadLead = false
+        var fastJoinStartup = fastRingJoin
         var rebuffering = false
         var lastLowLeadLog = DispatchTime(uptimeNanoseconds: 0)
         var feederGeneration = seekGeneration()
@@ -3945,6 +3946,7 @@ final class SoftwarePlaybackHost {
                 let newest = newestSourcePts()
                 let ahead = newest.isFinite ? newest - clock : 0
                 let cushion = liveHoldback().resumeCushionSeconds
+                if lead >= AudioLookaheadPolicy.rebufferResumeLeadSeconds { fastJoinStartup = false }
                 switch AudioLookaheadPolicy.clockAction(
                     rebuffering: rebuffering,
                     lastFedAudioPTS: lastPTS,
@@ -3952,7 +3954,8 @@ final class SoftwarePlaybackHost {
                     atRingEnd: audioLookahead.current >= ring.seqBounds.end,
                     sourceEnded: sourceEnded(),
                     bufferedAheadSeconds: ahead,
-                    resumeCushionSeconds: cushion
+                    resumeCushionSeconds: cushion,
+                    fastJoinStartup: fastJoinStartup
                 ) {
                 case .pauseForRebuffer:
                     rebuffering = true
@@ -3968,6 +3971,7 @@ final class SoftwarePlaybackHost {
                         category: .swPlayback
                     )
                 case .resume:
+                    fastJoinStartup = false
                     rebuffering = false
                     aOut.setRate(currentRate())
                     noteRebuffering(false)
@@ -4046,6 +4050,7 @@ final class SoftwarePlaybackHost {
             let generation = seekGeneration()
             if generation != feederGeneration {
                 feederGeneration = generation
+                fastJoinStartup = false
                 preArmPacketsFed = 0
                 hadLead = false
                 if rebuffering { noteRebuffering(false) }

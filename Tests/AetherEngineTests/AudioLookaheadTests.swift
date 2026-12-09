@@ -85,6 +85,20 @@ struct AudioLookaheadPolicyTests {
         #expect(a == .none)
     }
 
+    @Test("a fast raw DVR join resumes on the first usable burst, not a second burst")
+    func firstBurstAfterDryJoin() {
+        func action(lead: Double, startup: Bool, cushion: Double? = nil) -> AudioLookaheadPolicy.ClockAction {
+            AudioLookaheadPolicy.clockAction(
+                rebuffering: true, lastFedAudioPTS: 12_000 + lead, clockSeconds: 12_000,
+                atRingEnd: true, sourceEnded: false, bufferedAheadSeconds: lead,
+                resumeCushionSeconds: cushion, fastJoinStartup: startup)
+        }
+        #expect(action(lead: 0.13, startup: true) == .none)
+        #expect(action(lead: 1.95, startup: true) == .resume)
+        #expect(action(lead: 1.95, startup: false) == .none)
+        #expect(action(lead: 1.95, startup: true, cushion: 4) == .none)
+    }
+
     @Test("rebuffering resumes at source end so the queued tail drains")
     func rebufferResumesAtSourceEnd() {
         let a = AudioLookaheadPolicy.clockAction(

@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-- **Fast live joins with rewind.** Automatic continuous-stream DVR playback can start on the first buffered keyframe without waiting for the connect burst to settle. A host can promote an opted-in preview's playback cushion to DVR without reopening the stream.
+- **Fast live joins with rewind.** Automatic continuous-stream DVR playback can start on the first buffered keyframe without waiting for the connect burst to settle. If the first burst runs dry, audio can resume at the direct player's startup lead rather than wait for another whole burst. A host can promote an opted-in preview's playback cushion to DVR without reopening the stream.
 
 - **Faster live joins (`LoadOptions.liveFastJoin`), off-MainActor teardown, dynamic ringless software live buffers, and escalating rebuffer cushion.** Opt-in `LoadOptions.liveFastJoin` tightens `NativeAVPlayerHost`'s hold-witness poll (`0.03 s`) and start floor (`0.8 s`), shortens `SoftwarePlaybackHost`'s pre-keyframe audio alignment drop wait to `0.45 s`, and bypasses the cushion-only DVR ring when `liveEdgeCushionSeconds` is set without `dvrWindowSeconds`; software teardown silences audio immediately and finishes `AudioOutput.stop()` off the main actor. `DirectLiveAudioReadAhead` increases its compressed forward reservoir to 16 s / 24 MiB (16 MiB parked video headroom) so burst deliveries accumulate cushion instead of stalling at 4 s, and mid-stream underruns step the resume target progressively (`2 -> 4 -> 6 -> 8 s`) with matching read-gate headroom to eliminate periodic rebuffering on long-running streams.
 - **VideoToolbox hardware decode for progressive 8-bit 4:2:0 H.264 on `SoftwarePlaybackHost`.** Annex-B
