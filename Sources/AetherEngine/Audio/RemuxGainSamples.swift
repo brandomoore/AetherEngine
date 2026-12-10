@@ -125,13 +125,9 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
                     }
                     packets.append(StreamingGainPacket(start: start, count: pcm.numSamples, restarted: false) {
                         skip, level, gain, renderer in
-                        var trimmed: CMSampleBuffer?
-                        if skip > 0 {
-                            guard CMSampleBufferCopySampleBufferForRange(allocator: kCFAllocatorDefault,
-                                sampleBuffer: shifted, sampleRange: CFRange(location: skip, length: shifted.numSamples - skip),
-                                sampleBufferOut: &trimmed) == noErr else { return false }
-                        }
-                        guard let boosted = gain.copyForOutput(trimmed ?? shifted, amplitude: level) else { return false }
+                        let input = skip == 0 ? shifted : AudioDelayBuffer.trim(shifted, format: format,
+                            bytesPerFrame: Int(asbd.mBytesPerFrame), skipping: skip)
+                        guard let input, let boosted = gain.copyForOutput(input, amplitude: level) else { return false }
                         renderer.enqueue(boosted)
                         return true
                     })

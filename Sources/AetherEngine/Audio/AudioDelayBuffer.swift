@@ -86,7 +86,8 @@ struct AudioDelayBuffer {
                 let skip = Int(((sourceTime - entry.start) * entry.sampleRate).rounded(.up))
                 let count = CMSampleBufferGetNumSamples(source)
                 guard skip < count else { continue }
-                guard let trimmed = Self.trim(entry, skipping: skip) else { return nil }
+                guard let trimmed = Self.trim(source, format: entry.format, bytesPerFrame: entry.bytesPerFrame,
+                                              skipping: skip) else { return nil }
                 source = trimmed
             }
             let delivered = AudioOutput.retimed(source, by: shift)
@@ -96,32 +97,34 @@ struct AudioDelayBuffer {
         return result.isEmpty ? nil : result
     }
 
-    private static func trim(_ entry: Entry, skipping skip: Int) -> CMSampleBuffer? {
-        guard let data = CMSampleBufferGetDataBuffer(entry.buffer) else { return nil }
-        let samples = CMSampleBufferGetNumSamples(entry.buffer) - skip
+    static func trim(_ buffer: CMSampleBuffer, format: CMFormatDescription,
+                     bytesPerFrame: Int, skipping skip: Int) -> CMSampleBuffer? {
+        guard let data = CMSampleBufferGetDataBuffer(buffer), bytesPerFrame > 0,
+              skip >= 0, skip < buffer.numSamples, buffer.numSamples <= data.dataLength / bytesPerFrame else { return nil }
+        let samples = buffer.numSamples - skip
         var slice: CMBlockBuffer?
         guard CMBlockBufferCreateWithBufferReference(
             allocator: kCFAllocatorDefault, referenceBuffer: data,
-            offsetToData: skip * entry.bytesPerFrame, dataLength: samples * entry.bytesPerFrame,
+            offsetToData: skip * bytesPerFrame, dataLength: samples * bytesPerFrame,
             flags: 0, blockBufferOut: &slice
         ) == noErr, let slice else { return nil }
         var timing = CMSampleTimingInfo()
-        guard CMSampleBufferGetSampleTimingInfo(entry.buffer, at: 0, timingInfoOut: &timing) == noErr,
+        guard CMSampleBufferGetSampleTimingInfo(buffer, at: 0, timingInfoOut: &timing) == noErr,
               timing.duration.isNumeric, timing.duration.seconds > 0 else { return nil }
         let elapsed = CMTimeMultiplyByFloat64(timing.duration, multiplier: Double(skip))
         timing.presentationTimeStamp = CMTimeAdd(timing.presentationTimeStamp, elapsed)
         if timing.decodeTimeStamp.isNumeric {
             timing.decodeTimeStamp = CMTimeAdd(timing.decodeTimeStamp, elapsed)
         }
-        var size = entry.bytesPerFrame
+        var size = bytesPerFrame
         var result: CMSampleBuffer?
         guard CMSampleBufferCreateReady(
-            allocator: kCFAllocatorDefault, dataBuffer: slice, formatDescription: entry.format,
+            allocator: kCFAllocatorDefault, dataBuffer: slice, formatDescription: format,
             sampleCount: samples, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
             sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &result
         ) == noErr, let result else { return nil }
         if let attachments = CMCopyDictionaryOfAttachments(allocator: kCFAllocatorDefault,
-                                                         target: entry.buffer, attachmentMode: kCMAttachmentMode_ShouldPropagate) {
+                                                         target: buffer, attachmentMode: kCMAttachmentMode_ShouldPropagate) {
             CMSetAttachments(result, attachments: attachments, attachmentMode: kCMAttachmentMode_ShouldPropagate)
         }
         return result
