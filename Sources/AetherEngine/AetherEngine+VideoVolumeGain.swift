@@ -56,7 +56,7 @@ extension AetherEngine {
               ((videoRoute == .loopback && (audioDelivery == .streamCopy || audioDelivery == .bridged))
                   || (videoRoute == .remoteBypass && audioDelivery == .playerManaged)),
               let player = currentAVPlayer, !externalPlaybackHoldsThePicture,
-              let item = player.currentItem, item === currentAVPlayerItem, !item.asset.hasProtectedContent,
+              let item = player.currentItem, item === currentAVPlayerItem,
               !(item === refusedVideoGainItem && gainTrack?.id == refusedVideoGainTrackID),
               item.audioMix == nil else { return false }
         #if compiler(>=6.4)

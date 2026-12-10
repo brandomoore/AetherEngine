@@ -9,7 +9,8 @@ protocol StreamingGainOutput: AnyObject {
     func stop()
 }
 
-struct StreamingGainPacket {
+// The captured PCM is immutable; only the serial feeder invokes enqueue.
+struct StreamingGainPacket: @unchecked Sendable {
     let start: Double
     let count: Int
     let restarted: Bool
@@ -30,6 +31,7 @@ final class StreamingVideoGain: StreamingGainOutput {
     private let feeder: StreamingGainFeeder
     private var jumpObserver: NSObjectProtocol?
     private var mixObserver: NSKeyValueObservation?
+    private var preparation: Task<Void, Never>?
 
     var nativeVolume: Float? { feeder.queue.sync { feeder.nativeVolume } }
     var appliedAmplitude: Float? { feeder.queue.sync { feeder.appliedAmplitude } }
@@ -59,7 +61,6 @@ final class StreamingVideoGain: StreamingGainOutput {
             amplitude: amplitude, changed: changed, failed: failed)
         self.item = item
         self.feeder = feeder
-        if let output = source.itemOutput { item.add(output) }
         jumpObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.timeJumpedNotification,
             object: item, queue: nil) { [weak feeder] _ in
             guard let feeder else { return }
@@ -69,7 +70,25 @@ final class StreamingVideoGain: StreamingGainOutput {
             guard let feeder, change.newValue.flatMap({ $0 }) != nil else { return }
             feeder.queue.async { feeder.refuse("Playback audio mix changed") }
         }
-        feeder.queue.async { feeder.pump() }
+        if let output = source.itemOutput {
+            preparation = Task {
+                do {
+                    let protected = try await item.asset.load(.hasProtectedContent)
+                    guard !Task.isCancelled else { return }
+                    guard !protected else {
+                        feeder.queue.async { feeder.refuse("Protected playback") }
+                        return
+                    }
+                    item.add(output)
+                    feeder.queue.async { feeder.pump() }
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    feeder.queue.async { feeder.refuse("Could not verify playback protection") }
+                }
+            }
+        } else {
+            feeder.queue.async { feeder.pump() }
+        }
     }
 
     func set(_ amplitude: Float) { feeder.queue.sync { feeder.amplitude = amplitude } }
@@ -79,6 +98,8 @@ final class StreamingVideoGain: StreamingGainOutput {
         guard let jumpObserver else { return }
         NotificationCenter.default.removeObserver(jumpObserver)
         self.jumpObserver = nil
+        preparation?.cancel()
+        preparation = nil
         mixObserver = nil
         feeder.queue.sync { feeder.stop() }
         if let output = feeder.source.itemOutput, item.outputs.contains(output) { item.remove(output) }
@@ -139,6 +160,7 @@ private final class StreamingGainFeeder: @unchecked Sendable {
     private var firstPTS: Double?
     private(set) var queuedUntil: Double?
     private var lastRate: Float?
+    private var lastItemTime: Double?
     private var firstBuffer = true
     private var lastData = ContinuousClock.now
     private var waitingForClockSince: ContinuousClock.Instant?
@@ -244,15 +266,17 @@ private final class StreamingGainFeeder: @unchecked Sendable {
 
         // A seek may move outside the queued range before the output delivers its
         // restart marker. Never leave pre-seek audio running across that jump.
-        if let end = queuedUntil, now < end - 1 || now > end + 0.4 {
+        if let end = queuedUntil, now < (lastItemTime ?? now) - 0.04 || now > end + 0.4 {
+            source.reset()
             resetQueue()
         }
+        lastItemTime = now
         if let end = queuedUntil, rate > 0, nativeVolume != nil, end - now < 0.045 * Double(rate) {
             restoreNative()
             notifyChange()
         }
         if let first = firstPTS, let end = queuedUntil, appliedAmplitude == nil,
-           renderer.status == .rendering, first <= now, end - now >= 0.14 * max(1, Double(rate)) {
+           renderer.status == .rendering, first <= now + 1 / sampleRate, end - now >= 0.14 * max(1, Double(rate)) {
             nativeVolume = player.volume
             renderer.volume = player.volume
             player.volume = 0

@@ -57,6 +57,7 @@ final class AudioDecoder: @unchecked Sendable {
 
     /// AE#923. Set before `open`; a change mid-session arrives as a new decoder or a re-anchor.
     var shaping = AudioShaping()
+    var nativeGainLayout: AudioChannelLayoutTag?
     private var shapingStage: AudioShapingStage?
 
     /// Sodalite#242: the track's loudness correction in dB, nil for none. Can change mid-session; the
@@ -233,7 +234,13 @@ final class AudioDecoder: @unchecked Sendable {
 
         var outLayout = AVChannelLayout()
         // #401: this is the order the stamped layout has to name, so both come from one place.
-        makeResamplerOutputLayout(channels, into: &outLayout)
+        if nativeGainLayout == kAudioChannelLayoutTag_MPEG_3_0_A, channels == 3 {
+            guard av_channel_layout_from_string(&outLayout, "3.0") >= 0 else { return false }
+        } else if nativeGainLayout == kAudioChannelLayoutTag_Quadraphonic, channels == 4 {
+            guard av_channel_layout_from_string(&outLayout, "quad") >= 0 else { return false }
+        } else {
+            makeResamplerOutputLayout(channels, into: &outLayout)
+        }
 
         // Input layout: frame's if valid, else a synthesised default. Key for TrueHD 7.1 (the frame has it right
         // after decoding even when codecpar didn't).
@@ -420,7 +427,7 @@ final class AudioDecoder: @unchecked Sendable {
             mReserved: 0
         )
 
-        let layoutTag = audioChannelLayoutTag(for: channels)
+        let layoutTag = nativeGainLayout.flatMap { $0 & 0xffff == channels ? $0 : nil } ?? audioChannelLayoutTag(for: channels)
         var layout = AudioChannelLayout(
             mChannelLayoutTag: layoutTag,
             mChannelBitmap: [],

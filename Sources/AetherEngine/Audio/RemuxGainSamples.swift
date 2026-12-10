@@ -86,6 +86,7 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
                 opened.discardAllStreamsExcept([index])
                 if initData != source.initData || decoder == nil {
                     let fresh = AudioDecoder()
+                    fresh.nativeGainLayout = layout
                     try fresh.open(stream: stream)
                     guard fresh.sampleRate == rate,
                           fresh.channels == (layout & 0xffff) else { throw Failure.unrepresentable }
