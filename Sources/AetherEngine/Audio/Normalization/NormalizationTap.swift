@@ -30,20 +30,24 @@ final class NormalizationTap: @unchecked Sendable {
         let videoGain: VideoVolumeGain?
         let videoChannels: Int?
         let onVideoFormatFailure: (@Sendable () -> Void)?
+        let onVideoSamples: (@Sendable () -> Void)?
 
         struct State {
             var gainDB: Double
             var processor: NormalizationGainProcessor?
             var preparation: Preparation = .pending
             var interleaved = false
+            var reportedVideoSamples = false
             /// Figures of processors an earlier preparation built (AVPlayer re-prepares on a route change).
             var carried = NormalizationGainProcessor.Statistics()
             init(gainDB: Double = 0) { self.gainDB = gainDB }
         }
 
-        init(gainDB: Double, videoChannels: Int?, onVideoFormatFailure: (@Sendable () -> Void)?) {
+        init(gainDB: Double, videoChannels: Int?, onVideoFormatFailure: (@Sendable () -> Void)?,
+             onVideoSamples: (@Sendable () -> Void)? = nil) {
             self.videoChannels = videoChannels
             self.onVideoFormatFailure = onVideoFormatFailure
+            self.onVideoSamples = onVideoSamples
             videoGain = videoChannels == nil ? nil : VideoVolumeGain()
             lock.withLock { $0.gainDB = gainDB }
         }
@@ -105,9 +109,18 @@ final class NormalizationTap: @unchecked Sendable {
                 guard case let .running(rate, width) = state.preparation else { return nil }
                 return (rate, width, state.interleaved)
             }) ?? nil else { return }
+            func reportSamples(_ count: Int) {
+                guard count > 0, let onVideoSamples,
+                      lock.withLockIfAvailable({ state in
+                          if state.reportedVideoSamples { return false }
+                          state.reportedVideoSamples = true
+                          return true
+                      }) == true else { return }
+                onVideoSamples()
+            }
             NormalizationTap.render(channels: format.1, interleaved: format.2, bufferList: buffers, frames: frames,
-                                    packed: { gain.process($0, frames: $1, channels: format.1, rate: format.0) },
-                                    planar: { gain.process($0, frames: $1, rate: format.0) })
+                                    packed: { gain.process($0, frames: $1, channels: format.1, rate: format.0); reportSamples($1) },
+                                    planar: { gain.process($0, frames: $1, rate: format.0); reportSamples($1) })
         }
     }
 
@@ -116,10 +129,11 @@ final class NormalizationTap: @unchecked Sendable {
 
     /// Builds the tap, or nil if MediaToolbox refuses one.
     init?(gainDB: Double, videoFormat: CMAudioFormatDescription? = nil,
-          onVideoFormatFailure: (@Sendable () -> Void)? = nil) {
+          onVideoFormatFailure: (@Sendable () -> Void)? = nil,
+          onVideoSamples: (@Sendable () -> Void)? = nil) {
         let context = Context(gainDB: gainDB, videoChannels: videoFormat.flatMap {
             CMAudioFormatDescriptionGetStreamBasicDescription($0).map { Int($0.pointee.mChannelsPerFrame) }
-        }, onVideoFormatFailure: onVideoFormatFailure)
+        }, onVideoFormatFailure: onVideoFormatFailure, onVideoSamples: onVideoSamples)
         var callbacks = MTAudioProcessingTapCallbacks(
             version: kMTAudioProcessingTapCallbacksVersion_0,
             clientInfo: Unmanaged.passRetained(context).toOpaque(),

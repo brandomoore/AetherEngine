@@ -661,7 +661,7 @@ public final class AetherEngine: ObservableObject {
     /// on `selectAudioTrack` reload so the picker reflects the actual muxed track.
     @Published public internal(set) var activeAudioTrackIndex: Int? {
         didSet {
-            if let surroundGainTrackID, activeAudioTrackIndex != surroundGainTrackID { clearVideoGainMix() }
+            if let videoGainTrackID, activeAudioTrackIndex != videoGainTrackID { clearVideoGainMix() }
         }
     }
     @Published public internal(set) var videoFormat: VideoFormat = .sdr
@@ -8478,9 +8478,10 @@ public final class AetherEngine: ObservableObject {
     public var onVideoVolumeGainUnavailable: (@MainActor () -> Void)?
     public var onStreamingVideoGainChanged: (@MainActor () -> Void)?
     weak var refusedVideoGainItem: AVPlayerItem?
+    var refusedVideoGainTrackID: Int?
     weak var videoGainItem: AVPlayerItem?
     var streamingGain: (any StreamingGainOutput)?
-    var surroundGainTrackID: Int?
+    var videoGainTrackID: Int?
     var videoGainInstallation: UUID?
     /// Item currently loaded into `currentAVPlayer` (#260). Published separately because items are swapped in
     /// place (`replaceCurrentItem`, on every audio-track reload and episode autoplay) without the player itself

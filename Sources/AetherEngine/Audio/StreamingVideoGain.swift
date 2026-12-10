@@ -16,18 +16,78 @@ protocol StreamingGainOutput: AnyObject {
 @MainActor
 final class StreamingVideoGain: StreamingGainOutput {
     private let item: AVPlayerItem
+    private let feeder: StreamingGainFeeder
+    private var jumpObserver: NSObjectProtocol?
+    private var mixObserver: NSKeyValueObservation?
+
+    var nativeVolume: Float? { feeder.queue.sync { feeder.nativeVolume } }
+    var appliedAmplitude: Float? { feeder.queue.sync { feeder.appliedAmplitude } }
+    var queuedAudioEnd: Double? { feeder.queue.sync { feeder.queuedUntil } }
+
+    convenience init?(player: AVPlayer, item: AVPlayerItem, sampleRate: Double, layout: AudioChannelLayoutTag,
+          amplitude: Float, changed: @escaping @MainActor () -> Void, failed: @escaping @MainActor (String) -> Void) {
+        guard let channels = AVAudioChannelLayout(layoutTag: layout) else { return nil }
+        self.init(player: player, item: item, format: AVAudioFormat(commonFormat: .pcmFormatFloat32,
+            sampleRate: sampleRate, interleaved: true, channelLayout: channels),
+            amplitude: amplitude, changed: changed, failed: failed)
+    }
+
+    init(player: AVPlayer, item: AVPlayerItem, format: AVAudioFormat,
+         amplitude: Float, changed: @escaping @MainActor () -> Void, failed: @escaping @MainActor (String) -> Void) {
+        let feeder = StreamingGainFeeder(player: player, item: item, format: format,
+            amplitude: amplitude, changed: changed, failed: failed)
+        self.item = item
+        self.feeder = feeder
+        item.add(feeder.output)
+        jumpObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.timeJumpedNotification,
+            object: item, queue: nil) { [weak feeder] _ in
+            guard let feeder else { return }
+            feeder.queue.async { feeder.resetQueue() }
+        }
+        mixObserver = item.observe(\.audioMix, options: [.new]) { [weak feeder] _, change in
+            guard let feeder, change.newValue.flatMap({ $0 }) != nil else { return }
+            feeder.queue.async { feeder.refuse("Playback audio mix changed") }
+        }
+        feeder.queue.async { feeder.pump() }
+    }
+
+    func set(_ amplitude: Float) { feeder.queue.sync { feeder.amplitude = amplitude } }
+    func setVolume(_ volume: Float) { feeder.queue.sync { feeder.setVolume(volume) } }
+
+    func stop() {
+        guard let jumpObserver else { return }
+        NotificationCenter.default.removeObserver(jumpObserver)
+        self.jumpObserver = nil
+        mixObserver = nil
+        feeder.queue.sync { feeder.stop() }
+        if item.outputs.contains(feeder.output) { item.remove(feeder.output) }
+    }
+
+    isolated deinit { stop() }
+
+    nonisolated static func copyBoosted(_ input: CMReadySampleBuffer<CMSampleBuffer.DynamicContent>,
+        format: CMAudioFormatDescription, gain: VideoVolumeGain, skip: Int) -> CMReadySampleBuffer<CMReadOnlyDataBlockBuffer>? {
+        StreamingGainFeeder.copyBoosted(input, format: format, gain: gain, skip: skip)
+    }
+}
+
+/// All mutable state and renderer operations after construction belong to `queue`.
+/// UI work must not hold up the only producer of audible samples after handoff.
+@available(iOS 27, tvOS 27, macOS 27, visionOS 27, *)
+private final class StreamingGainFeeder: @unchecked Sendable {
+    let queue = DispatchQueue(label: "AetherEngine.streaming-gain", qos: .userInitiated)
+    private let item: AVPlayerItem
     private weak var player: AVPlayer?
     private let format: AVAudioFormat
-    private let output: AVPlayerItemSampleBufferOutput
+    let output: AVPlayerItemSampleBufferOutput
     private let renderer = AVSampleBufferAudioRenderer()
     private let sync = AVSampleBufferRenderSynchronizer()
     private let gain = VideoVolumeGain()
-    private var amplitude: Float
+    var amplitude: Float
     private var enqueuedAmplitude: Float?
-    private var task: Task<Void, Never>?
-    private var jumpObserver: NSObjectProtocol?
+    private var stopped = false
     private var firstPTS: Double?
-    private var queuedUntil: Double?
+    private(set) var queuedUntil: Double?
     private var lastRate: Float?
     private var firstBuffer = true
     private var lastData = ContinuousClock.now
@@ -38,11 +98,8 @@ final class StreamingVideoGain: StreamingGainOutput {
     private(set) var nativeVolume: Float?
     var appliedAmplitude: Float? { nativeVolume == nil ? nil : enqueuedAmplitude }
 
-    init?(player: AVPlayer, item: AVPlayerItem, sampleRate: Double, layout: AudioChannelLayoutTag,
+    init(player: AVPlayer, item: AVPlayerItem, format: AVAudioFormat,
           amplitude: Float, changed: @escaping @MainActor () -> Void, failed: @escaping @MainActor (String) -> Void) {
-        guard let channels = AVAudioChannelLayout(layoutTag: layout) else { return nil }
-        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate,
-                                   interleaved: true, channelLayout: channels)
         self.format = format
         self.player = player
         self.item = item
@@ -58,21 +115,21 @@ final class StreamingVideoGain: StreamingGainOutput {
         AudioRatePolicy.apply(to: renderer)
         sync.delaysRateChangeUntilHasSufficientMediaData = false
         sync.addRenderer(renderer)
-        item.add(output)
-        jumpObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.timeJumpedNotification,
-                                                             object: item, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.resetQueue() }
-        }
-        task = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let delay = await self?.feed() else { return }
-                try? await Task.sleep(for: delay)
-            }
-        }
     }
 
-    func set(_ amplitude: Float) {
-        self.amplitude = amplitude
+    func pump() {
+        guard !stopped, let delay = feed() else { return }
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in self?.pump() }
+    }
+
+    private func notifyChange() {
+        Task { @MainActor [changed] in changed() }
+    }
+
+    func refuse(_ reason: String) {
+        guard !stopped else { return }
+        stop()
+        Task { @MainActor [failed] in failed(reason) }
     }
 
     func setVolume(_ volume: Float) {
@@ -89,36 +146,29 @@ final class StreamingVideoGain: StreamingGainOutput {
     }
 
     func stop() {
-        guard task != nil else { return }
-        task?.cancel()
-        task = nil
-        if let jumpObserver { NotificationCenter.default.removeObserver(jumpObserver); self.jumpObserver = nil }
+        guard !stopped else { return }
+        stopped = true
         restoreNative()
         sync.rate = 0
         renderer.flush()
-        if item.outputs.contains(output) { item.remove(output) }
     }
 
-    isolated deinit { stop() }
-
-    private var queueGeneration = 0
-
-    private func resetQueue() {
+    func resetQueue() {
+        guard !stopped else { return }
         let wasActive = nativeVolume != nil
         restoreNative()
         renderer.flush()
-        queueGeneration += 1
         firstPTS = nil
         queuedUntil = nil
         lastRate = nil
         enqueuedAmplitude = nil
-        if wasActive { changed() }
+        if wasActive { notifyChange() }
     }
 
-    private func feed() async -> Duration? {
-        guard let player, player.currentItem === item, item.audioMix == nil, !player.isExternalPlaybackActive,
+    private func feed() -> DispatchTimeInterval? {
+        guard let player, player.currentItem === item, !player.isExternalPlaybackActive,
               item.status != .failed, renderer.status != .failed, item.outputs.contains(output) else {
-            failed("Playback route or renderer changed")
+            refuse("Playback route or renderer changed")
             return nil
         }
         guard let base = item.timebase else { return waitForClock() }
@@ -127,7 +177,7 @@ final class StreamingVideoGain: StreamingGainOutput {
         let rate = Float(CMTimebaseGetEffectiveRate(base))
         guard now.isFinite, now >= 0 else { return waitForClock() }
         guard rate.isFinite, rate >= 0 else {
-            failed("Unsupported playback clock")
+            refuse("Unsupported playback clock")
             return nil
         }
         if waitingForClockSince != nil {
@@ -147,15 +197,19 @@ final class StreamingVideoGain: StreamingGainOutput {
         if let end = queuedUntil, now < end - 1 || now > end + 0.4 {
             resetQueue()
         }
+        if let end = queuedUntil, rate > 0, nativeVolume != nil, end - now < 0.045 * Double(rate) {
+            restoreNative()
+            notifyChange()
+        }
         if let first = firstPTS, let end = queuedUntil, appliedAmplitude == nil,
-           renderer.status == .rendering, first <= now + 0.020, end > now {
+           renderer.status == .rendering, first <= now, end - now >= 0.14 * max(1, Double(rate)) {
             nativeVolume = player.volume
             renderer.volume = player.volume
             player.volume = 0
             renderer.isMuted = player.isMuted
-            changed()
+            notifyChange()
         }
-        if (queuedUntil ?? -.infinity) < now + 0.28, renderer.isReadyForMoreMediaData,
+        if (queuedUntil ?? -.infinity) < now + 0.28 * max(1, Double(rate)), renderer.isReadyForMoreMediaData,
            let result = output.nextAvailableSampleBuffer() {
             if result.sequenceWasRestarted && !firstBuffer {
                 resetQueue()
@@ -165,7 +219,10 @@ final class StreamingVideoGain: StreamingGainOutput {
             if result.sampleBuffer.sampleCount == 0 { return .milliseconds(5) }
             let sample = result.sampleBuffer
             let start = sample.withUnsafeSampleBuffer { $0.outputPresentationTimeStamp.seconds }
-            guard start.isFinite else { failed("Invalid audio timestamp"); return nil }
+            guard start.isFinite else { refuse("Invalid audio timestamp"); return nil }
+            if let tail = queuedUntil, start - tail > 1.5 / format.sampleRate {
+                resetQueue()
+            }
             let end = start + Double(sample.sampleCount) / format.sampleRate
             // Drop expired or overlapping frames without replaying earlier audio.
             let floor = max(now, queuedUntil ?? -.infinity)
@@ -173,26 +230,23 @@ final class StreamingVideoGain: StreamingGainOutput {
             let skip = min(sample.sampleCount, Int(max(0, (floor - start) * format.sampleRate).rounded()))
             guard skip < sample.sampleCount else { return .milliseconds(1) }
             let level = amplitude
-            let epoch = queueGeneration
             gain.set(level)
-            guard let processed = await Self.copyBoosted(sample, format: format.formatDescription, gain: gain, skip: skip) else {
-                if !Task.isCancelled { failed("Decoded PCM does not match the requested speaker format") }
+            guard let processed = Self.copyBoosted(sample, format: format.formatDescription, gain: gain, skip: skip) else {
+                refuse("Decoded PCM does not match the requested speaker format")
                 return nil
             }
-            guard !Task.isCancelled else { return nil }
-            guard epoch == queueGeneration else { return .zero }
             processed.withUnsafeSampleBuffer { renderer.enqueue($0) }
             let old = appliedAmplitude
             enqueuedAmplitude = level
-            if old != appliedAmplitude { changed() }
+            if old != appliedAmplitude { notifyChange() }
             if firstPTS == nil { firstPTS = start + Double(skip) / format.sampleRate }
             queuedUntil = end
             lastData = .now
-            return .zero
+            return .nanoseconds(0)
         }
         if rate == 0 { lastData = .now }
         if ContinuousClock.now - lastData > .seconds(3) {
-            failed("No playable decoded audio")
+            refuse("No playable decoded audio")
             return nil
         }
         return .milliseconds(rate == 0 ? 80 : 15)
@@ -200,10 +254,10 @@ final class StreamingVideoGain: StreamingGainOutput {
 
     // A ready live item can still have an unanchored timebase during preroll.
     // Keep native audio in charge until its item clock is usable.
-    private func waitForClock() -> Duration? {
+    private func waitForClock() -> DispatchTimeInterval? {
         if let since = waitingForClockSince {
             if ContinuousClock.now - since >= .seconds(3) {
-                failed("No playable item clock")
+                refuse("No playable item clock")
                 return nil
             }
         } else {
@@ -216,9 +270,8 @@ final class StreamingVideoGain: StreamingGainOutput {
     /// Never mutate the decoder's shared storage. Preserve any supplied speaker
     /// layout; when AVFoundation supplies only the requested ASBD, use the
     /// corresponding standard AudioUnit mono/stereo/5.1/7.1 layout.
-    @concurrent
     static func copyBoosted(_ input: CMReadySampleBuffer<CMSampleBuffer.DynamicContent>,
-                            format: CMAudioFormatDescription, gain: VideoVolumeGain, skip: Int) async
+                            format: CMAudioFormatDescription, gain: VideoVolumeGain, skip: Int)
         -> CMReadySampleBuffer<CMReadOnlyDataBlockBuffer>? {
         input.withUnsafeSampleBuffer { sample in
             guard let desc = sample.formatDescription,

@@ -91,26 +91,7 @@ extension AetherEngine {
         // that cannot serve this source. `load` catches both such sources, but only after the
         // routing decision, which on a correction is after the teardown; decide it here instead so
         // a refused correction still costs nothing (rule 2 above).
-        if let refusal = SessionOptionCorrection.decodePathRefusal(
-            routedSoftware: playbackBackend == .software,
-            preferred: proposed.preferredDecodePath,
-            codecID: lastDetectedVideoCodec,
-            // AE#532: what the source is, not what its record claimed. A Profile 5 record the RPU
-            // corrected is representable in software, so a flip to it is not refused.
-            dvProfile: DolbyVisionRecordAudit.correctedProfile(
-                record: sourceDVProfile, rpu: sourceDolbyVisionRPUProfile) ?? sourceDVProfile,
-            dvBLCompatID: sourceDVBLCompatID,
-            // The proposal's handling against the loaded source's base layer: a correction that turns
-            // the base layer on and moves to software in one step is honoured, one that keeps the
-            // Dolby Vision on a Profile 5 record is refused as before.
-            presentsDolbyVisionBaseLayer: VideoRoutingPolicy.requestsDolbyVisionBaseLayer(
-                handling: resolvedDolbyVisionHandling(proposed.dolbyVisionHandling, foldsFEL: proposed.foldsDolbyVisionFEL), codecID: lastDetectedVideoCodec,
-                dvProfile: DolbyVisionRecordAudit.correctedProfile(
-                    record: sourceDVProfile, rpu: sourceDolbyVisionRPUProfile) ?? sourceDVProfile
-            ) && sourceDolbyVisionBaseLayerPresentable,
-            isLive: loadedOptions.isLive,
-            hasCompanionAudioReader: (customReader as? LiveIngestSourceInfo)?.companionAudioReader != nil
-        ) {
+        if let refusal = decodePathRefusal(for: proposed) {
             EngineLog.emit(
                 "[AetherEngine] #461: decode-path correction refused, the software path cannot serve "
                 + "this session: \(refusal.rawValue)",
@@ -258,6 +239,21 @@ extension AetherEngine {
         try await reloadAtCurrentPosition()
         return SessionOptionCorrectionOutcome(
             applied: applied, sessionOwned: sessionOwned + loadDecided, rebuilt: true)
+    }
+
+    func decodePathRefusal(for proposed: LoadOptions) -> SessionReloadRefusal? {
+        let profile = DolbyVisionRecordAudit.correctedProfile(
+            record: sourceDVProfile, rpu: sourceDolbyVisionRPUProfile) ?? sourceDVProfile
+        return SessionOptionCorrection.decodePathRefusal(
+            routedSoftware: playbackBackend == .software, preferred: proposed.preferredDecodePath,
+            codecID: lastDetectedVideoCodec, dvProfile: profile, dvBLCompatID: sourceDVBLCompatID,
+            presentsDolbyVisionBaseLayer: VideoRoutingPolicy.requestsDolbyVisionBaseLayer(
+                handling: resolvedDolbyVisionHandling(proposed.dolbyVisionHandling, foldsFEL: proposed.foldsDolbyVisionFEL),
+                codecID: lastDetectedVideoCodec, dvProfile: profile
+            ) && sourceDolbyVisionBaseLayerPresentable,
+            isLive: loadedOptions.isLive,
+            hasCompanionAudioReader: (customReader as? LiveIngestSourceInfo)?.companionAudioReader != nil
+        )
     }
 
     /// Why `reloadAtCurrentPosition` would rebuild nothing for this session, or nil when it can
