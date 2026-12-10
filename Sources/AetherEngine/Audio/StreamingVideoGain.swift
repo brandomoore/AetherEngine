@@ -9,10 +9,21 @@ protocol StreamingGainOutput: AnyObject {
     func stop()
 }
 
-#if compiler(>=6.4)
+struct StreamingGainPacket {
+    let start: Double
+    let count: Int
+    let restarted: Bool
+    let enqueue: (Int, Float, VideoVolumeGain, AVSampleBufferAudioRenderer) -> Bool
+}
+
+protocol StreamingGainSamples: AnyObject, Sendable {
+    var itemOutput: AVPlayerItemOutput? { get }
+    func next(at itemSeconds: Double) throws -> StreamingGainPacket?
+    func reset()
+}
+
 /// AVPlayer keeps the picture and the master clock. Preroll decoded audio alongside
 /// native playback before silencing just the native player's audio.
-@available(iOS 27, tvOS 27, macOS 27, visionOS 27, *)
 @MainActor
 final class StreamingVideoGain: StreamingGainOutput {
     private let item: AVPlayerItem
@@ -24,6 +35,8 @@ final class StreamingVideoGain: StreamingGainOutput {
     var appliedAmplitude: Float? { feeder.queue.sync { feeder.appliedAmplitude } }
     var queuedAudioEnd: Double? { feeder.queue.sync { feeder.queuedUntil } }
 
+    #if compiler(>=6.4)
+    @available(iOS 27, tvOS 27, macOS 27, visionOS 27, *)
     convenience init?(player: AVPlayer, item: AVPlayerItem, sampleRate: Double, layout: AudioChannelLayoutTag,
           amplitude: Float, changed: @escaping @MainActor () -> Void, failed: @escaping @MainActor (String) -> Void) {
         guard let channels = AVAudioChannelLayout(layoutTag: layout) else { return nil }
@@ -32,17 +45,25 @@ final class StreamingVideoGain: StreamingGainOutput {
             amplitude: amplitude, changed: changed, failed: failed)
     }
 
-    init(player: AVPlayer, item: AVPlayerItem, format: AVAudioFormat,
+    @available(iOS 27, tvOS 27, macOS 27, visionOS 27, *)
+    convenience init(player: AVPlayer, item: AVPlayerItem, format: AVAudioFormat,
          amplitude: Float, changed: @escaping @MainActor () -> Void, failed: @escaping @MainActor (String) -> Void) {
-        let feeder = StreamingGainFeeder(player: player, item: item, format: format,
+        self.init(player: player, item: item, source: PlayerGainSamples(format), sampleRate: format.sampleRate,
+                  amplitude: amplitude, changed: changed, failed: failed)
+    }
+    #endif
+
+    init(player: AVPlayer, item: AVPlayerItem, source: any StreamingGainSamples, sampleRate: Double,
+         amplitude: Float, changed: @escaping @MainActor () -> Void, failed: @escaping @MainActor (String) -> Void) {
+        let feeder = StreamingGainFeeder(player: player, item: item, source: source, sampleRate: sampleRate,
             amplitude: amplitude, changed: changed, failed: failed)
         self.item = item
         self.feeder = feeder
-        item.add(feeder.output)
+        if let output = source.itemOutput { item.add(output) }
         jumpObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.timeJumpedNotification,
             object: item, queue: nil) { [weak feeder] _ in
             guard let feeder else { return }
-            feeder.queue.async { feeder.resetQueue() }
+            feeder.queue.async { feeder.source.reset(); feeder.resetQueue() }
         }
         mixObserver = item.observe(\.audioMix, options: [.new]) { [weak feeder] _, change in
             guard let feeder, change.newValue.flatMap({ $0 }) != nil else { return }
@@ -60,26 +81,55 @@ final class StreamingVideoGain: StreamingGainOutput {
         self.jumpObserver = nil
         mixObserver = nil
         feeder.queue.sync { feeder.stop() }
-        if item.outputs.contains(feeder.output) { item.remove(feeder.output) }
+        if let output = feeder.source.itemOutput, item.outputs.contains(output) { item.remove(output) }
     }
 
     isolated deinit { stop() }
 
+    #if compiler(>=6.4)
+    @available(iOS 27, tvOS 27, macOS 27, visionOS 27, *)
     nonisolated static func copyBoosted(_ input: CMReadySampleBuffer<CMSampleBuffer.DynamicContent>,
         format: CMAudioFormatDescription, gain: VideoVolumeGain, skip: Int) -> CMReadySampleBuffer<CMReadOnlyDataBlockBuffer>? {
         StreamingGainFeeder.copyBoosted(input, format: format, gain: gain, skip: skip)
     }
+    #endif
 }
+
+#if compiler(>=6.4)
+@available(iOS 27, tvOS 27, macOS 27, visionOS 27, *)
+private final class PlayerGainSamples: StreamingGainSamples, @unchecked Sendable {
+    let output: AVPlayerItemSampleBufferOutput
+    let format: AVAudioFormat
+    var itemOutput: AVPlayerItemOutput? { output }
+    init(_ format: AVAudioFormat) {
+        self.format = format
+        let config = AVPlayerItemSampleBufferOutputAudioConfiguration()
+        config.requestedAudioFormat = format.formatDescription
+        output = AVPlayerItemSampleBufferOutput(configuration: config)
+    }
+    func reset() {}
+    func next(at itemSeconds: Double) -> StreamingGainPacket? {
+        guard let result = output.nextAvailableSampleBuffer() else { return nil }
+        let sample = result.sampleBuffer
+        return StreamingGainPacket(start: sample.withUnsafeSampleBuffer { $0.outputPresentationTimeStamp.seconds },
+            count: sample.sampleCount, restarted: result.sequenceWasRestarted) { [format] skip, _, gain, renderer in
+            guard let pcm = StreamingVideoGain.copyBoosted(sample, format: format.formatDescription, gain: gain,
+                                                           skip: skip) else { return false }
+            pcm.withUnsafeSampleBuffer { renderer.enqueue($0) }
+            return true
+        }
+    }
+}
+#endif
 
 /// All mutable state and renderer operations after construction belong to `queue`.
 /// UI work must not hold up the only producer of audible samples after handoff.
-@available(iOS 27, tvOS 27, macOS 27, visionOS 27, *)
 private final class StreamingGainFeeder: @unchecked Sendable {
     let queue = DispatchQueue(label: "AetherEngine.streaming-gain", qos: .userInitiated)
     private let item: AVPlayerItem
     private weak var player: AVPlayer?
-    private let format: AVAudioFormat
-    let output: AVPlayerItemSampleBufferOutput
+    let source: any StreamingGainSamples
+    let sampleRate: Double
     private let renderer = AVSampleBufferAudioRenderer()
     private let sync = AVSampleBufferRenderSynchronizer()
     private let gain = VideoVolumeGain()
@@ -98,18 +148,16 @@ private final class StreamingGainFeeder: @unchecked Sendable {
     private(set) var nativeVolume: Float?
     var appliedAmplitude: Float? { nativeVolume == nil ? nil : enqueuedAmplitude }
 
-    init(player: AVPlayer, item: AVPlayerItem, format: AVAudioFormat,
+    init(player: AVPlayer, item: AVPlayerItem, source: any StreamingGainSamples, sampleRate: Double,
           amplitude: Float, changed: @escaping @MainActor () -> Void, failed: @escaping @MainActor (String) -> Void) {
-        self.format = format
+        self.source = source
+        self.sampleRate = sampleRate
         self.player = player
         self.item = item
         self.changed = changed
         self.failed = failed
         self.amplitude = amplitude
         gain.set(amplitude)
-        let config = AVPlayerItemSampleBufferOutputAudioConfiguration()
-        config.requestedAudioFormat = format.formatDescription
-        output = AVPlayerItemSampleBufferOutput(configuration: config)
         renderer.isMuted = true
         renderer.allowedAudioSpatializationFormats = .multichannel
         AudioRatePolicy.apply(to: renderer)
@@ -149,6 +197,7 @@ private final class StreamingGainFeeder: @unchecked Sendable {
         guard !stopped else { return }
         stopped = true
         restoreNative()
+        source.reset()
         sync.rate = 0
         renderer.flush()
     }
@@ -167,7 +216,8 @@ private final class StreamingGainFeeder: @unchecked Sendable {
 
     private func feed() -> DispatchTimeInterval? {
         guard let player, player.currentItem === item, !player.isExternalPlaybackActive,
-              item.status != .failed, renderer.status != .failed, item.outputs.contains(output) else {
+              item.status != .failed, renderer.status != .failed,
+              source.itemOutput.map({ item.outputs.contains($0) }) != false else {
             refuse("Playback route or renderer changed")
             return nil
         }
@@ -209,37 +259,42 @@ private final class StreamingGainFeeder: @unchecked Sendable {
             renderer.isMuted = player.isMuted
             notifyChange()
         }
-        if (queuedUntil ?? -.infinity) < now + 0.28 * max(1, Double(rate)), renderer.isReadyForMoreMediaData,
-           let result = output.nextAvailableSampleBuffer() {
-            if result.sequenceWasRestarted && !firstBuffer {
+        let packet: StreamingGainPacket?
+        do {
+            packet = (queuedUntil ?? -.infinity) < now + 0.28 * max(1, Double(rate)) && renderer.isReadyForMoreMediaData
+                ? try source.next(at: now) : nil
+        } catch {
+            refuse("Could not decode the selected remux audio")
+            return nil
+        }
+        if let packet {
+            if packet.restarted && !firstBuffer {
                 resetQueue()
                 lastData = .now
             }
             firstBuffer = false
-            if result.sampleBuffer.sampleCount == 0 { return .milliseconds(5) }
-            let sample = result.sampleBuffer
-            let start = sample.withUnsafeSampleBuffer { $0.outputPresentationTimeStamp.seconds }
+            if packet.count == 0 { return .milliseconds(5) }
+            let start = packet.start
             guard start.isFinite else { refuse("Invalid audio timestamp"); return nil }
-            if let tail = queuedUntil, start - tail > 1.5 / format.sampleRate {
+            if let tail = queuedUntil, start - tail > 1.5 / sampleRate {
                 resetQueue()
             }
-            let end = start + Double(sample.sampleCount) / format.sampleRate
+            let end = start + Double(packet.count) / sampleRate
             // Drop expired or overlapping frames without replaying earlier audio.
             let floor = max(now, queuedUntil ?? -.infinity)
             guard end > floor else { return .milliseconds(1) }
-            let skip = min(sample.sampleCount, Int(max(0, (floor - start) * format.sampleRate).rounded()))
-            guard skip < sample.sampleCount else { return .milliseconds(1) }
+            let skip = Int(min(Double(packet.count), max(0, (floor - start) * sampleRate).rounded()))
+            guard skip < packet.count else { return .milliseconds(1) }
             let level = amplitude
             gain.set(level)
-            guard let processed = Self.copyBoosted(sample, format: format.formatDescription, gain: gain, skip: skip) else {
+            guard packet.enqueue(skip, level, gain, renderer) else {
                 refuse("Decoded PCM does not match the requested speaker format")
                 return nil
             }
-            processed.withUnsafeSampleBuffer { renderer.enqueue($0) }
             let old = appliedAmplitude
             enqueuedAmplitude = level
             if old != appliedAmplitude { notifyChange() }
-            if firstPTS == nil { firstPTS = start + Double(skip) / format.sampleRate }
+            if firstPTS == nil { firstPTS = start + Double(skip) / sampleRate }
             queuedUntil = end
             lastData = .now
             return .nanoseconds(0)
@@ -270,6 +325,8 @@ private final class StreamingGainFeeder: @unchecked Sendable {
     /// Never mutate the decoder's shared storage. Preserve any supplied speaker
     /// layout; when AVFoundation supplies only the requested ASBD, use the
     /// corresponding standard AudioUnit mono/stereo/5.1/7.1 layout.
+    #if compiler(>=6.4)
+    @available(iOS 27, tvOS 27, macOS 27, visionOS 27, *)
     static func copyBoosted(_ input: CMReadySampleBuffer<CMSampleBuffer.DynamicContent>,
                             format: CMAudioFormatDescription, gain: VideoVolumeGain, skip: Int)
         -> CMReadySampleBuffer<CMReadOnlyDataBlockBuffer>? {
@@ -298,5 +355,5 @@ private final class StreamingGainFeeder: @unchecked Sendable {
             }
         }
     }
+    #endif
 }
-#endif

@@ -42,20 +42,6 @@ extension AetherEngine {
         return (layout, rate > 0 ? rate : 48_000)
     }
 
-    /// The selected track can move to live PCM gain with one playhead-preserving reload.
-    /// Never change a receiver's picture, stop a recording, or move an unrepresentable source.
-    public var videoGainReloadTrack: TrackInfo? {
-        guard isSessionReady, videoRoute == .loopback, !isLive, !isSeeking, canSeek, sessionReloadRefusal == nil,
-              !pictureInPictureActive, !externalPlaybackHoldsThePicture, activeRecording == nil,
-              loadedOptions.preferredDecodePath == .automatic, currentAVPlayerItem?.audioMix == nil,
-              audioDelivery == .streamCopy || audioDelivery == .bridged,
-              !supportsVideoVolumeGain, !supportsSurroundVideoVolumeGain,
-              let track = gainTrack else { return nil }
-        var proposed = loadedOptions
-        proposed.preferredDecodePath = .software
-        return decodePathRefusal(for: proposed) == nil ? track : nil
-    }
-
     nonisolated static func selectedGainTrack(_ tracks: [TrackInfo], active: Int?) -> TrackInfo? {
         if let active { return tracks.first { $0.id == active } }
         return tracks.count == 1 ? tracks.first : nil
@@ -66,19 +52,17 @@ extension AetherEngine {
     public var hasStreamingVideoGainOutput: Bool { streamingGain != nil }
 
     private var canMixVideoAudio: Bool {
-        #if compiler(>=6.4)
-        guard #available(iOS 27, tvOS 27, macOS 27, visionOS 27, *),
-              isSessionReady, playbackBackend != .audio,
+        guard isSessionReady, playbackBackend != .audio,
               ((videoRoute == .loopback && (audioDelivery == .streamCopy || audioDelivery == .bridged))
                   || (videoRoute == .remoteBypass && audioDelivery == .playerManaged)),
               let player = currentAVPlayer, !externalPlaybackHoldsThePicture,
-              let item = player.currentItem, item === currentAVPlayerItem,
+              let item = player.currentItem, item === currentAVPlayerItem, !item.asset.hasProtectedContent,
               !(item === refusedVideoGainItem && gainTrack?.id == refusedVideoGainTrackID),
               item.audioMix == nil else { return false }
-        return true
-        #else
-        return false
+        #if compiler(>=6.4)
+        if #available(iOS 27, tvOS 27, macOS 27, visionOS 27, *) { return true }
         #endif
+        return videoRoute == .loopback && !isLive && nativeVideoSession != nil
     }
 
     nonisolated static func requiresSurroundChoice(_ track: TrackInfo) -> Bool {
@@ -132,17 +116,28 @@ extension AetherEngine {
             return true
         }
         guard amplitude != 1 else { return true }
-        #if compiler(>=6.4)
-        guard #available(iOS 27, tvOS 27, macOS 27, visionOS 27, *), let player = currentAVPlayer else { return false }
+        guard let player = currentAVPlayer else { return false }
         let id = UUID()
-        guard let output = StreamingVideoGain(player: player, item: item, sampleRate: Double(format.rate),
-                                              layout: format.layout, amplitude: amplitude, changed: { [weak self] in
+        let changed: @MainActor () -> Void = { [weak self] in
             guard let self, self.videoGainInstallation == id else { return }
             self.onStreamingVideoGainChanged?()
-        }, failed: { [weak self, weak item] reason in
+        }
+        let failed: @MainActor (String) -> Void = { [weak self, weak item] reason in
             guard let self, let item, self.videoGainInstallation == id else { return }
             self.refuseVideoGain(on: item, reason: reason)
-        }) else {
+        }
+        let output: StreamingVideoGain?
+        #if compiler(>=6.4)
+        if #available(iOS 27, tvOS 27, macOS 27, visionOS 27, *) {
+            output = StreamingVideoGain(player: player, item: item, sampleRate: Double(format.rate),
+                layout: format.layout, amplitude: amplitude, changed: changed, failed: failed)
+        } else {
+            output = remuxGain(player: player, item: item, format: format, amplitude: amplitude, changed: changed, failed: failed)
+        }
+        #else
+        output = remuxGain(player: player, item: item, format: format, amplitude: amplitude, changed: changed, failed: failed)
+        #endif
+        guard let output else {
             refuseVideoGain(on: item, reason: "Unsupported audio format")
             return false
         }
@@ -153,9 +148,15 @@ extension AetherEngine {
         videoGainItem = item
         streamingGain = output
         return true
-        #else
-        return false
-        #endif
+    }
+
+    private func remuxGain(player: AVPlayer, item: AVPlayerItem, format: (layout: AudioChannelLayoutTag, rate: Int),
+                           amplitude: Float, changed: @escaping @MainActor () -> Void,
+                           failed: @escaping @MainActor (String) -> Void) -> StreamingVideoGain? {
+        guard videoRoute == .loopback, !isLive, let session = nativeVideoSession else { return nil }
+        let samples = RemuxGainSamples(session: session, axis: presentationAxisMirror, sampleRate: format.rate, layout: format.layout)
+        return StreamingVideoGain(player: player, item: item, source: samples, sampleRate: Double(format.rate),
+                                  amplitude: amplitude, changed: changed, failed: failed)
     }
 
     private func refuseVideoGain(on item: AVPlayerItem, reason: String) {
