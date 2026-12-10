@@ -16,8 +16,8 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
     }
     private let delivery = OSAllocatedUnfairLock(initialState: Delivery())
 
-    init(session: HLSVideoEngine, axis: AtomicPresentationAxisMap, sampleRate: Int, layout: AudioChannelLayoutTag) {
-        cursor = Cursor(session: session, axis: axis, rate: sampleRate, layout: layout)
+    init(session: HLSVideoEngine, axis: AtomicPresentationAxisMap, planOrigin: Double, sampleRate: Int, layout: AudioChannelLayoutTag) {
+        cursor = Cursor(session: session, axis: axis, planOrigin: planOrigin, rate: sampleRate, layout: layout)
     }
 
     func reset() {
@@ -50,6 +50,7 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
     private final class Cursor {
         let session: HLSVideoEngine
         let axis: AtomicPresentationAxisMap
+        let planOrigin: Double
         let rate: Int
         let layout: AudioChannelLayoutTag
         var generation: Int?
@@ -59,9 +60,10 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
         var initData: Data?
         var carried: Double = 0
 
-        init(session: HLSVideoEngine, axis: AtomicPresentationAxisMap, rate: Int, layout: AudioChannelLayoutTag) {
+        init(session: HLSVideoEngine, axis: AtomicPresentationAxisMap, planOrigin: Double, rate: Int, layout: AudioChannelLayoutTag) {
             self.session = session
             self.axis = axis
+            self.planOrigin = planOrigin
             self.rate = rate
             self.layout = layout
         }
@@ -74,7 +76,7 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
             let mapping = axis.get()
             guard let sourceNow = mapping.sourceSeconds(forItemSeconds: time) else { return [] }
             if demux == nil {
-                let target = nextPlanTime ?? max(0, sourceNow - session.firstKeyframeSeconds)
+                let target = nextPlanTime ?? max(0, sourceNow - planOrigin)
                 guard let source = session.scrubThumbnailSource(atSeconds: target),
                       source.startSeconds + source.durationSeconds > target,
                       let offset = source.carriedOffset, let reader = source.makeReader() else { return [] }

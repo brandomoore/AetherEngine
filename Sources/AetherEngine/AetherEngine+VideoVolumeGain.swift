@@ -62,7 +62,12 @@ extension AetherEngine {
         #if compiler(>=6.4)
         if #available(iOS 27, tvOS 27, macOS 27, visionOS 27, *) { return true }
         #endif
-        return videoRoute == .loopback && !isLive && nativeVideoSession != nil
+        return videoRoute == .loopback && nativeVideoSession != nil && (!isLive || liveGainOffset != nil)
+    }
+
+    private var liveGainOffset: Double? {
+        guard isLive, let host = nativeHost, liveItemAxisStatedGeneration == host.itemGeneration else { return nil }
+        return liveItemAxisOffsetSeconds
     }
 
     nonisolated static func requiresSurroundChoice(_ track: TrackInfo) -> Bool {
@@ -153,8 +158,18 @@ extension AetherEngine {
     private func remuxGain(player: AVPlayer, item: AVPlayerItem, format: (layout: AudioChannelLayoutTag, rate: Int),
                            amplitude: Float, changed: @escaping @MainActor () -> Void,
                            failed: @escaping @MainActor (String) -> Void) -> StreamingVideoGain? {
-        guard videoRoute == .loopback, !isLive, let session = nativeVideoSession else { return nil }
-        let samples = RemuxGainSamples(session: session, axis: presentationAxisMirror, sampleRate: format.rate, layout: format.layout)
+        guard videoRoute == .loopback, let session = nativeVideoSession else { return nil }
+        let axis: AtomicPresentationAxisMap
+        if isLive {
+            // Live fragments are stamped on the producer output clock. Each item's
+            // first playlist states the fixed offset from its own zero to that clock.
+            guard let offset = liveGainOffset else { return nil }
+            axis = AtomicPresentationAxisMap(.anchored(shiftSeconds: offset))
+        } else {
+            axis = presentationAxisMirror
+        }
+        let samples = RemuxGainSamples(session: session, axis: axis, planOrigin: isLive ? 0 : session.firstKeyframeSeconds,
+                                       sampleRate: format.rate, layout: format.layout)
         return StreamingVideoGain(player: player, item: item, source: samples, sampleRate: Double(format.rate),
                                   amplitude: amplitude, changed: changed, failed: failed)
     }

@@ -164,6 +164,14 @@ private final class StreamingGainFeeder: @unchecked Sendable {
     private var firstBuffer = true
     private var lastData = ContinuousClock.now
     private var waitingForClockSince: ContinuousClock.Instant?
+    #if DEBUG
+    private var loggedHandoff = false
+    private func noteHandoff(_ reason: String) {
+        guard !loggedHandoff, nativeVolume != nil else { return }
+        loggedHandoff = true
+        EngineLog.emit("[VideoGain] \(reason); playhead=\(item.currentTime().seconds) tail=\(queuedUntil ?? .nan) renderer=\(sync.currentTime().seconds) rate=\(sync.rate) ready=\(renderer.isReadyForMoreMediaData)", category: .engine)
+    }
+    #endif
     private let changed: @MainActor () -> Void
     private let failed: @MainActor (String) -> Void
 
@@ -226,6 +234,9 @@ private final class StreamingGainFeeder: @unchecked Sendable {
 
     func resetQueue() {
         guard !stopped else { return }
+        #if DEBUG
+        noteHandoff("Audio queue reset")
+        #endif
         let wasActive = nativeVolume != nil
         restoreNative()
         renderer.flush()
@@ -272,6 +283,9 @@ private final class StreamingGainFeeder: @unchecked Sendable {
         }
         lastItemTime = now
         if let end = queuedUntil, rate > 0, nativeVolume != nil, end - now < 0.045 * Double(rate) {
+            #if DEBUG
+            noteHandoff("Low queued audio")
+            #endif
             restoreNative()
             notifyChange()
         }
@@ -301,6 +315,9 @@ private final class StreamingGainFeeder: @unchecked Sendable {
             let start = packet.start
             guard start.isFinite else { refuse("Invalid audio timestamp"); return nil }
             if let tail = queuedUntil, start - tail > 1.5 / sampleRate {
+                #if DEBUG
+                noteHandoff("Noncontiguous audio at \(start)")
+                #endif
                 resetQueue()
             }
             let end = start + Double(packet.count) / sampleRate
