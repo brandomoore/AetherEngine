@@ -254,6 +254,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// for video-only. For demuxed-audio sessions indexes the SIDE demuxer. Set once in `start()`;
     /// host reads this to avoid triggering a pointless reload of the track already on air.
     public private(set) var activeAudioSourceStreamIndex: Int32 = -1
+    private(set) var servedGainFormat: (channels: Int, layout: String?, sampleRate: Int)?
 
     /// Audio tracks from the side demuxer, snapshotted at `start()`. Empty for muxed-audio sessions.
     public private(set) var companionAudioTracks: [TrackInfo] = []
@@ -2712,6 +2713,12 @@ public final class HLSVideoEngine: @unchecked Sendable {
         // (the PCM bed's codecpar carries its own, the bridge states it all the same).
         let servedAudioChannels: Int? = savedAudioConfig.map {
             $0.bridge?.servedChannelCount ?? Int($0.codecpar.pointee.ch_layout.nb_channels)
+        }
+        servedGainFormat = savedAudioConfig.flatMap { config in
+            let parameters = config.codecpar.pointee
+            guard let channels = servedAudioChannels, channels == Int(parameters.ch_layout.nb_channels) else { return nil }
+            var layout = parameters.ch_layout
+            return (channels, Demuxer.channelLayoutDescription(&layout), Int(parameters.sample_rate))
         }
         let servedAudioIsAtmosStreamCopy =
             audioIsAtmosStreamCopy && audioDelivery == .streamCopy && savedAudioConfig != nil

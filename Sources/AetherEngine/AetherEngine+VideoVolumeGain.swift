@@ -5,7 +5,7 @@ extension AetherEngine {
     public var supportsVideoVolumeGain: Bool {
         guard isSessionReady, playbackBackend != .audio else { return false }
         if softwareHost?.videoGainOutput != nil { return true }
-        return canMixVideoAudio && gainTrack.flatMap(Self.videoMixLayout) != nil
+        return canMixVideoAudio && gainTrack.map { !Self.requiresSurroundChoice($0) } == true && streamingFormat != nil
     }
 
     /// Only an explicit viewer choice may replace native object playback with channel PCM.
@@ -15,7 +15,7 @@ extension AetherEngine {
 
     private var surroundGainTrack: TrackInfo? {
         guard let track = gainTrack, Self.requiresSurroundChoice(track),
-              Self.channelLayout(for: track) != nil else { return nil }
+              streamingFormat != nil else { return nil }
         return track
     }
 
@@ -23,14 +23,34 @@ extension AetherEngine {
         Self.selectedGainTrack(audioTracks, active: activeAudioTrackIndex)
     }
 
+    public var selectedSpatialGainTrackID: Int? {
+        gainTrack.flatMap { Self.requiresSurroundChoice($0) ? $0.id : nil }
+    }
+
+    private var streamingFormat: (layout: AudioChannelLayoutTag, rate: Int)? {
+        guard let track = gainTrack else { return nil }
+        let channels: Int, name: String?, rate: Int
+        if videoRoute == .loopback {
+            guard let session = nativeVideoSession, session.activeAudioSourceStreamIndex == track.id,
+                  let served = session.servedGainFormat else { return nil }
+            (channels, name, rate) = served
+        } else {
+            (channels, name, rate) = (track.channels, track.channelLayout, track.sampleRate)
+        }
+        guard let layout = Self.gainLayout(channels: channels, name: name), (0...768_000).contains(rate) else { return nil }
+        // AVPlayer converts to the requested PCM rate; 48 kHz is a request, not a source format claim.
+        return (layout, rate > 0 ? rate : 48_000)
+    }
+
     /// The selected track can move to live PCM gain with one playhead-preserving reload.
     /// Never change a receiver's picture, stop a recording, or move an unrepresentable source.
     public var videoGainReloadTrack: TrackInfo? {
-        guard isSessionReady, videoRoute == .loopback, canSeek, sessionReloadRefusal == nil,
-              !externalPlaybackHoldsThePicture, activeRecording == nil,
+        guard isSessionReady, videoRoute == .loopback, !isLive, !isSeeking, canSeek, sessionReloadRefusal == nil,
+              !pictureInPictureActive, !externalPlaybackHoldsThePicture, activeRecording == nil,
+              loadedOptions.preferredDecodePath == .automatic, currentAVPlayerItem?.audioMix == nil,
               audioDelivery == .streamCopy || audioDelivery == .bridged,
               !supportsVideoVolumeGain, !supportsSurroundVideoVolumeGain,
-              let track = gainTrack, !Self.requiresSurroundChoice(track) else { return nil }
+              let track = gainTrack else { return nil }
         var proposed = loadedOptions
         proposed.preferredDecodePath = .software
         return decodePathRefusal(for: proposed) == nil ? track : nil
@@ -67,13 +87,17 @@ extension AetherEngine {
             || (track.codec == "eac3" && track.channels >= 6)
     }
 
-    nonisolated static func videoMixLayout(_ track: TrackInfo) -> AudioChannelLayoutTag? {
-        requiresSurroundChoice(track) ? nil : channelLayout(for: track)
-    }
-
-    private nonisolated static func channelLayout(for track: TrackInfo) -> AudioChannelLayoutTag? {
-        guard [1, 2, 6, 8].contains(track.channels) else { return nil }
-        return audioChannelLayoutTag(for: Int32(track.channels))
+    nonisolated static func gainLayout(channels: Int, name: String?) -> AudioChannelLayoutTag? {
+        switch (channels, name) {
+        case (1, "mono"), (2, "stereo"), (3, "2.1"), (4, "4.0"), (5, "5.0"), (5, "5.0(side)"),
+             (6, "5.1"), (6, "5.1(side)"), (7, "6.1(back)"), (8, "7.1"):
+            return audioChannelLayoutTag(for: Int32(channels))
+        case (3, "3.0"): return kAudioChannelLayoutTag_MPEG_3_0_A
+        case (4, "quad"): return kAudioChannelLayoutTag_Quadraphonic
+        case (1, nil), (2, nil), (6, nil), (8, nil):
+            return audioChannelLayoutTag(for: Int32(channels))
+        default: return nil
+        }
     }
 
     /// Linear amplitude: 1 means original samples; 4 means +300%. No seek or item reload.
@@ -84,25 +108,25 @@ extension AetherEngine {
         }
         if amplitude == 1 { clearVideoGainMix(); return true }
         guard supportsVideoVolumeGain, let item = currentAVPlayerItem else { return false }
-        guard let track = gainTrack, let layout = Self.videoMixLayout(track) else { return false }
-        return setStreamingGain(amplitude, on: item, track: track, layout: layout)
+        guard let track = gainTrack, let format = streamingFormat else { return false }
+        return setStreamingGain(amplitude, on: item, track: track, format: format)
     }
 
     /// At unity remove the mix itself so Apple can render the original spatial presentation again.
     @discardableResult public func setSurroundVideoVolumeGain(_ amplitude: Float) -> Bool {
         guard (1...4).contains(amplitude), supportsSurroundVideoVolumeGain,
-              let item = currentAVPlayerItem, let track = surroundGainTrack else { return false }
+              let item = currentAVPlayerItem, let track = surroundGainTrack, let format = streamingFormat else { return false }
         if amplitude == 1 {
             clearVideoGainMix()
             return true
         }
-        return setStreamingGain(amplitude, on: item, track: track,
-                                layout: audioChannelLayoutTag(for: Int32(track.channels)))
+        return setStreamingGain(amplitude, on: item, track: track, format: format)
     }
 
     private func setStreamingGain(_ amplitude: Float, on item: AVPlayerItem, track: TrackInfo,
-                                  layout: AudioChannelLayoutTag) -> Bool {
-        if item !== videoGainItem || track.id != videoGainTrackID { clearVideoGainMix() }
+                                  format: (layout: AudioChannelLayoutTag, rate: Int)) -> Bool {
+        if item !== videoGainItem || track.id != videoGainTrackID || videoGainLayout != format.layout
+            || videoGainSampleRate != format.rate { clearVideoGainMix() }
         if let streamingGain {
             streamingGain.set(amplitude)
             return true
@@ -111,9 +135,8 @@ extension AetherEngine {
         #if compiler(>=6.4)
         guard #available(iOS 27, tvOS 27, macOS 27, visionOS 27, *), let player = currentAVPlayer else { return false }
         let id = UUID()
-        let rate = track.sampleRate > 0 ? track.sampleRate : 48_000
-        guard let output = StreamingVideoGain(player: player, item: item, sampleRate: Double(rate),
-                                              layout: layout, amplitude: amplitude, changed: { [weak self] in
+        guard let output = StreamingVideoGain(player: player, item: item, sampleRate: Double(format.rate),
+                                              layout: format.layout, amplitude: amplitude, changed: { [weak self] in
             guard let self, self.videoGainInstallation == id else { return }
             self.onStreamingVideoGainChanged?()
         }, failed: { [weak self, weak item] reason in
@@ -124,6 +147,8 @@ extension AetherEngine {
             return false
         }
         videoGainTrackID = track.id
+        videoGainLayout = format.layout
+        videoGainSampleRate = format.rate
         videoGainInstallation = id
         videoGainItem = item
         streamingGain = output

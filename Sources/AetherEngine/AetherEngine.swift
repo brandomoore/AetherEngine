@@ -8482,6 +8482,8 @@ public final class AetherEngine: ObservableObject {
     weak var videoGainItem: AVPlayerItem?
     var streamingGain: (any StreamingGainOutput)?
     var videoGainTrackID: Int?
+    var videoGainLayout: AudioChannelLayoutTag?
+    var videoGainSampleRate: Int?
     var videoGainInstallation: UUID?
     /// Item currently loaded into `currentAVPlayer` (#260). Published separately because items are swapped in
     /// place (`replaceCurrentItem`, on every audio-track reload and episode autoplay) without the player itself
