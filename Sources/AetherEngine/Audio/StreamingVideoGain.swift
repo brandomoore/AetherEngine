@@ -14,7 +14,7 @@ struct StreamingGainPacket: @unchecked Sendable {
     let start: Double
     let count: Int
     let restarted: Bool
-    let enqueue: (Int, Float, VideoVolumeGain, AVSampleBufferAudioRenderer) -> Bool
+    let render: (Int, Float, VideoVolumeGain, (CMSampleBuffer) -> Void) -> Bool
 }
 
 protocol StreamingGainSamples: AnyObject, Sendable {
@@ -133,10 +133,10 @@ private final class PlayerGainSamples: StreamingGainSamples, @unchecked Sendable
         guard let result = output.nextAvailableSampleBuffer() else { return nil }
         let sample = result.sampleBuffer
         return StreamingGainPacket(start: sample.withUnsafeSampleBuffer { $0.outputPresentationTimeStamp.seconds },
-            count: sample.sampleCount, restarted: result.sequenceWasRestarted) { [format] skip, _, gain, renderer in
+            count: sample.sampleCount, restarted: result.sequenceWasRestarted) { [format] skip, _, gain, consume in
             guard let pcm = StreamingVideoGain.copyBoosted(sample, format: format.formatDescription, gain: gain,
                                                            skip: skip) else { return false }
-            pcm.withUnsafeSampleBuffer { renderer.enqueue($0) }
+            pcm.withUnsafeSampleBuffer { consume($0) }
             return true
         }
     }
@@ -166,15 +166,10 @@ private final class StreamingGainFeeder: @unchecked Sendable {
     private var waitingForClockSince: ContinuousClock.Instant?
     #if DEBUG
     private var loggedHandoff = false
-    private var longestFeed = Duration.zero
-    private var longestWait = Duration.zero
-    private var lastFeedEnd: ContinuousClock.Instant?
-    private var unavailableReads = 0
-    private var backpressure = 0
     private func noteHandoff(_ reason: String) {
         guard !loggedHandoff, nativeVolume != nil else { return }
         loggedHandoff = true
-        EngineLog.emit("[VideoGain] \(reason); playhead=\(item.currentTime().seconds) tail=\(queuedUntil ?? .nan) renderer=\(sync.currentTime().seconds) rate=\(sync.rate) ready=\(renderer.isReadyForMoreMediaData) work=\(longestFeed) wait=\(longestWait) empty=\(unavailableReads) backpressure=\(backpressure)", category: .engine)
+        EngineLog.emit("[VideoGain] \(reason); playhead=\(item.currentTime().seconds) tail=\(queuedUntil ?? .nan) renderer=\(sync.currentTime().seconds) rate=\(sync.rate)", category: .engine)
     }
     #endif
     private let changed: @MainActor () -> Void
@@ -253,11 +248,6 @@ private final class StreamingGainFeeder: @unchecked Sendable {
     }
 
     private func feed() -> DispatchTimeInterval? {
-        #if DEBUG
-        let began = ContinuousClock.now
-        if let lastFeedEnd { longestWait = max(longestWait, began - lastFeedEnd) }
-        defer { lastFeedEnd = .now; longestFeed = max(longestFeed, began.duration(to: .now)) }
-        #endif
         guard let player, player.currentItem === item, !player.isExternalPlaybackActive,
               item.status != .failed, renderer.status != .failed,
               source.itemOutput.map({ item.outputs.contains($0) }) != false else {
@@ -311,19 +301,8 @@ private final class StreamingGainFeeder: @unchecked Sendable {
         }
         let packet: StreamingGainPacket?
         do {
-            if (queuedUntil ?? -.infinity) < now + 0.28 * max(1, Double(rate)) {
-                if renderer.isReadyForMoreMediaData {
-                    packet = try source.next(at: now)
-                    #if DEBUG
-                    if packet == nil { unavailableReads += 1 }
-                    #endif
-                } else {
-                    packet = nil
-                    #if DEBUG
-                    backpressure += 1
-                    #endif
-                }
-            } else { packet = nil }
+            packet = (queuedUntil ?? -.infinity) < now + 0.28 * max(1, Double(rate)) && renderer.isReadyForMoreMediaData
+                ? try source.next(at: now) : nil
         } catch {
             refuse("Could not decode the selected remux audio: \(error)")
             return nil
@@ -351,7 +330,7 @@ private final class StreamingGainFeeder: @unchecked Sendable {
             guard skip < packet.count else { return .milliseconds(1) }
             let level = amplitude
             gain.set(level)
-            guard packet.enqueue(skip, level, gain, renderer) else {
+            guard packet.render(skip, level, gain, renderer.enqueue) else {
                 refuse("Decoded PCM does not match the requested speaker format")
                 return nil
             }

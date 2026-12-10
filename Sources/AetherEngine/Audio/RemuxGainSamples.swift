@@ -124,11 +124,11 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
                     guard start + Double(pcm.numSamples) / Double(rate) > time else { continue }
                     let pts = CMTime(value: tick, timescale: Int32(rate))
                     packets.append(StreamingGainPacket(start: pts.seconds, count: pcm.numSamples, restarted: false) {
-                        skip, level, gain, renderer in
+                        skip, level, gain, consume in
                         let input = AudioDelayBuffer.trim(pcm, format: format, bytesPerFrame: Int(asbd.mBytesPerFrame),
                                                           skipping: skip, startPTS: pts)
                         guard let input, let boosted = gain.copyForOutput(input, amplitude: level) else { return false }
-                        renderer.enqueue(boosted)
+                        consume(boosted)
                         return true
                     })
                     frames += pcm.numSamples
