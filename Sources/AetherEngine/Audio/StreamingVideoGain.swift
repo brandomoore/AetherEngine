@@ -166,10 +166,15 @@ private final class StreamingGainFeeder: @unchecked Sendable {
     private var waitingForClockSince: ContinuousClock.Instant?
     #if DEBUG
     private var loggedHandoff = false
+    private var longestFeed = Duration.zero
+    private var longestWait = Duration.zero
+    private var lastFeedEnd: ContinuousClock.Instant?
+    private var unavailableReads = 0
+    private var backpressure = 0
     private func noteHandoff(_ reason: String) {
         guard !loggedHandoff, nativeVolume != nil else { return }
         loggedHandoff = true
-        EngineLog.emit("[VideoGain] \(reason); playhead=\(item.currentTime().seconds) tail=\(queuedUntil ?? .nan) renderer=\(sync.currentTime().seconds) rate=\(sync.rate) ready=\(renderer.isReadyForMoreMediaData)", category: .engine)
+        EngineLog.emit("[VideoGain] \(reason); playhead=\(item.currentTime().seconds) tail=\(queuedUntil ?? .nan) renderer=\(sync.currentTime().seconds) rate=\(sync.rate) ready=\(renderer.isReadyForMoreMediaData) work=\(longestFeed) wait=\(longestWait) empty=\(unavailableReads) backpressure=\(backpressure)", category: .engine)
     }
     #endif
     private let changed: @MainActor () -> Void
@@ -248,6 +253,11 @@ private final class StreamingGainFeeder: @unchecked Sendable {
     }
 
     private func feed() -> DispatchTimeInterval? {
+        #if DEBUG
+        let began = ContinuousClock.now
+        if let lastFeedEnd { longestWait = max(longestWait, began - lastFeedEnd) }
+        defer { lastFeedEnd = .now; longestFeed = max(longestFeed, began.duration(to: .now)) }
+        #endif
         guard let player, player.currentItem === item, !player.isExternalPlaybackActive,
               item.status != .failed, renderer.status != .failed,
               source.itemOutput.map({ item.outputs.contains($0) }) != false else {
@@ -255,7 +265,9 @@ private final class StreamingGainFeeder: @unchecked Sendable {
             return nil
         }
         guard let base = item.timebase else { return waitForClock() }
-        let time = CMTimebaseGetTime(base)
+        let hostClock = CMClockGetHostTimeClock()
+        let hostTime = CMClockGetTime(hostClock)
+        let time = CMSyncConvertTime(hostTime, from: hostClock, to: base)
         let now = time.seconds
         let rate = Float(CMTimebaseGetEffectiveRate(base))
         guard now.isFinite, now >= 0 else { return waitForClock() }
@@ -269,7 +281,7 @@ private final class StreamingGainFeeder: @unchecked Sendable {
         }
         let drift = abs(sync.currentTime().seconds - now)
         if rate != lastRate || drift > 0.040 {
-            sync.setRate(rate, time: time)
+            sync.setRate(rate, time: time, atHostTime: hostTime)
             lastRate = rate
         }
         let muted = nativeVolume == nil || player.isMuted
@@ -299,8 +311,19 @@ private final class StreamingGainFeeder: @unchecked Sendable {
         }
         let packet: StreamingGainPacket?
         do {
-            packet = (queuedUntil ?? -.infinity) < now + 0.28 * max(1, Double(rate)) && renderer.isReadyForMoreMediaData
-                ? try source.next(at: now) : nil
+            if (queuedUntil ?? -.infinity) < now + 0.28 * max(1, Double(rate)) {
+                if renderer.isReadyForMoreMediaData {
+                    packet = try source.next(at: now)
+                    #if DEBUG
+                    if packet == nil { unavailableReads += 1 }
+                    #endif
+                } else {
+                    packet = nil
+                    #if DEBUG
+                    backpressure += 1
+                    #endif
+                }
+            } else { packet = nil }
         } catch {
             refuse("Could not decode the selected remux audio: \(error)")
             return nil
