@@ -98,7 +98,7 @@ struct AudioDelayBuffer {
     }
 
     static func trim(_ buffer: CMSampleBuffer, format: CMFormatDescription,
-                     bytesPerFrame: Int, skipping skip: Int) -> CMSampleBuffer? {
+                     bytesPerFrame: Int, skipping skip: Int, startPTS: CMTime? = nil) -> CMSampleBuffer? {
         guard let data = CMSampleBufferGetDataBuffer(buffer), bytesPerFrame > 0,
               skip >= 0, skip < buffer.numSamples, buffer.numSamples <= data.dataLength / bytesPerFrame else { return nil }
         let samples = buffer.numSamples - skip
@@ -112,7 +112,7 @@ struct AudioDelayBuffer {
         guard CMSampleBufferGetSampleTimingInfo(buffer, at: 0, timingInfoOut: &timing) == noErr,
               timing.duration.isNumeric, timing.duration.seconds > 0 else { return nil }
         let elapsed = CMTimeMultiplyByFloat64(timing.duration, multiplier: Double(skip))
-        timing.presentationTimeStamp = CMTimeAdd(timing.presentationTimeStamp, elapsed)
+        timing.presentationTimeStamp = CMTimeAdd(startPTS ?? timing.presentationTimeStamp, elapsed)
         if timing.decodeTimeStamp.isNumeric {
             timing.decodeTimeStamp = CMTimeAdd(timing.decodeTimeStamp, elapsed)
         }

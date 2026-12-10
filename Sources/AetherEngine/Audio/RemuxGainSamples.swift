@@ -82,14 +82,14 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
                 try opened.open(reader: reader, formatHint: "mp4")
                 let index = opened.audioStreamIndex
                 guard index >= 0, let stream = opened.stream(at: index),
-                      opened.audioTrackInfos().count == 1 else { throw Failure.unrepresentable }
+                      opened.audioTrackInfos().count == 1 else { throw Failure.audioStream }
                 opened.discardAllStreamsExcept([index])
                 if initData != source.initData || decoder == nil {
                     let fresh = AudioDecoder()
                     fresh.nativeGainLayout = layout
                     try fresh.open(stream: stream)
                     guard fresh.sampleRate == rate,
-                          fresh.channels == (layout & 0xffff) else { throw Failure.unrepresentable }
+                          fresh.channels == (layout & 0xffff) else { throw Failure.format }
                     decoder = fresh
                     initData = source.initData
                 }
@@ -112,21 +112,19 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
                 for pcm in decoder.decode(packet: packet) {
                     let raw = pcm.presentationTimeStamp.seconds
                     guard raw.isFinite, let start = mapping.itemSeconds(forSourceSeconds: raw + carried),
-                          let format = pcm.formatDescription,
+                          let tick = SourceTimestampBounds.roundedTicks(start * Double(rate)) else { throw Failure.timestamp }
+                    guard let format = pcm.formatDescription,
                           let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
                           asbd.mSampleRate == Double(rate),
                           asbd.mChannelsPerFrame == (layout & 0xffff) else {
-                        throw Failure.unrepresentable
+                        throw Failure.format
                     }
                     guard start + Double(pcm.numSamples) / Double(rate) > time else { continue }
-                    let shifted = AudioOutput.retimed(pcm, by: CMTime(seconds: start - raw, preferredTimescale: Int32(rate)))
-                    guard abs(shifted.presentationTimeStamp.seconds - start) < 1 / Double(rate) else {
-                        throw Failure.unrepresentable
-                    }
-                    packets.append(StreamingGainPacket(start: start, count: pcm.numSamples, restarted: false) {
+                    let pts = CMTime(value: tick, timescale: Int32(rate))
+                    packets.append(StreamingGainPacket(start: pts.seconds, count: pcm.numSamples, restarted: false) {
                         skip, level, gain, renderer in
-                        let input = skip == 0 ? shifted : AudioDelayBuffer.trim(shifted, format: format,
-                            bytesPerFrame: Int(asbd.mBytesPerFrame), skipping: skip)
+                        let input = AudioDelayBuffer.trim(pcm, format: format, bytesPerFrame: Int(asbd.mBytesPerFrame),
+                                                          skipping: skip, startPTS: pts)
                         guard let input, let boosted = gain.copyForOutput(input, amplitude: level) else { return false }
                         renderer.enqueue(boosted)
                         return true
@@ -137,6 +135,6 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
             }
             return packets
         }
-        enum Failure: Error { case unrepresentable }
+        enum Failure: String, Error { case audioStream, format, timestamp }
     }
 }

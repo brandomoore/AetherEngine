@@ -288,7 +288,7 @@ private final class StreamingGainFeeder: @unchecked Sendable {
             packet = (queuedUntil ?? -.infinity) < now + 0.28 * max(1, Double(rate)) && renderer.isReadyForMoreMediaData
                 ? try source.next(at: now) : nil
         } catch {
-            refuse("Could not decode the selected remux audio")
+            refuse("Could not decode the selected remux audio: \(error)")
             return nil
         }
         if let packet {
