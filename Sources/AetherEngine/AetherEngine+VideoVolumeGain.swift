@@ -169,7 +169,7 @@ extension AetherEngine {
             axis = presentationAxisMirror
         }
         let samples = RemuxGainSamples(session: session, axis: axis, planOrigin: isLive ? 0 : session.firstKeyframeSeconds,
-                                       sampleRate: format.rate, layout: format.layout)
+                                       vodItem: isLive ? nil : item, sampleRate: format.rate, layout: format.layout)
         return StreamingVideoGain(player: player, item: item, source: samples, sampleRate: Double(format.rate),
                                   amplitude: amplitude, changed: changed, failed: failed)
     }

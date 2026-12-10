@@ -16,8 +16,9 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
     }
     private let delivery = OSAllocatedUnfairLock(initialState: Delivery())
 
-    init(session: HLSVideoEngine, axis: AtomicPresentationAxisMap, planOrigin: Double, sampleRate: Int, layout: AudioChannelLayoutTag) {
-        cursor = Cursor(session: session, axis: axis, planOrigin: planOrigin, rate: sampleRate, layout: layout)
+    init(session: HLSVideoEngine, axis: AtomicPresentationAxisMap, planOrigin: Double, vodItem: AVPlayerItem?,
+         sampleRate: Int, layout: AudioChannelLayoutTag) {
+        cursor = Cursor(session: session, axis: axis, planOrigin: planOrigin, vodItem: vodItem, rate: sampleRate, layout: layout)
     }
 
     func reset() {
@@ -51,6 +52,7 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
         let session: HLSVideoEngine
         let axis: AtomicPresentationAxisMap
         let planOrigin: Double
+        let vodItem: AVPlayerItem?
         let rate: Int
         let layout: AudioChannelLayoutTag
         var generation: Int?
@@ -59,29 +61,60 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
         var nextPlanTime: Double?
         var initData: Data?
         var carried: Double = 0
+        var placed: (carried: Double, shift: Double)?
 
-        init(session: HLSVideoEngine, axis: AtomicPresentationAxisMap, planOrigin: Double, rate: Int, layout: AudioChannelLayoutTag) {
+        init(session: HLSVideoEngine, axis: AtomicPresentationAxisMap, planOrigin: Double, vodItem: AVPlayerItem?,
+             rate: Int, layout: AudioChannelLayoutTag) {
             self.session = session
             self.axis = axis
             self.planOrigin = planOrigin
+            self.vodItem = vodItem
             self.rate = rate
             self.layout = layout
         }
 
         func read(at time: Double, epoch: Int) throws -> [StreamingGainPacket] {
             if generation != epoch {
-                demux = nil; decoder = nil; nextPlanTime = nil; initData = nil
+                demux = nil; decoder = nil; nextPlanTime = nil; initData = nil; placed = nil
                 generation = epoch
             }
             let mapping = axis.get()
-            guard let sourceNow = mapping.sourceSeconds(forItemSeconds: time) else { return [] }
             if demux == nil {
+                var anchor: (index: Int, reader: Demuxer)?
+                if nextPlanTime == nil, let vodItem {
+                    // A cold seek starts a new buffered run. AVPlayer puts its first
+                    // picture at the run's item start, not at the old run's origin.
+                    guard let range = vodItem.loadedTimeRanges.map(\.timeRangeValue).first(where: {
+                        $0.start.seconds <= time + 1 / Double(rate) && $0.end.seconds > time
+                    }) else { return [] }
+                    let start = range.start.seconds
+                    if let first = session.scrubThumbnailSource(atSeconds: max(0, start + 0.000001)),
+                       abs(first.startSeconds - start) < 0.001, let offset = first.carriedOffset,
+                       let reader = first.makeReader() {
+                        let opened = Demuxer()
+                        try opened.open(reader: reader, formatHint: "mp4")
+                        if let video = opened.stream(at: opened.videoStreamIndex) {
+                            let pts = SourceTimestampBounds.cmTime(ticks: video.pointee.start_time, timeBase: video.pointee.time_base)
+                            if pts.isNumeric {
+                                placed = (offset, pts.seconds + offset - start)
+                                anchor = (first.segmentIndex, opened)
+                            }
+                        }
+                    }
+                }
+                guard let sourceNow = placed.map({ time + $0.shift }) ?? mapping.sourceSeconds(forItemSeconds: time) else { return [] }
                 let target = nextPlanTime ?? max(0, sourceNow - planOrigin)
                 guard let source = session.scrubThumbnailSource(atSeconds: target),
                       source.startSeconds + source.durationSeconds > target,
-                      let offset = source.carriedOffset, let reader = source.makeReader() else { return [] }
-                let opened = Demuxer()
-                try opened.open(reader: reader, formatHint: "mp4")
+                      let offset = source.carriedOffset else { return [] }
+                let opened: Demuxer
+                if let anchor, anchor.index == source.segmentIndex {
+                    opened = anchor.reader
+                } else {
+                    guard let reader = source.makeReader() else { return [] }
+                    opened = Demuxer()
+                    try opened.open(reader: reader, formatHint: "mp4")
+                }
                 let index = opened.audioStreamIndex
                 guard index >= 0, let stream = opened.stream(at: index),
                       opened.audioTrackInfos().count == 1 else { throw Failure.audioStream }
@@ -113,7 +146,10 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
                 guard packet.pointee.stream_index == demux.audioStreamIndex else { continue }
                 for pcm in decoder.decode(packet: packet) {
                     let raw = pcm.presentationTimeStamp.seconds
-                    guard raw.isFinite, let start = mapping.itemSeconds(forSourceSeconds: raw + carried),
+                    let sourcePTS = raw + carried
+                    let itemPTS = placed.flatMap { $0.carried == carried ? sourcePTS - $0.shift : nil }
+                        ?? mapping.itemSeconds(forSourceSeconds: sourcePTS)
+                    guard raw.isFinite, let start = itemPTS,
                           let tick = SourceTimestampBounds.roundedTicks(start * Double(rate)) else { throw Failure.timestamp }
                     guard let format = pcm.formatDescription,
                           let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
