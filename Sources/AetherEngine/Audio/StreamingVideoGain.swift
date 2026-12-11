@@ -343,26 +343,21 @@ private final class StreamingGainFeeder: @unchecked Sendable {
             return .nanoseconds(0)
         }
         if rate == 0 { lastData = .now }
-        if ContinuousClock.now - lastData > .seconds(3) {
-            refuse("No playable decoded audio")
-            return nil
-        }
+        // A missing run or a stalled provider can become playable on the same
+        // item. Native audio is in charge; back off rather than blacklist it.
+        if nativeVolume == nil, ContinuousClock.now - lastData > .seconds(3) { return .milliseconds(150) }
         return .milliseconds(rate == 0 ? 80 : 15)
     }
 
     // A ready live item can still have an unanchored timebase during preroll.
     // Keep native audio in charge until its item clock is usable.
     private func waitForClock() -> DispatchTimeInterval? {
-        if let since = waitingForClockSince {
-            if ContinuousClock.now - since >= .seconds(3) {
-                refuse("No playable item clock")
-                return nil
-            }
-        } else {
+        if waitingForClockSince == nil {
             waitingForClockSince = .now
+            source.reset()
             resetQueue()
         }
-        return .milliseconds(20)
+        return .milliseconds(80)
     }
 
     /// Never mutate the decoder's shared storage. Preserve any supplied speaker

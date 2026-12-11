@@ -159,17 +159,16 @@ extension AetherEngine {
                            amplitude: Float, changed: @escaping @MainActor () -> Void,
                            failed: @escaping @MainActor (String) -> Void) -> StreamingVideoGain? {
         guard videoRoute == .loopback, let session = nativeVideoSession else { return nil }
-        let axis: AtomicPresentationAxisMap
+        let timeline: RemuxGainSamples.Timeline
         if isLive {
             // Live fragments are stamped on the producer output clock. Each item's
             // first playlist states the fixed offset from its own zero to that clock.
             guard let offset = liveGainOffset else { return nil }
-            axis = AtomicPresentationAxisMap(.anchored(shiftSeconds: offset))
+            timeline = .live(itemOffset: offset)
         } else {
-            axis = presentationAxisMirror
+            timeline = .onDemand(item, planOrigin: session.firstKeyframeSeconds)
         }
-        let samples = RemuxGainSamples(session: session, axis: axis, planOrigin: isLive ? 0 : session.firstKeyframeSeconds,
-                                       vodItem: isLive ? nil : item, sampleRate: format.rate, layout: format.layout)
+        let samples = RemuxGainSamples(session: session, timeline: timeline, sampleRate: format.rate, layout: format.layout)
         return StreamingVideoGain(player: player, item: item, source: samples, sampleRate: Double(format.rate),
                                   amplitude: amplitude, changed: changed, failed: failed)
     }

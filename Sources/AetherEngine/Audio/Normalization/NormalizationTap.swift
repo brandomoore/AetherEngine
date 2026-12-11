@@ -7,8 +7,8 @@ import os
 /// `MTAudioProcessingTap`, so `AudioAVPlayerHost` can lift a quiet track instead of stopping at
 /// `AVPlayer.volume`'s 1.0.
 ///
-/// Music binds to a track in a progressive asset. OS 27 also supports a tap on
-/// the whole streaming mix, with an explicit LPCM format, for video volume gain.
+/// Music and progressive video bind to a single track. OS 27 also lets the tap
+/// request a preferred PCM format; older systems negotiate their own output.
 ///
 /// The tap's C callbacks reach the processor through the tap storage. `Context` is retained by the
 /// tap and released in its finalize callback, and the host keeps its own reference to read the
@@ -28,8 +28,7 @@ final class NormalizationTap: @unchecked Sendable {
     final class Context: @unchecked Sendable {
         private let lock = OSAllocatedUnfairLock<State>(initialState: State())
         let videoGain: VideoVolumeGain?
-        let videoChannels: Int?
-        let onVideoFormatFailure: (@Sendable () -> Void)?
+        let onVideoFormatFailure: (@Sendable (String) -> Void)?
         let onVideoSamples: (@Sendable () -> Void)?
 
         struct State {
@@ -43,12 +42,11 @@ final class NormalizationTap: @unchecked Sendable {
             init(gainDB: Double = 0) { self.gainDB = gainDB }
         }
 
-        init(gainDB: Double, videoChannels: Int?, onVideoFormatFailure: (@Sendable () -> Void)?,
+        init(gainDB: Double, isVideo: Bool, onVideoFormatFailure: (@Sendable (String) -> Void)?,
              onVideoSamples: (@Sendable () -> Void)? = nil) {
-            self.videoChannels = videoChannels
             self.onVideoFormatFailure = onVideoFormatFailure
             self.onVideoSamples = onVideoSamples
-            videoGain = videoChannels == nil ? nil : VideoVolumeGain()
+            videoGain = isVideo ? VideoVolumeGain() : nil
             lock.withLock { $0.gainDB = gainDB }
         }
 
@@ -77,12 +75,15 @@ final class NormalizationTap: @unchecked Sendable {
             let channels = Int(format.mChannelsPerFrame)
             lock.withLock { state in
                 guard format.mFormatID == kAudioFormatLinearPCM, isFloat, format.mBitsPerChannel == 32,
-                      channels > 0, videoChannels == nil || videoChannels == channels else {
+                      channels > 0, format.mSampleRate.isFinite, (1...768_000).contains(format.mSampleRate),
+                      format.mBytesPerFrame == (nonInterleaved ? 4 : channels * 4),
+                      format.mFormatFlags & kAudioFormatFlagIsBigEndian == 0 else {
                     if let previous = state.processor?.statistics { state.carried = state.carried.merged(with: previous) }
                     state.processor = nil
-                    state.preparation = .unsupported("format=\(format.mFormatID) flags=\(format.mFormatFlags) "
-                                                     + "bits=\(format.mBitsPerChannel) ch=\(channels)")
-                    onVideoFormatFailure?()
+                    let reason = "format=\(format.mFormatID) flags=\(format.mFormatFlags) bits=\(format.mBitsPerChannel) "
+                        + "bytes/frame=\(format.mBytesPerFrame) channels=\(channels) rate=\(format.mSampleRate)"
+                    state.preparation = .unsupported(reason)
+                    onVideoFormatFailure?(reason)
                     return
                 }
                 if let previous = state.processor?.statistics { state.carried = state.carried.merged(with: previous) }
@@ -129,11 +130,10 @@ final class NormalizationTap: @unchecked Sendable {
 
     /// Builds the tap, or nil if MediaToolbox refuses one.
     init?(gainDB: Double, videoFormat: CMAudioFormatDescription? = nil,
-          onVideoFormatFailure: (@Sendable () -> Void)? = nil,
+          onVideoFormatFailure: (@Sendable (String) -> Void)? = nil,
           onVideoSamples: (@Sendable () -> Void)? = nil) {
-        let context = Context(gainDB: gainDB, videoChannels: videoFormat.flatMap {
-            CMAudioFormatDescriptionGetStreamBasicDescription($0).map { Int($0.pointee.mChannelsPerFrame) }
-        }, onVideoFormatFailure: onVideoFormatFailure, onVideoSamples: onVideoSamples)
+        let context = Context(gainDB: gainDB, isVideo: videoFormat != nil,
+                              onVideoFormatFailure: onVideoFormatFailure, onVideoSamples: onVideoSamples)
         var callbacks = MTAudioProcessingTapCallbacks(
             version: kMTAudioProcessingTapCallbacksVersion_0,
             clientInfo: Unmanaged.passRetained(context).toOpaque(),

@@ -95,7 +95,7 @@ public final class NativeItemVolumeGain {
             }
             #endif
         } else if let tap = NormalizationTap(gainDB: 0, videoFormat: format.formatDescription,
-            onVideoFormatFailure: { Task { @MainActor in failed("Unsupported native PCM format") } },
+            onVideoFormatFailure: { reason in Task { @MainActor in failed("Unsupported native PCM: \(reason)") } },
             onVideoSamples: { [weak self] in
                 Task { @MainActor in
                     guard let self, self.installation == id else { return }

@@ -16,9 +16,13 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
     }
     private let delivery = OSAllocatedUnfairLock(initialState: Delivery())
 
-    init(session: HLSVideoEngine, axis: AtomicPresentationAxisMap, planOrigin: Double, vodItem: AVPlayerItem?,
-         sampleRate: Int, layout: AudioChannelLayoutTag) {
-        cursor = Cursor(session: session, axis: axis, planOrigin: planOrigin, vodItem: vodItem, rate: sampleRate, layout: layout)
+    enum Timeline {
+        case onDemand(AVPlayerItem, planOrigin: Double)
+        case live(itemOffset: Double)
+    }
+
+    init(session: HLSVideoEngine, timeline: Timeline, sampleRate: Int, layout: AudioChannelLayoutTag) {
+        cursor = Cursor(session: session, timeline: timeline, rate: sampleRate, layout: layout)
     }
 
     func reset() {
@@ -50,9 +54,7 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
 
     private final class Cursor {
         let session: HLSVideoEngine
-        let axis: AtomicPresentationAxisMap
-        let planOrigin: Double
-        let vodItem: AVPlayerItem?
+        let timeline: Timeline
         let rate: Int
         let layout: AudioChannelLayoutTag
         var generation: Int?
@@ -60,15 +62,12 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
         var decoder: AudioDecoder?
         var nextPlanTime: Double?
         var initData: Data?
-        var carried: Double = 0
+        var itemOffset: Double = 0
         var placed: (carried: Double, shift: Double)?
 
-        init(session: HLSVideoEngine, axis: AtomicPresentationAxisMap, planOrigin: Double, vodItem: AVPlayerItem?,
-             rate: Int, layout: AudioChannelLayoutTag) {
+        init(session: HLSVideoEngine, timeline: Timeline, rate: Int, layout: AudioChannelLayoutTag) {
             self.session = session
-            self.axis = axis
-            self.planOrigin = planOrigin
-            self.vodItem = vodItem
+            self.timeline = timeline
             self.rate = rate
             self.layout = layout
         }
@@ -78,37 +77,44 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
                 demux = nil; decoder = nil; nextPlanTime = nil; initData = nil; placed = nil
                 generation = epoch
             }
-            let mapping = axis.get()
             if demux == nil {
-                var anchor: (index: Int, reader: Demuxer)?
-                if nextPlanTime == nil, let vodItem {
-                    // A cold seek starts a new buffered run. AVPlayer puts its first
-                    // picture at the run's item start, not at the old run's origin.
-                    guard let range = vodItem.loadedTimeRanges.map(\.timeRangeValue).first(where: {
-                        $0.start.seconds <= time + 1 / Double(rate) && $0.end.seconds > time
-                    }) else { return [] }
-                    let start = range.start.seconds
-                    if let first = session.scrubThumbnailSource(atSeconds: max(0, start + 0.000001)),
-                       abs(first.startSeconds - start) < 0.001, let offset = first.carriedOffset,
-                       let reader = first.makeReader() {
+                var anchor: (identity: String, reader: Demuxer)?
+                let target: Double
+                switch timeline {
+                case .live(let offset):
+                    target = nextPlanTime ?? max(0, time + offset)
+                    itemOffset = -offset
+                case .onDemand(let item, let origin):
+                    if placed == nil {
+                        // AVPlayer can discard the old buffered run on a seek. Its
+                        // new run places the opening picture at the loaded range start.
+                        guard let start = item.loadedTimeRanges.map(\.timeRangeValue).first(where: {
+                            $0.start.seconds <= time + 1 / Double(rate) && $0.end.seconds > time
+                        })?.start.seconds,
+                              let first = session.scrubThumbnailSource(atSeconds: max(0, start + 0.000001)),
+                              abs(first.startSeconds - start) < HLSVideoEngine.axisRepublishEpsilonSeconds,
+                              let offset = first.carriedOffset, let reader = first.makeReader() else { return [] }
                         let opened = Demuxer()
                         try opened.open(reader: reader, formatHint: "mp4")
-                        if let video = opened.stream(at: opened.videoStreamIndex) {
-                            let pts = SourceTimestampBounds.cmTime(ticks: video.pointee.start_time, timeBase: video.pointee.time_base)
-                            if pts.isNumeric {
-                                placed = (offset, pts.seconds + offset - start)
-                                anchor = (first.segmentIndex, opened)
-                            }
-                        }
+                        guard let video = opened.stream(at: opened.videoStreamIndex) else { throw Failure.timestamp }
+                        let pts = SourceTimestampBounds.cmTime(ticks: video.pointee.start_time, timeBase: video.pointee.time_base)
+                        guard pts.isNumeric else { throw Failure.timestamp }
+                        placed = (offset, pts.seconds + offset - start)
+                        anchor = (first.identity, opened)
                     }
+                    guard let placed else { return [] }
+                    target = nextPlanTime ?? max(0, time + placed.shift - origin)
+                    itemOffset = placed.carried - placed.shift
                 }
-                guard let sourceNow = placed.map({ time + $0.shift }) ?? mapping.sourceSeconds(forItemSeconds: time) else { return [] }
-                let target = nextPlanTime ?? max(0, sourceNow - planOrigin)
-                guard let source = session.scrubThumbnailSource(atSeconds: target),
-                      source.startSeconds + source.durationSeconds > target,
-                      let offset = source.carriedOffset else { return [] }
+                guard let source = session.scrubThumbnailSource(atSeconds: target) else { return [] }
+                if let placed, source.carriedOffset != placed.carried {
+                    // This fragment was recut under another normalization. Wait
+                    // for the new run instead of stamping it with the old shift.
+                    self.placed = nil; nextPlanTime = nil; decoder = nil
+                    return []
+                }
                 let opened: Demuxer
-                if let anchor, anchor.index == source.segmentIndex {
+                if let anchor, anchor.identity == source.identity {
                     opened = anchor.reader
                 } else {
                     guard let reader = source.makeReader() else { return [] }
@@ -129,7 +135,6 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
                     initData = source.initData
                 }
                 demux = opened
-                carried = offset
                 nextPlanTime = source.startSeconds + source.durationSeconds + 0.000001
             }
             guard let demux, let decoder else { return [] }
@@ -146,11 +151,8 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
                 guard packet.pointee.stream_index == demux.audioStreamIndex else { continue }
                 for pcm in decoder.decode(packet: packet) {
                     let raw = pcm.presentationTimeStamp.seconds
-                    let sourcePTS = raw + carried
-                    let itemPTS = placed.flatMap { $0.carried == carried ? sourcePTS - $0.shift : nil }
-                        ?? mapping.itemSeconds(forSourceSeconds: sourcePTS)
-                    guard raw.isFinite, let start = itemPTS,
-                          let tick = SourceTimestampBounds.roundedTicks(start * Double(rate)) else { throw Failure.timestamp }
+                    let start = raw + itemOffset
+                    guard let tick = SourceTimestampBounds.roundedTicks(start * Double(rate)) else { throw Failure.timestamp }
                     guard let format = pcm.formatDescription,
                           let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
                           asbd.mSampleRate == Double(rate),
