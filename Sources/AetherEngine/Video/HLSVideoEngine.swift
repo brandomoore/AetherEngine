@@ -3259,6 +3259,17 @@ public final class HLSVideoEngine: @unchecked Sendable {
         (subsystemSnapshot().demuxer?.avioBytesFetched ?? 0) + retiredTotals().demuxerBytes
     }
     var segmentCacheTotalBytes: Int { subsystemSnapshot().cache?.totalBytes ?? 0 }
+
+    func gainInitialization(at seconds: Double) -> Data? {
+        restartLock.lock()
+        let cache = self.cache, provider = self.provider
+        restartLock.unlock()
+        guard let cache else { return nil }
+        if let data = cache.unversionedInit { return data }
+        guard seconds.isFinite, let provider else { return nil }
+        let index = provider.segmentIndex(forPlaylistTime: seconds)
+        return cache.initData(versionID: cache.initVersionID(forSegment: index))
+    }
     /// On-disk segment bytes (freshly stat-ed). Used by `aetherctl live --report-cache-bytes`.
     var segmentCacheDiskBytes: Int64 { subsystemSnapshot().cache?.diskBytes() ?? 0 }
 

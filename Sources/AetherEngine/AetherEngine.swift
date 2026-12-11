@@ -8482,6 +8482,7 @@ public final class AetherEngine: ObservableObject {
     weak var videoGainItem: AVPlayerItem?
     var streamingGain: (any StreamingGainOutput)?
     var videoGainTrackID: Int?
+    var gainInitJOC: (data: Data, joc: Bool?)?
     var videoGainLayout: AudioChannelLayoutTag?
     var videoGainSampleRate: Int?
     var videoGainInstallation: UUID?

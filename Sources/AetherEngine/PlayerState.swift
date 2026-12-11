@@ -1897,6 +1897,9 @@ public struct TrackInfo: Identifiable, Sendable, Equatable {
     /// track list). `.atmos` also sets `profile` to "Dolby TrueHD + Dolby Atmos".
     public internal(set) var trueHDAtmos: TrueHDAtmosVerdict?
 
+    /// JOC flag of this native track's E-AC-3 sample entry, nil when not identified.
+    var eac3JOC: Bool?
+
     /// AE#1050: the title the container or the host gave the track, nil when `name` is the engine's own
     /// fallback ("ENG (subrip)", "Track 3 (subrip)"). Native subtitle renditions name themselves from it.
     var sourceTitle: String? = nil

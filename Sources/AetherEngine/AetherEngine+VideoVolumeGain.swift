@@ -15,7 +15,7 @@ extension AetherEngine {
     public var supportsVideoVolumeGain: Bool {
         guard isSessionReady else { return false }
         if decodedGainOutput != nil { return true }
-        return canMixVideoAudio && gainTrack.map { !Self.requiresSurroundChoice($0) } == true && streamingFormat != nil
+        return canMixVideoAudio && spatialGainChoice == false && streamingFormat != nil
     }
 
     /// Only an explicit viewer choice may replace native object playback with channel PCM.
@@ -24,7 +24,7 @@ extension AetherEngine {
     }
 
     private var surroundGainTrack: TrackInfo? {
-        guard let track = gainTrack, Self.requiresSurroundChoice(track),
+        guard let track = gainTrack, spatialGainChoice == true,
               streamingFormat != nil else { return nil }
         return track
     }
@@ -34,7 +34,24 @@ extension AetherEngine {
     }
 
     public var selectedSpatialGainTrackID: Int? {
-        gainTrack.flatMap { Self.requiresSurroundChoice($0) ? $0.id : nil }
+        spatialGainChoice == true ? gainTrack?.id : nil
+    }
+
+    private var spatialGainChoice: Bool? {
+        guard let track = gainTrack else { return nil }
+        if let choice = Self.requiresSurroundChoice(track) { return choice }
+        guard videoRoute == .loopback, let session = nativeVideoSession,
+              session.activeAudioSourceStreamIndex == track.id else { return nil }
+        // Stream-copy writes the selected track's dec3 into the local init segment.
+        // Read it without opening the provider or probing other language tracks.
+        if audioDelivery == .bridged { return false }
+        guard audioDelivery == .streamCopy, let item = currentAVPlayerItem,
+              let data = session.gainInitialization(at: item.currentTime().seconds + (isLive ? liveItemAxisOffsetSeconds : 0)) else { return nil }
+        if gainInitJOC?.data != data {
+            let box = data.withUnsafeBytes { SoftwareEAC3Passthrough.findBox("dec3", in: $0.bindMemory(to: UInt8.self)) }
+            gainInitJOC = (data, box.flatMap { RemoteHLSStreamDescription.eac3JOC(dec3: $0) })
+        }
+        return gainInitJOC?.joc
     }
 
     private var streamingFormat: (layout: AudioChannelLayoutTag, rate: Int)? {
@@ -81,10 +98,11 @@ extension AetherEngine {
         return liveItemAxisOffsetSeconds
     }
 
-    nonisolated static func requiresSurroundChoice(_ track: TrackInfo) -> Bool {
-        track.isAtmos || track.isDTSX || (track.codec == "truehd" && track.trueHDAtmos != .noAtmos)
-            || track.profile?.localizedCaseInsensitiveContains("Atmos") == true
-            || (track.codec == "eac3" && track.channels >= 6)
+    nonisolated static func requiresSurroundChoice(_ track: TrackInfo) -> Bool? {
+        if track.isAtmos || track.isDTSX || (track.codec == "truehd" && track.trueHDAtmos != .noAtmos)
+            || track.profile?.localizedCaseInsensitiveContains("Atmos") == true { return true }
+        guard track.codec == "eac3" else { return false }
+        return track.eac3JOC ?? ((1...5).contains(track.channels) ? false : nil)
     }
 
     nonisolated static func gainLayout(channels: Int, name: String?) -> AudioChannelLayoutTag? {

@@ -105,6 +105,7 @@ public final class NativeItemVolumeGain {
               let description = try await track.load(.formatDescriptions).first,
               let reading = RemoteHLSStreamDescription.audioReading(from: description, isEnabled: true, language: nil),
               let info = RemoteHLSStreamDescription.audioTracks([reading]).tracks.first,
+              let spatial = AetherEngine.requiresSurroundChoice(info),
               (1...768_000).contains(info.sampleRate),
               enabledAudio().map(\.trackID) == [track.trackID],
               player.currentItem === item, !Task.isCancelled else { return nil }
@@ -118,7 +119,7 @@ public final class NativeItemVolumeGain {
         return NativeItemVolumeGain(player: player, item: item, track: track, isHLS: isHLS,
                                     format: AVAudioFormat(commonFormat: .pcmFormatFloat32,
                                         sampleRate: Double(info.sampleRate), interleaved: true, channelLayout: speakers),
-                                    spatial: AetherEngine.requiresSurroundChoice(info))
+                                    spatial: spatial)
     }
 
     private init(player: AVPlayer, item: AVPlayerItem, track: AVAssetTrack, isHLS: Bool,

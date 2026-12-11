@@ -181,7 +181,7 @@ enum RemoteHLSStreamDescription {
         let sampleRate: Double
         let channels: Int
         let bitsPerChannel: Int
-        let carriesJOC: Bool
+        let carriesJOC: Bool?
         let isEnabled: Bool
         let language: String?
     }
@@ -189,11 +189,11 @@ enum RemoteHLSStreamDescription {
     static func audioReading(from description: CMFormatDescription, isEnabled: Bool, language: String?) -> AudioReading? {
         guard CMFormatDescriptionGetMediaType(description) == kCMMediaType_Audio,
               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee else { return nil }
-        var joc = false
+        var joc: Bool?
         if asbd.mFormatID == kAudioFormatEnhancedAC3 {
             var size = 0
             if let cookie = CMAudioFormatDescriptionGetMagicCookie(description, sizeOut: &size), size > 0 {
-                joc = eac3CarriesJOC(dec3: Data(bytes: cookie, count: size))
+                joc = eac3JOC(dec3: Data(bytes: cookie, count: size))
             }
         }
         return AudioReading(
@@ -210,16 +210,26 @@ enum RemoteHLSStreamDescription {
     /// (Atmos) signal, the same one libav reads into E-AC-3 profile 30. Accepts the bare payload or the
     /// whole box, since the magic cookie AVFoundation hands back has been seen both ways.
     static func eac3CarriesJOC(dec3 record: Data) -> Bool {
+        eac3JOC(dec3: record) == true
+    }
+
+    /// A complete base record without the optional extension is channel-only.
+    /// Missing or truncated metadata is not evidence that native spatial audio can be replaced.
+    static func eac3JOC(dec3 record: Data) -> Bool? {
         var b = [UInt8](record)
-        if b.count >= 8, Array(b[4..<8]) == Array("dec3".utf8) { b.removeFirst(8) }
+        if b.count >= 8, Array(b[4..<8]) == Array("dec3".utf8) {
+            guard b.prefix(4).reduce(0, { ($0 << 8) | Int($1) }) == b.count else { return nil }
+            b.removeFirst(8)
+        }
         var reader = BitReader(bytes: b)
-        guard reader.skip(13), let indSubs = reader.read(3) else { return false }
+        guard reader.skip(13), let indSubs = reader.read(3) else { return nil }
         for _ in 0...indSubs {
             // fscod bsid reserved asvc bsmod acmod lfeon reserved
-            guard reader.skip(2 + 5 + 1 + 1 + 3 + 3 + 1 + 3), let depSubs = reader.read(4) else { return false }
-            guard reader.skip(depSubs > 0 ? 9 : 1) else { return false }
+            guard reader.skip(2 + 5 + 1 + 1 + 3 + 3 + 1 + 3), let depSubs = reader.read(4) else { return nil }
+            guard reader.skip(depSubs > 0 ? 9 : 1) else { return nil }
         }
-        guard reader.skip(7), let flag = reader.read(1) else { return false }
+        if reader.position == b.count * 8 { return false }
+        guard reader.skip(7), let flag = reader.read(1), flag == 0 || reader.skip(8) else { return nil }
         return flag == 1
     }
 
@@ -268,14 +278,16 @@ enum RemoteHLSStreamDescription {
             let codec = audioCodec(formatID: reading.formatID)
             let language = reading.language.flatMap { $0.isEmpty || $0 == "und" ? nil : $0 }
             let name = language.map { "\($0.uppercased()) (\(codec.name))" } ?? "Track \(i + 1) (\(codec.name))"
-            let profile = reading.carriesJOC
+            let profile = reading.carriesJOC == true
                 ? VideoStreamFormat.profileName(codecID: AV_CODEC_ID_EAC3, profile: 30)
                 : codec.profile
-            tracks.append(TrackInfo(
+            var track = TrackInfo(
                 id: id, name: name, codec: codec.name, language: language,
-                channels: reading.channels, isDefault: reading.isEnabled, isAtmos: reading.carriesJOC,
+                channels: reading.channels, isDefault: reading.isEnabled, isAtmos: reading.carriesJOC == true,
                 sampleRate: wholeSampleRate(reading.sampleRate),
-                bitsPerSample: reading.bitsPerChannel, profile: profile))
+                bitsPerSample: reading.bitsPerChannel, profile: profile)
+            track.eac3JOC = reading.carriesJOC
+            tracks.append(track)
             if reading.isEnabled, activeID == nil { activeID = id }
         }
         return (tracks, activeID)

@@ -211,8 +211,10 @@ struct RemoteHLSStreamDescriptionTests {
             #expect(track.isAtmos)
             #expect(track.profile == "Dolby Digital Plus + Dolby Atmos")
         }
-        #expect(RemoteHLSStreamDescription.eac3CarriesJOC(dec3: Self.dec3(joc: false)) == false)
-        #expect(RemoteHLSStreamDescription.eac3CarriesJOC(dec3: Data([0x50])) == false)
+        #expect(RemoteHLSStreamDescription.eac3JOC(dec3: Self.dec3(joc: false)) == false)
+        #expect(RemoteHLSStreamDescription.eac3JOC(dec3: Data(payload.prefix(5))) == false)
+        #expect(RemoteHLSStreamDescription.eac3JOC(dec3: Data(payload.prefix(4))) == nil)
+        #expect(RemoteHLSStreamDescription.eac3JOC(dec3: Data(box.dropLast())) == nil)
     }
 
     @Test("audio format IDs map onto libavcodec names, AAC with its profile")

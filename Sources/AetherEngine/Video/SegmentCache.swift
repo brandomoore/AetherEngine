@@ -324,6 +324,11 @@ final class SegmentCache: @unchecked Sendable {
         return initVersions.first(where: { $0.versionID == versionID })?.data
     }
 
+    var unversionedInit: Data? {
+        condition.lock(); defer { condition.unlock() }
+        return initVersions.isEmpty ? initSegment : nil
+    }
+
     /// AE#451: a write into a directory that is no longer there is not a dead session. Whatever
     /// removed it (a sibling's sweep on an older build, the OS reclaiming tmp) is outside this
     /// class, and without this a single deletion leaves the session permanently unable to store,
