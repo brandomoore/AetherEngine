@@ -91,7 +91,8 @@ public final class NativeItemVolumeGain {
     private var heardTap = false
     private var amplitude: Float = 1
 
-    public static func read(player: AVPlayer, item: AVPlayerItem, isHLS: Bool) async throws -> NativeItemVolumeGain? {
+    public static func read(player: AVPlayer, item: AVPlayerItem, isHLS: Bool,
+                            progressiveTrack: AVAssetTrack? = nil) async throws -> NativeItemVolumeGain? {
         legacyMedia(of: item)?.followRenditions(of: item)
         guard player.currentItem === item, item.status == .readyToPlay, !player.isExternalPlaybackActive,
               item.audioMix == nil, try await !item.asset.load(.hasProtectedContent) else { return nil }
@@ -100,14 +101,15 @@ public final class NativeItemVolumeGain {
         func enabledAudio() -> [AVAssetTrack] {
             item.tracks.filter(\.isEnabled).compactMap(\.assetTrack).filter { $0.mediaType == .audio }
         }
+        if let progressiveTrack, isHLS || progressiveTrack.asset !== item.asset || progressiveTrack.mediaType != .audio { return nil }
         let audio = enabledAudio()
-        guard audio.count == 1, let track = audio.first,
+        guard let track = progressiveTrack ?? (audio.count == 1 ? audio.first : nil),
               let description = try await track.load(.formatDescriptions).first,
               let reading = RemoteHLSStreamDescription.audioReading(from: description, isEnabled: true, language: nil),
               let info = RemoteHLSStreamDescription.audioTracks([reading]).tracks.first,
               let spatial = AetherEngine.requiresSurroundChoice(info),
               (1...768_000).contains(info.sampleRate),
-              enabledAudio().map(\.trackID) == [track.trackID],
+              progressiveTrack != nil || enabledAudio().map(\.trackID) == [track.trackID],
               player.currentItem === item, !Task.isCancelled else { return nil }
         let speakers: AVAudioChannelLayout?
         if let layout = CMAudioFormatDescriptionGetChannelLayout(description, sizeOut: nil) {
