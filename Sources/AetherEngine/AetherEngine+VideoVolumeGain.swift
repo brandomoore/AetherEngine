@@ -72,7 +72,8 @@ extension AetherEngine {
         #if compiler(>=6.4)
         if #available(iOS 27, tvOS 27, macOS 27, visionOS 27, *) { return true }
         #endif
-        return videoRoute == .loopback && nativeVideoSession != nil && (!isLive || liveGainOffset != nil)
+        return (videoRoute == .remoteBypass && remoteHLSSubtitleProxy?.server.relay?.gainMedia != nil)
+            || (videoRoute == .loopback && nativeVideoSession != nil && (!isLive || liveGainOffset != nil))
     }
 
     private var liveGainOffset: Double? {
@@ -168,6 +169,10 @@ extension AetherEngine {
     private func remuxGain(player: AVPlayer, item: AVPlayerItem, format: (layout: AudioChannelLayoutTag, rate: Int),
                            amplitude: Float, changed: @escaping @MainActor () -> Void,
                            failed: @escaping @MainActor (String) -> Void) -> StreamingVideoGain? {
+        if videoRoute == .remoteBypass, let relay = remoteHLSSubtitleProxy?.server.relay, let media = relay.gainMedia {
+            return LegacyHLSGainCursor.output(media: media, player: player, item: item, rate: format.rate,
+                layout: format.layout, amplitude: amplitude, origin: relay.timelineOrigin ?? 0, changed: changed, failed: failed)
+        }
         guard videoRoute == .loopback, let session = nativeVideoSession else { return nil }
         let timeline: RemuxGainSamples.Timeline
         if isLive {

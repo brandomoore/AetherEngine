@@ -60,6 +60,7 @@ enum RemoteHLSSubtitleProxy {
                         httpHeaders: [String: String],
                         needsRelay: Bool,
                         timelineOrigin: Double? = nil,
+                        captureAudio: Bool = false,
                         resumeAt startPosition: Double? = nil,
                         budgetSeconds: TimeInterval = budgetSeconds,
                         resumeWarmWaitSeconds: TimeInterval = RemoteHLSResumeWarm.waitSeconds) async -> Prepared? {
@@ -68,7 +69,7 @@ enum RemoteHLSSubtitleProxy {
             do {
                 let prepared = try await build(
                     originURL: originURL, tracks: tracks, httpHeaders: httpHeaders,
-                    needsRelay: needsRelay, timelineOrigin: timelineOrigin,
+                    needsRelay: needsRelay, timelineOrigin: timelineOrigin, captureAudio: captureAudio,
                     startPosition: startPosition, budgetSeconds: budgetSeconds,
                     resumeWarmWaitSeconds: resumeWarmWaitSeconds)
                 EngineLog.emit(
@@ -85,14 +86,15 @@ enum RemoteHLSSubtitleProxy {
             }
         }
         guard needsRelay else { return nil }
-        return relayOnly(originURL: originURL, httpHeaders: httpHeaders, timelineOrigin: timelineOrigin)
+        return relayOnly(originURL: originURL, httpHeaders: httpHeaders, timelineOrigin: timelineOrigin,
+                         captureAudio: captureAudio)
     }
 
     /// The AE#495 half with nothing to inject: no provider, no playlist reads, and the player is
     /// pointed at the relay's own address for the origin.
-    private static func relayOnly(originURL: URL, httpHeaders: [String: String],
-                                  timelineOrigin: Double?) -> Prepared? {
-        let relay = HLSOriginRelay(timelineOrigin: timelineOrigin)
+    static func relayOnly(originURL: URL, httpHeaders: [String: String],
+                          timelineOrigin: Double?, captureAudio: Bool) -> Prepared? {
+        let relay = HLSOriginRelay(timelineOrigin: timelineOrigin, gainMedia: captureAudio ? LegacyHLSGainMedia() : nil)
         relay.grantCredentials(to: originURL, httpHeaders: httpHeaders)
         let server = HLSLocalServer(relay: relay)
         do {
@@ -133,6 +135,7 @@ enum RemoteHLSSubtitleProxy {
                               httpHeaders: [String: String],
                               needsRelay: Bool,
                               timelineOrigin: Double?,
+                              captureAudio: Bool,
                               startPosition: Double?,
                               budgetSeconds: TimeInterval,
                               resumeWarmWaitSeconds: TimeInterval) async throws -> Prepared {
@@ -186,7 +189,8 @@ enum RemoteHLSSubtitleProxy {
                     startPosition: startPosition ?? 0, waitSeconds: resumeWarmWaitSeconds))
             }
         }
-        let relay: HLSOriginRelay? = needsRelay ? HLSOriginRelay(timelineOrigin: timelineOrigin) : nil
+        let relay: HLSOriginRelay? = needsRelay ? HLSOriginRelay(timelineOrigin: timelineOrigin,
+            gainMedia: captureAudio ? LegacyHLSGainMedia() : nil) : nil
         // Audit NET-109: the grant belongs to the URL the host handed over. A redirect target is
         // only allowed, or a cross-host redirect would move the token to the edge and leave the
         // host's own origin without it.
@@ -208,6 +212,7 @@ enum RemoteHLSSubtitleProxy {
         // back through it. Only now, because the address they point at is this server's own and does
         // not exist until it is listening. The injected renditions are relative and stay untouched.
         if let relay {
+            relay.gainMedia?.observe(playlist: body, url: originURL, base: finalURL)
             provider.setMasterPlaylistBody(
                 relay.rewritePlaylist(
                     master, relativeTo: finalURL, port: server.port, token: server.pathToken,

@@ -714,6 +714,7 @@ extension AetherEngine {
                           requested: options.nativeRemoteHLSReadinessBudgetSeconds),
                       // No probe lists this route's audio, so the item's own tracks are the list.
                       readsBackAudioTracks: true))
+        if let item = host.currentPlayerItem { remoteHLSSubtitleProxy?.server.relay?.gainMedia?.followRenditions(of: item) }
 
         // AE#984 R2: the injected renditions nobody picked were held so their extractions would not
         // compete with the origin's start. Subscribed after `host.load`, which reset `isReady`, so a
@@ -833,9 +834,11 @@ extension AetherEngine {
         // A timeline origin lives in the playlists the relay serves, so it always mounts one.
         let timelineOrigin = options.effectiveTimelineOrigin
         // Nothing to stand in for, so the origin is never asked.
-        guard !tracks.isEmpty || mayNeedRelay || timelineOrigin != nil else { return nil }
+        let captureAudio = options.preparesNativeHLSVolumeGain && NativeItemVolumeGain.needsLegacyMedia
+            && options.sharedOutputRole == .primary && HLSOriginRelay.originKey(for: originURL) != nil
+        guard !tracks.isEmpty || mayNeedRelay || timelineOrigin != nil || captureAudio else { return nil }
         let needsRelay: Bool
-        if timelineOrigin != nil {
+        if timelineOrigin != nil || captureAudio {
             needsRelay = true
         } else {
             needsRelay = mayNeedRelay
@@ -848,7 +851,7 @@ extension AetherEngine {
 
         let prepared = await RemoteHLSSubtitleProxy.prepare(
             originURL: originURL, tracks: tracks, httpHeaders: options.httpHeaders,
-            needsRelay: needsRelay, timelineOrigin: timelineOrigin,
+            needsRelay: needsRelay, timelineOrigin: timelineOrigin, captureAudio: captureAudio,
             resumeAt: options.isLive ? nil : startPosition,
             budgetSeconds: remoteHLSStandInBudgetSeconds)
         // The playlist fetches suspend; a load()/stop() can have superseded this session meanwhile, and a
@@ -2720,7 +2723,8 @@ extension AetherEngine {
         try checkLoadCurrent(generation)
         recordStartupCheckpoint(.sessionConstructed)   // #361, past the guard above
         host.normalizationGainDB = loadedOptions.normalizationGainDB   // Sodalite#242
-        try await host.load(url: url, startPosition: startPosition, httpHeaders: httpHeaders)
+        try await host.load(url: url, startPosition: startPosition, httpHeaders: httpHeaders,
+                            preparesGain: loadedOptions.preparesNativeHLSVolumeGain && loadedOptions.sharedOutputRole == .primary)
         // Superseded: don't tear the shared host down (successor may be using it); just unwind before play()/state writes.
         try checkLoadCurrent(generation)
     }

@@ -2,12 +2,11 @@ import AVFoundation
 import AetherLibavcodec
 import os
 
-/// Read only the muxer's sealed, selected audio. Opening a fragment can fault in disk
-/// pages; it must not block the deadline that hands sound back to AVPlayer.
+/// A serial decoding worker keeps disk and network reads off the renderer's handoff deadline.
 final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
     let itemOutput: AVPlayerItemOutput? = nil
     private let worker = DispatchQueue(label: "AetherEngine.remux-gain", qos: .userInitiated)
-    private let cursor: Cursor
+    private let read: (Double, Int) throws -> [StreamingGainPacket]
     private struct Delivery {
         var epoch = 0
         var reading = false
@@ -22,7 +21,11 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
     }
 
     init(session: HLSVideoEngine, timeline: Timeline, sampleRate: Int, layout: AudioChannelLayoutTag) {
-        cursor = Cursor(session: session, timeline: timeline, rate: sampleRate, layout: layout)
+        read = Cursor(session: session, timeline: timeline, rate: sampleRate, layout: layout).read
+    }
+
+    init(read: @escaping (Double, Int) throws -> [StreamingGainPacket]) {
+        self.read = read
     }
 
     func reset() {
@@ -38,7 +41,7 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
             let epoch = state.epoch
             worker.async { [weak self] in
                 guard let self, delivery.withLock({ $0.epoch == epoch }) else { return }
-                let result = Result { try cursor.read(at: itemSeconds, epoch: epoch) }
+                let result = Result { try read(itemSeconds, epoch) }
                 delivery.withLock { state in
                     guard state.epoch == epoch else { return }
                     state.reading = false
@@ -138,43 +141,46 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
                 nextPlanTime = source.startSeconds + source.durationSeconds + 0.000001
             }
             guard let demux, let decoder else { return [] }
-            var packets: [StreamingGainPacket] = []
-            var frames = 0
-            // Bound even the scan of expired packets at a seek into a long GOP.
-            for _ in 0..<64 {
-                guard let packet = try demux.readPacket() else {
-                    self.demux = nil
-                    break
-                }
-                var owned: UnsafeMutablePointer<AVPacket>? = packet
-                defer { trackedPacketFree(&owned) }
-                guard packet.pointee.stream_index == demux.audioStreamIndex else { continue }
-                for pcm in decoder.decode(packet: packet) {
-                    let raw = pcm.presentationTimeStamp.seconds
-                    let start = raw + itemOffset
-                    guard let tick = SourceTimestampBounds.roundedTicks(start * Double(rate)) else { throw Failure.timestamp }
-                    guard let format = pcm.formatDescription,
-                          let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
-                          asbd.mSampleRate == Double(rate),
-                          asbd.mChannelsPerFrame == (layout & 0xffff) else {
-                        throw Failure.format
-                    }
-                    guard start + Double(pcm.numSamples) / Double(rate) > time else { continue }
-                    let pts = CMTime(value: tick, timescale: Int32(rate))
-                    packets.append(StreamingGainPacket(start: pts.seconds, count: pcm.numSamples, restarted: false) {
-                        skip, level, gain, consume in
-                        let input = AudioDelayBuffer.trim(pcm, format: format, bytesPerFrame: Int(asbd.mBytesPerFrame),
-                                                          skipping: skip, startPTS: pts)
-                        guard let input, let boosted = gain.copyForOutput(input, amplitude: level) else { return false }
-                        consume(boosted)
-                        return true
-                    })
-                    frames += pcm.numSamples
-                }
-                if frames >= rate / 6 { break }
-            }
-            return packets
+            return try RemuxGainSamples.decode(demux, decoder, index: demux.audioStreamIndex, rate: rate, layout: layout,
+                offset: itemOffset, time: time, ended: { self.demux = nil })
         }
-        enum Failure: String, Error { case audioStream, format, timestamp }
+    }
+
+    enum Failure: String, Error { case audioStream, format, timestamp }
+
+    static func decode(_ demux: Demuxer, _ decoder: AudioDecoder, index: Int32, rate: Int, layout: AudioChannelLayoutTag,
+                       offset: Double, time: Double, ended: () -> Void) throws -> [StreamingGainPacket] {
+        var packets: [StreamingGainPacket] = []
+        var frames = 0
+        // Bound even the scan of expired packets at a seek into a long GOP.
+        for _ in 0..<64 {
+            guard let packet = try demux.readPacket() else { ended(); break }
+            var owned: UnsafeMutablePointer<AVPacket>? = packet
+            defer { trackedPacketFree(&owned) }
+            guard packet.pointee.stream_index == index else { continue }
+            for pcm in decoder.decode(packet: packet) {
+                let start = pcm.presentationTimeStamp.seconds + offset
+                guard let tick = SourceTimestampBounds.roundedTicks(start * Double(rate)) else { throw Failure.timestamp }
+                guard let format = pcm.formatDescription,
+                      let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
+                      asbd.mSampleRate == Double(rate),
+                      asbd.mChannelsPerFrame == (layout & 0xffff) else {
+                    throw Failure.format
+                }
+                guard start + Double(pcm.numSamples) / Double(rate) > time else { continue }
+                let pts = CMTime(value: tick, timescale: Int32(rate))
+                packets.append(StreamingGainPacket(start: pts.seconds, count: pcm.numSamples, restarted: false) {
+                    skip, level, gain, consume in
+                    let input = AudioDelayBuffer.trim(pcm, format: format, bytesPerFrame: Int(asbd.mBytesPerFrame),
+                                                      skipping: skip, startPTS: pts)
+                    guard let input, let boosted = gain.copyForOutput(input, amplitude: level) else { return false }
+                    consume(boosted)
+                    return true
+                })
+                frames += pcm.numSamples
+            }
+            if frames >= rate / 6 { break }
+        }
+        return packets
     }
 }

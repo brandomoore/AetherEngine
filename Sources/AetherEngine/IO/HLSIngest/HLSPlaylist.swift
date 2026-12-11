@@ -45,7 +45,7 @@ struct HLSSegmentCrypt: Equatable {
 /// EXT-X-BYTERANGE (RFC 8216 4.3.2.2): the segment is `length` bytes of its URI's resource starting
 /// at `offset`, not the whole resource. A packager that writes one file per stream lists every
 /// segment against that file.
-struct HLSByteRange: Equatable {
+struct HLSByteRange: Hashable {
     let offset: Int
     let length: Int
 
@@ -81,6 +81,11 @@ struct HLSByteRange: Equatable {
 }
 
 struct HLSMediaSegment: Equatable {
+    struct Initialization: Equatable {
+        let uri: String
+        let byteRange: HLSByteRange?
+        var crypt: HLSSegmentCrypt? = nil
+    }
     let uri: String
     let duration: Double
     let discontinuityBefore: Bool
@@ -91,15 +96,17 @@ struct HLSMediaSegment: Equatable {
     let programDateTime: Date?
     /// Nil when the segment is its whole resource.
     let byteRange: HLSByteRange?
+    let initialization: Initialization?
 
     init(uri: String, duration: Double, discontinuityBefore: Bool, crypt: HLSSegmentCrypt? = nil,
-         programDateTime: Date? = nil, byteRange: HLSByteRange? = nil) {
+         programDateTime: Date? = nil, byteRange: HLSByteRange? = nil, initialization: Initialization? = nil) {
         self.uri = uri
         self.duration = duration
         self.discontinuityBefore = discontinuityBefore
         self.crypt = crypt
         self.programDateTime = programDateTime
         self.byteRange = byteRange
+        self.initialization = initialization
     }
 }
 
@@ -218,6 +225,7 @@ enum HLSPlaylistParser {
         var isEncrypted = false
         var hasUnsupportedEncryption = false
         var hasMap = false
+        var initialization: HLSMediaSegment.Initialization?
         var pendingDuration: Double?
         var pendingDiscontinuity = false
         // AES-128 keys are "sticky": one EXT-X-KEY tag governs all following segments until the next tag. Pluto/Samsung-TV+ emit one tag per segment with the same URI and an incrementing explicit IV.
@@ -255,6 +263,9 @@ enum HLSPlaylistParser {
                 pendingDiscontinuity = true
             } else if line.hasPrefix("#EXT-X-KEY:") {
                 let method = attribute("METHOD", in: line) ?? "NONE"
+                if let format = attribute("KEYFORMAT", in: line), format != "identity" {
+                    hasUnsupportedEncryption = true
+                }
                 switch method {
                 case "NONE":
                     currentKeyURI = nil
@@ -263,6 +274,7 @@ enum HLSPlaylistParser {
                     isEncrypted = true
                     currentKeyURI = attribute("URI", in: line)
                     currentExplicitIV = attribute("IV", in: line).flatMap(parseHexIV)
+                    if attribute("IV", in: line) != nil && currentExplicitIV == nil { hasUnsupportedEncryption = true }
                     // A keyless AES-128 tag is unusable; treat as unsupported.
                     if currentKeyURI == nil { hasUnsupportedEncryption = true }
                 default:
@@ -278,6 +290,21 @@ enum HLSPlaylistParser {
                 pendingByteRange = try parseByteRange(line.dropFirst("#EXT-X-BYTERANGE:".count))
             } else if line.hasPrefix("#EXT-X-MAP:") {
                 hasMap = true
+                initialization = nil
+                if let uri = attribute("URI", in: line) {
+                    if let raw = attribute("BYTERANGE", in: line) {
+                        if let range = try? parseByteRange(raw[...]), let offset = range.offset,
+                           offset <= Int.max - range.length {
+                            initialization = .init(uri: uri, byteRange: .init(offset: offset, length: range.length))
+                        }
+                    } else {
+                        initialization = .init(uri: uri, byteRange: nil)
+                    }
+                    if let key = currentKeyURI {
+                        if let iv = currentExplicitIV { initialization?.crypt = .init(keyURI: key, iv: iv) }
+                        else { hasUnsupportedEncryption = true }
+                    }
+                }
             } else if line.hasPrefix("#EXT-X-ENDLIST") {
                 hasEndList = true
             } else if !line.hasPrefix("#") {
@@ -317,7 +344,7 @@ enum HLSPlaylistParser {
                     discontinuityBefore: pendingDiscontinuity,
                     crypt: crypt,
                     programDateTime: segmentDate,
-                    byteRange: byteRange
+                    byteRange: byteRange, initialization: initialization
                 ))
                 pendingDuration = nil
                 pendingDiscontinuity = false
@@ -358,7 +385,7 @@ enum HLSPlaylistParser {
     /// with the malformed forms rather than fetched as a request no origin can answer.
     private static func parseByteRange(_ text: Substring) throws -> (length: Int, offset: Int?) {
         let parts = text.trimmingCharacters(in: .whitespaces).split(separator: "@", omittingEmptySubsequences: false)
-        guard parts.count <= 2, let length = Int(parts[0]), length > 0 else {
+        guard parts.count <= 2, let first = parts.first, let length = Int(first), length > 0 else {
             throw HLSIngestError.playlistInvalid(reason: "malformed BYTERANGE")
         }
         guard parts.count == 2 else { return (length, nil) }

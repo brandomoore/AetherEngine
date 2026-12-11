@@ -1423,6 +1423,9 @@ public struct LoadOptions: Sendable, Equatable {
     /// Sodalite#175: `.secondary` for an engine running beside the one that owns the panel. Default `.primary`.
     public var sharedOutputRole: SharedOutputRole
 
+    /// Keep a sample source for native HLS gain on systems without decoded item output.
+    public var preparesNativeHLSVolumeGain = false
+
     /// ENGINE-INTERNAL: marks this load as a live REJOIN (`reloadAtCurrentPosition`). Not settable from the public initializer. When true, the native load path skips its explicit initial seek so AVPlayer picks edge-minus-holdback (see `LiveReloadPolicy`); without it the reloaded item can wedge in `waitingToPlay` against Jellyfin's re-served backlog. Meaningful only when `isLive` is true.
     var isLiveRejoin: Bool = false
 

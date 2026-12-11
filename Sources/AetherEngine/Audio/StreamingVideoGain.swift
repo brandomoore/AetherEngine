@@ -56,7 +56,8 @@ final class StreamingVideoGain: StreamingGainOutput {
     #endif
 
     init(player: AVPlayer, item: AVPlayerItem, source: any StreamingGainSamples, sampleRate: Double,
-         amplitude: Float, changed: @escaping @MainActor () -> Void, failed: @escaping @MainActor (String) -> Void) {
+         amplitude: Float, changed: @escaping @MainActor () -> Void, failed: @escaping @MainActor (String) -> Void,
+         prepareSource: (@MainActor () async throws -> Void)? = nil) {
         let feeder = StreamingGainFeeder(player: player, item: item, source: source, sampleRate: sampleRate,
             amplitude: amplitude, changed: changed, failed: failed)
         self.item = item
@@ -70,7 +71,7 @@ final class StreamingVideoGain: StreamingGainOutput {
             guard let feeder, change.newValue.flatMap({ $0 }) != nil else { return }
             feeder.queue.async { feeder.refuse("Playback audio mix changed") }
         }
-        if let output = source.itemOutput {
+        if source.itemOutput != nil || prepareSource != nil {
             preparation = Task {
                 do {
                     let protected = try await item.asset.load(.hasProtectedContent)
@@ -79,7 +80,9 @@ final class StreamingVideoGain: StreamingGainOutput {
                         feeder.queue.async { feeder.refuse("Protected playback") }
                         return
                     }
-                    item.add(output)
+                    try await prepareSource?()
+                    guard !Task.isCancelled else { return }
+                    if let output = source.itemOutput { item.add(output) }
                     feeder.queue.async { feeder.pump() }
                 } catch {
                     guard !Task.isCancelled else { return }
@@ -91,7 +94,16 @@ final class StreamingVideoGain: StreamingGainOutput {
         }
     }
 
-    func set(_ amplitude: Float) { feeder.queue.sync { feeder.amplitude = amplitude } }
+    func set(_ amplitude: Float) {
+        feeder.queue.sync { feeder.amplitude = amplitude; feeder.awaitingSelection = false }
+    }
+
+    func suspendForSelection() {
+        feeder.queue.sync {
+            feeder.awaitingSelection = true
+            feeder.resetQueue()
+        }
+    }
     func setVolume(_ volume: Float) { feeder.queue.sync { feeder.setVolume(volume) } }
 
     func stop() {
@@ -155,6 +167,7 @@ private final class StreamingGainFeeder: @unchecked Sendable {
     private let sync = AVSampleBufferRenderSynchronizer()
     private let gain = VideoVolumeGain()
     var amplitude: Float
+    var awaitingSelection = false
     private var enqueuedAmplitude: Float?
     private var stopped = false
     private var firstPTS: Double?
@@ -248,6 +261,7 @@ private final class StreamingGainFeeder: @unchecked Sendable {
     }
 
     private func feed() -> DispatchTimeInterval? {
+        if awaitingSelection { return .milliseconds(15) }
         guard let player, player.currentItem === item, !player.isExternalPlaybackActive,
               item.status != .failed, renderer.status != .failed,
               source.itemOutput.map({ item.outputs.contains($0) }) != false else {
@@ -279,7 +293,7 @@ private final class StreamingGainFeeder: @unchecked Sendable {
 
         // A seek may move outside the queued range before the output delivers its
         // restart marker. Never leave pre-seek audio running across that jump.
-        if let end = queuedUntil, now < (lastItemTime ?? now) - 0.04 || now > end + 0.4 {
+        if now < (lastItemTime ?? now) - 0.04 || queuedUntil.map({ now > $0 + 0.4 }) == true {
             source.reset()
             resetQueue()
         }
@@ -304,7 +318,8 @@ private final class StreamingGainFeeder: @unchecked Sendable {
             packet = (queuedUntil ?? -.infinity) < now + 0.28 * max(1, Double(rate)) && renderer.isReadyForMoreMediaData
                 ? try source.next(at: now) : nil
         } catch {
-            refuse("Could not decode the selected remux audio: \(error)")
+            let detail = (error as? RemuxGainSamples.Failure)?.rawValue ?? "\((error as NSError).domain)/\((error as NSError).code)"
+            refuse("Could not decode the selected audio: \(detail)")
             return nil
         }
         if let packet {

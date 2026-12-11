@@ -917,7 +917,7 @@ public final class Demuxer: @unchecked Sendable {
     /// DVD/BD ISOs to VOB/MPEGTS concat streams unless the reader opts out via
     /// `discImageProbeEnabled`. A `DiscDirectoryReader` is a disc whatever that flag
     /// says (AE#1028): the flag gates signature reads, and a folder has no bytes to read.
-    func open(reader: IOReader, formatHint: String? = nil, profile: DemuxerOpenProfile = .playback, isLive: Bool = false, selectTitleID: Int? = nil, discCacheKey: String? = nil) throws {
+    func open(reader: IOReader, formatHint: String? = nil, profile: DemuxerOpenProfile = .playback, isLive: Bool = false, selectTitleID: Int? = nil, discCacheKey: String? = nil, ignoreFragmentEditList: Bool = false) throws {
         if isCloseRequested { throw DemuxerError.openFailed(code: -1) }
         self.openProfile = profile
         beginOpenTiming()
@@ -951,7 +951,7 @@ public final class Demuxer: @unchecked Sendable {
         }
         let bridge = CustomIOReaderBridge(reader: reader, preservesSourcePosition: isLive)
         let inputFormat: UnsafePointer<AVInputFormat>? = formatHint.flatMap { av_find_input_format($0) }
-        try openWithProvider(bridge, inputFormat: inputFormat, isLive: isLive)
+        try openWithProvider(bridge, inputFormat: inputFormat, isLive: isLive, ignoreFragmentEditList: ignoreFragmentEditList)
     }
 
     /// A remote disc image (ISO 9660 / UDF / BDMV) by URL extension, or an extensionless URL this
@@ -1145,7 +1145,8 @@ public final class Demuxer: @unchecked Sendable {
     private func openWithProvider(
         _ provider: AVIOProvider,
         inputFormat: UnsafePointer<AVInputFormat>? = nil,
-        isLive: Bool = false
+        isLive: Bool = false,
+        ignoreFragmentEditList: Bool = false
     ) throws {
         // Audit DMX-102: the provider is published BEFORE it connects, under the same lock that
         // decides "already closed", so a `markClosed()` that lands during the connect (up to 15 s on
@@ -1268,6 +1269,7 @@ public final class Demuxer: @unchecked Sendable {
             av_dict_set(&opts, "codec_whitelist", "aether_no_decoders", 0)
         }
         if fragmentRandomAccess != nil { av_dict_set(&opts, "lazy_frag_index", "1", 0) }
+        if ignoreFragmentEditList { av_dict_set(&opts, "ignore_editlist", "1", 0) }
         // URL is nil because pb is already bound. When a live HTTP open verified aligned MPEG-TS
         // or M2TS sync bytes in its initial prefix, pass an explicit mpegts input format so
         // avformat_open_input skips av_probe_input_buffer2's multi-kilobyte probe read.

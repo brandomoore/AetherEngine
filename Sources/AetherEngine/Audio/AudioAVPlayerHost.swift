@@ -138,12 +138,15 @@ final class AudioAVPlayerHost {
 
     // MARK: - Load
 
-    func load(url: URL, startPosition: Double?, httpHeaders: [String: String]) async throws {
+    func load(url: URL, startPosition: Double?, httpHeaders: [String: String], preparesGain: Bool = false) async throws {
         // Clean prior observers before swapping in a new item so a back-to-back load() doesn't leak or double-fire.
         teardownObservers()
 
         let asset: AVURLAsset
-        if httpHeaders.isEmpty {
+        if preparesGain, RemoteHLSMediaSelection.isKnownLivePlaylist(url),
+           let relayed = NativeItemVolumeGain.makeHLSAsset(url: url, httpHeaders: httpHeaders) {
+            asset = relayed
+        } else if httpHeaders.isEmpty {
             asset = AVURLAsset(url: url)
         } else {
             asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": httpHeaders])
