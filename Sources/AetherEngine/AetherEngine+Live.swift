@@ -234,6 +234,8 @@ extension AetherEngine {
             liveItemAxisStatedGeneration = host.itemGeneration
             liveItemAxisOffsetGeneration = host.itemGeneration
             liveItemAxisOffsetSeconds = Swift.max(0, stated)
+            // Legacy remux gain becomes eligible only once this item's playlist clock is known.
+            onStreamingVideoGainChanged?()
             EngineLog.emit(
                 "[AetherEngine] #454 the playlist this item loaded begins "
                 + "\(String(format: "%.2f", liveItemAxisOffsetSeconds))s into the session, so that is "
