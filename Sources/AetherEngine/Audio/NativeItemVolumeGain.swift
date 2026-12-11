@@ -11,6 +11,15 @@ public final class NativeItemVolumeGain {
     }
 
     private static var association: UInt8 = 0
+    private static let streamingOwners = NSMapTable<AVPlayerItem, NativeItemVolumeGain>.weakToWeakObjects()
+
+    static func setPlaybackVolume(_ volume: Float, on player: AVPlayer) {
+        if let item = player.currentItem, let output = streamingOwners.object(forKey: item)?.streaming {
+            output.setVolume(volume)
+        } else {
+            player.volume = volume
+        }
+    }
     private final class RelayOwner {
         let relay: RemoteHLSSubtitleProxy.Prepared
         init(_ relay: RemoteHLSSubtitleProxy.Prepared) { self.relay = relay }
@@ -77,6 +86,7 @@ public final class NativeItemVolumeGain {
     private var streaming: (any StreamingGainOutput)?
     private var tap: NormalizationTap?
     private var mix: AVAudioMix?
+    private var removeMix: (@MainActor @Sendable () -> Void)?
     private var installation: UUID?
     private var heardTap = false
     private var amplitude: Float = 1
@@ -162,6 +172,9 @@ public final class NativeItemVolumeGain {
             onChange?()
         }
         if isHLS {
+            defer {
+                if streaming != nil { Self.streamingOwners.setObject(self, forKey: item) }
+            }
             #if compiler(>=6.4)
             if #available(iOS 27, tvOS 27, macOS 27, visionOS 27, *) {
                 streaming = StreamingVideoGain(player: player, item: item, format: format, amplitude: level,
@@ -195,6 +208,9 @@ public final class NativeItemVolumeGain {
             item.audioMix = mix
             // AVPlayerItem copies the mix.
             mix = item.audioMix
+            removeMix = { [item, mix] in
+                if let mix, item.audioMix === mix { item.audioMix = nil }
+            }
             return true
         }
         failed("Native audio output unavailable")
@@ -205,11 +221,19 @@ public final class NativeItemVolumeGain {
         installation = nil
         streaming?.stop()
         streaming = nil
-        if mix != nil, item.audioMix === mix { item.audioMix = nil }
+        removeMix?()
+        removeMix = nil
         mix = nil
         tap = nil
         heardTap = false
     }
 
-    isolated deinit { stop() }
+    deinit {
+        let cleanup: @MainActor @Sendable () -> Void = { [streaming, removeMix] in
+            streaming?.stop()
+            removeMix?()
+        }
+        if Thread.isMainThread { MainActor.assumeIsolated { cleanup() } }
+        else { Task { @MainActor in cleanup() } }
+    }
 }

@@ -458,7 +458,7 @@ final class AudioAVPlayerHost {
         get { hostVolume }
         set {
             hostVolume = newValue
-            avPlayer.volume = newValue * volumeFallbackFactor
+            NativeItemVolumeGain.setPlaybackVolume(newValue * volumeFallbackFactor, on: avPlayer)
         }
     }
 
@@ -508,7 +508,7 @@ final class AudioAVPlayerHost {
     /// nil clears the fallback; a gain puts its cut part (never a lift) on `avPlayer.volume`.
     private func setVolumeFallback(_ gainDB: Double?) {
         volumeFallbackFactor = gainDB.map { Float(pow(10, min(0, $0) / 20)) } ?? 1
-        avPlayer.volume = hostVolume * volumeFallbackFactor
+        NativeItemVolumeGain.setPlaybackVolume(hostVolume * volumeFallbackFactor, on: avPlayer)
         if let gainDB {
             EngineLog.emit(String(format: "[AudioAVPlayerHost] normalization without a tap (%@): "
                                   + "volume carries %+.1f dB of %+.1f dB", normalizationTapRefusal ?? "-",

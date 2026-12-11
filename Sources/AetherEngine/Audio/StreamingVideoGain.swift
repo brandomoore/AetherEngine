@@ -1,7 +1,7 @@
 import AVFoundation
 
 @MainActor
-protocol StreamingGainOutput: AnyObject {
+protocol StreamingGainOutput: AnyObject, Sendable {
     var appliedAmplitude: Float? { get }
     var nativeVolume: Float? { get }
     func setVolume(_ volume: Float)
@@ -29,7 +29,7 @@ protocol StreamingGainSamples: AnyObject, Sendable {
 final class StreamingVideoGain: StreamingGainOutput {
     private let item: AVPlayerItem
     private let feeder: StreamingGainFeeder
-    private var jumpObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var jumpObserver: NSObjectProtocol?
     private var mixObserver: NSKeyValueObservation?
     private var preparation: Task<Void, Never>?
 
@@ -117,7 +117,17 @@ final class StreamingVideoGain: StreamingGainOutput {
         if let output = feeder.source.itemOutput, item.outputs.contains(output) { item.remove(output) }
     }
 
-    isolated deinit { stop() }
+    deinit {
+        guard let jumpObserver else { return }
+        NotificationCenter.default.removeObserver(jumpObserver)
+        preparation?.cancel()
+        let cleanup: @MainActor @Sendable () -> Void = { [feeder, item] in
+            feeder.queue.sync { feeder.stop() }
+            if let output = feeder.source.itemOutput, item.outputs.contains(output) { item.remove(output) }
+        }
+        if Thread.isMainThread { MainActor.assumeIsolated { cleanup() } }
+        else { Task { @MainActor in cleanup() } }
+    }
 
     #if compiler(>=6.4)
     @available(iOS 27, tvOS 27, macOS 27, visionOS 27, *)

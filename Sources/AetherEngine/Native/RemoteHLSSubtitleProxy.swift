@@ -146,10 +146,12 @@ enum RemoteHLSSubtitleProxy {
         let credentials = CredentialScope(headers: httpHeaders, anchor: originURL)
 
         let fetched = try await fetchPlaylist(originURL, session: session, headers: httpHeaders)
-        let (body, finalURL) = (fetched.body, fetched.url)
+        let finalURL = fetched.url
+        let expanded = needsRelay ? try HLSPlaylistVariables(fetched.body, origin: finalURL) : nil
+        let body = expanded?.body ?? fetched.body
         let parsed = try parse(body, at: finalURL)
         let program = try await resolveProgram(of: parsed, fetched: fetched,
-                                               session: session, credentials: credentials)
+                                               session: session, credentials: credentials, expanded: expanded)
         let duration = try sumSegmentDurations(program.playlist.segments)
 
         // AE#1122: AVPlayer gets the variant this build already holds instead of fetching it again.
@@ -216,7 +218,7 @@ enum RemoteHLSSubtitleProxy {
             provider.setMasterPlaylistBody(
                 relay.rewritePlaylist(
                     master, relativeTo: finalURL, port: server.port, token: server.pathToken,
-                    absoluteOnly: true))
+                    absoluteOnly: true, definitions: expanded?.definitions ?? [:]))
         }
         // A whole-program .vtt is fetched once and never again, so it is decoded before AVPlayer sees it.
         // AE#984 R2: only the rendition the host picks fills right away; the rest wait until the item is
@@ -303,12 +305,12 @@ enum RemoteHLSSubtitleProxy {
     private static func resolveProgram(of playlist: HLSPlaylist,
                                        fetched: FetchedPlaylist,
                                        session: URLSession,
-                                       credentials: CredentialScope) async throws -> Program {
+                                       credentials: CredentialScope, expanded: HLSPlaylistVariables?) async throws -> Program {
         let url = fetched.url
         switch playlist {
         case .media(let media):
             guard media.hasEndList else { throw Refusal.notVOD }
-            return Program(playlist: media, body: fetched.body, url: url, namedURL: url, variantCount: 1,
+            return Program(playlist: media, body: expanded?.body ?? fetched.body, url: url, namedURL: url, variantCount: 1,
                            setsCookie: fetched.setsCookie)
         case .master(let master):
             guard let variant = master.variants.first,
@@ -317,7 +319,10 @@ enum RemoteHLSSubtitleProxy {
             }
             let fetchedVariant = try await fetchPlaylist(
                 variantURL, session: session, headers: credentials.headers(for: variantURL))
-            let (variantBody, finalURL) = (fetchedVariant.body, fetchedVariant.url)
+            let finalURL = fetchedVariant.url
+            let variantBody = try expanded.map {
+                try HLSPlaylistVariables(fetchedVariant.body, origin: finalURL, imports: $0.definitions).body
+            } ?? fetchedVariant.body
             guard case .media(let media) = try parse(variantBody, at: finalURL) else {
                 throw Refusal.unusablePlaylist("variant is not a media playlist")
             }

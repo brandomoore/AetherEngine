@@ -226,9 +226,9 @@ final class HLSOriginRelay: @unchecked Sendable {
 
     /// The local address standing in for `origin`. Does not admit it.
     func localURL(
-        for origin: URL, host: String = "127.0.0.1", port: UInt16, token: String
+        for origin: URL, host: String = "127.0.0.1", port: UInt16, token: String, imports: [String: String] = [:]
     ) -> URL? {
-        guard let reference = seal(origin) else { return nil }
+        guard let reference = seal(origin, imports: imports) else { return nil }
         return URL(
             string: "http://\(host):\(port)/\(token)\(Self.route)?\(Self.referenceQueryKey)=\(reference)")
     }
@@ -254,7 +254,7 @@ final class HLSOriginRelay: @unchecked Sendable {
                 continue
             }
             guard let opened = open(String(pair[1])) else { return nil }
-            origin = opened
+            origin = opened.url
         }
         guard let origin else { return nil }
         guard !carried.isEmpty,
@@ -273,8 +273,21 @@ final class HLSOriginRelay: @unchecked Sendable {
     /// reference: a live playlist refreshed every few seconds names the same segment by the same
     /// local URL each time. Equal plaintexts are the only nonce reuse, and they reveal nothing
     /// beyond their equality. base64url without padding, which a query carries as it stands.
-    private func seal(_ origin: URL) -> String? {
-        let plaintext = Data(origin.absoluteString.utf8)
+    private struct ResourceReference: Codable {
+        let url: URL
+        let imports: [String: String]
+    }
+
+    private func seal(_ origin: URL, imports: [String: String]) -> String? {
+        let plaintext: Data
+        if imports.isEmpty {
+            plaintext = Data(origin.absoluteString.utf8)
+        } else {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            guard let data = try? encoder.encode(ResourceReference(url: origin, imports: imports)) else { return nil }
+            plaintext = data
+        }
         let derived = HMAC<SHA256>.authenticationCode(for: plaintext, using: nonceKey)
         guard let nonce = try? AES.GCM.Nonce(data: Data(derived).prefix(12)),
             let sealed = try? AES.GCM.seal(plaintext, using: sealingKey, nonce: nonce),
@@ -286,17 +299,18 @@ final class HLSOriginRelay: @unchecked Sendable {
             .replacingOccurrences(of: "=", with: "")
     }
 
-    private func open(_ reference: String) -> URL? {
+    private func open(_ reference: String) -> ResourceReference? {
         var base64 = reference
             .replacingOccurrences(of: "-", with: "+")
             .replacingOccurrences(of: "_", with: "/")
         base64 += String(repeating: "=", count: (4 - base64.count % 4) % 4)
         guard let combined = Data(base64Encoded: base64),
             let box = try? AES.GCM.SealedBox(combined: combined),
-            let plaintext = try? AES.GCM.open(box, using: sealingKey),
-            let string = String(data: plaintext, encoding: .utf8), !string.isEmpty
+            let plaintext = try? AES.GCM.open(box, using: sealingKey)
         else { return nil }
-        return URL(string: string)
+        if plaintext.first == UInt8(ascii: "{") { return try? JSONDecoder().decode(ResourceReference.self, from: plaintext) }
+        guard let string = String(data: plaintext, encoding: .utf8), !string.isEmpty, let url = URL(string: string) else { return nil }
+        return ResourceReference(url: url, imports: [:])
     }
 
     /// The authority a rewritten playlist should point its sub-resources at: whatever the
@@ -416,14 +430,18 @@ final class HLSOriginRelay: @unchecked Sendable {
                         contentRange: fetched.contentRange))
             }
             let original = String(decoding: fetched.body, as: UTF8.self)
-            if let gainMedia, let field = query.split(separator: "&").first(where: { $0.hasPrefix("ref=") }),
-               let playlist = originURL(fromQuery: String(field)) {
+            guard let field = query.split(separator: "&").first(where: { $0.hasPrefix("ref=") }),
+                  let reference = open(String(field.dropFirst(4))),
+                  let expanded = try? HLSPlaylistVariables(original, origin: fetched.finalURL, imports: reference.imports) else {
+                return .answer(Response(status: 502, body: Data(), contentType: "text/plain", contentRange: nil))
+            }
+            if let gainMedia {
                 // Blocking reload query fields identify a request, not another rendition.
-                gainMedia.observe(playlist: original, url: playlist, base: fetched.finalURL)
+                gainMedia.observe(playlist: expanded.body, url: reference.url, base: fetched.finalURL)
             }
             var rewritten = rewritePlaylist(
-                original, relativeTo: fetched.finalURL,
-                authority: Self.rewriteAuthority(host: host), port: port, token: token)
+                expanded.body, relativeTo: fetched.finalURL,
+                authority: Self.rewriteAuthority(host: host), port: port, token: token, definitions: expanded.definitions)
             // After the rewrite, so the gap entries keep their relative, local-only URIs.
             if let timelineOrigin {
                 rewritten = RemoteHLSTimelineGap.prefixed(rewritten, origin: timelineOrigin)
@@ -638,16 +656,17 @@ final class HLSOriginRelay: @unchecked Sendable {
     ///   to the origin for a rendition only this engine has.
     func rewritePlaylist(
         _ playlist: String, relativeTo origin: URL, authority: String = "127.0.0.1",
-        port: UInt16, token: String, absoluteOnly: Bool = false
+        port: UInt16, token: String, absoluteOnly: Bool = false, definitions: [String: String] = [:]
     ) -> String {
         var discovered = Set<String>()
-        let rewriteOne: (String) -> String = { raw in
+        let isMaster = !definitions.isEmpty && (playlist.contains("#EXT-X-STREAM-INF:") || playlist.contains("#EXT-X-I-FRAME-STREAM-INF:"))
+        let rewriteOne: (String, Bool) -> String = { raw, isPlaylist in
             if absoluteOnly, URL(string: raw)?.host == nil { return raw }
             // These are handled by the player itself, not fetched as HTTP resources.
             if let scheme = URL(string: raw)?.scheme?.lowercased(), ["skd", "data"].contains(scheme) { return raw }
             guard let resolved = URL(string: raw, relativeTo: origin)?.absoluteURL,
                 let local = self.localURL(
-                    for: resolved, host: authority, port: port, token: token)
+                    for: resolved, host: authority, port: port, token: token, imports: isMaster && isPlaylist ? definitions : [:])
             else { return raw }
             if let key = Self.originKey(for: resolved) { discovered.insert(key) }
             return local.absoluteString
@@ -663,9 +682,10 @@ final class HLSOriginRelay: @unchecked Sendable {
             if trimmed.isEmpty {
                 output.append(line)
             } else if trimmed.hasPrefix("#") {
-                output.append(Self.rewriteURIAttribute(in: line, using: rewriteOne))
+                let child = trimmed.hasPrefix("#EXT-X-MEDIA:") || trimmed.hasPrefix("#EXT-X-I-FRAME-STREAM-INF:") || trimmed.hasPrefix("#EXT-X-IMAGE-STREAM-INF:")
+                output.append(Self.rewriteURIAttribute(in: line) { rewriteOne($0, child) })
             } else {
-                output.append(rewriteOne(trimmed))
+                output.append(rewriteOne(trimmed, true))
             }
         }
 
