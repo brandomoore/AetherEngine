@@ -1,10 +1,20 @@
 import AVFoundation
 
 extension AetherEngine {
+    /// The audio-only host keeps its own AVPlayer for Now Playing. Do not
+    /// publish it as a video surface just to attach a selected-track audio mix.
+    public var nativeAudioOnlyPlayer: AVPlayer? {
+        playbackBackend == .audio && audioAVPlayerActive ? audioAVPlayerHost?.avPlayer : nil
+    }
+
+    private var decodedGainOutput: AudioOutput? {
+        softwareHost?.videoGainOutput ?? audioHost?.gainOutput
+    }
+
     /// A gain stage on the current output, never a reason to change the delivery route.
     public var supportsVideoVolumeGain: Bool {
-        guard isSessionReady, playbackBackend != .audio else { return false }
-        if softwareHost?.videoGainOutput != nil { return true }
+        guard isSessionReady else { return false }
+        if decodedGainOutput != nil { return true }
         return canMixVideoAudio && gainTrack.map { !Self.requiresSurroundChoice($0) } == true && streamingFormat != nil
     }
 
@@ -48,7 +58,7 @@ extension AetherEngine {
     }
 
     public var appliedStreamingVideoGain: Float? { streamingGain?.appliedAmplitude }
-    public var appliedSoftwareVideoGain: Float? { softwareHost?.videoGainOutput?.appliedVideoGain }
+    public var appliedSoftwareVideoGain: Float? { decodedGainOutput?.appliedVideoGain }
     public var hasStreamingVideoGainOutput: Bool { streamingGain != nil }
 
     private var canMixVideoAudio: Bool {
@@ -92,7 +102,7 @@ extension AetherEngine {
     /// Linear amplitude: 1 means original samples; 4 means +300%. No seek or item reload.
     @discardableResult public func setVideoVolumeGain(_ amplitude: Float) -> Bool {
         guard (1...4).contains(amplitude) else { return false }
-        if let output = softwareHost?.videoGainOutput {
+        if let output = decodedGainOutput {
             return output.setVideoGain(amplitude)
         }
         if amplitude == 1 { clearVideoGainMix(); return true }

@@ -27,6 +27,7 @@ final class AudioPlaybackHost {
 
     private var audioDecoder: AudioDecoder?
     private var audioOutput: AudioOutput?
+    var gainOutput: AudioOutput? { audioOutput }
     private var demuxer: Demuxer?
 
     /// One demux queue per host so rapid load() calls don't fight over the same execution context.
@@ -187,7 +188,7 @@ final class AudioPlaybackHost {
         try aDec.open(stream: aStream)
         self.audioDecoder = aDec
         self.audioStreamIndex = resolvedAudioIdx
-        self.audioOutput = AudioOutput()
+        self.audioOutput = AudioOutput(supportsVideoGain: true)
         self.audioOutput?.volume = volume
 
         if let start = startPosition, start.isFinite, start > 0 {
