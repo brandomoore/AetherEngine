@@ -105,6 +105,7 @@ public final class AetherPlayerView: PlatformBaseView, HeldStillSurface {
     /// Sodalite#118: the picture area the engine zooms to cover this view, and the software path's
     /// presented size (the native path reads its plane off `AVPlayerLayer.videoRect`).
     private var fillArea: CGRect?
+    private var fillScaling: PictureScaling = .cover
     private var fillSoftwareSize: CGSize?
     private var videoRectObservation: NSKeyValueObservation?
 
@@ -133,9 +134,11 @@ public final class AetherPlayerView: PlatformBaseView, HeldStillSurface {
         applyLayerFrame()
     }
 
-    /// Engine-internal. Zoom the hosted layers so `area` of the picture covers this view (nil: no zoom).
-    func setFill(area: CGRect?, softwarePresentationSize: CGSize?, animated: Bool) {
+    /// Engine-internal. Zoom the hosted layers so `area` of the picture covers (or fits) this view
+    /// (nil: no zoom).
+    func setFill(area: CGRect?, scaling: PictureScaling, softwarePresentationSize: CGSize?, animated: Bool) {
         fillArea = area
+        fillScaling = scaling
         fillSoftwareSize = softwarePresentationSize
         updateClipping()
         applyFillTransform(animated: animated)
@@ -159,10 +162,12 @@ public final class AetherPlayerView: PlatformBaseView, HeldStillSurface {
             plane = nil
         }
         guard let plane else { return nil }
-        return PictureFillGeometry.coverTransform(plane: plane, area: area, bounds: size)
+        return PictureFillGeometry.transform(plane: plane, area: area, bounds: size, scaling: fillScaling)
     }
 
-    private func applyFillTransform(animated: Bool) {
+    /// `resize`: the backing layer's running resize animation (AE#1167). The zoom then follows it
+    /// instead of jumping to the end size's transform.
+    private func applyFillTransform(animated: Bool, following resize: CABasicAnimation? = nil) {
         #if canImport(UIKit)
         let host: CALayer = layer
         let yUp = false
@@ -185,6 +190,11 @@ public final class AetherPlayerView: PlatformBaseView, HeldStillSurface {
             animation.duration = 0.35
             animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
             host.add(animation, forKey: "aether.fill")
+        } else if let resize {
+            let from = host.presentation()?.sublayerTransform ?? host.sublayerTransform
+            host.add(ResizeFollow.animation(keyPath: "sublayerTransform", from: NSValue(caTransform3D: from),
+                                            to: NSValue(caTransform3D: target), template: resize),
+                     forKey: "aether.fill")
         } else {
             // A layout or plane change mid-animation retargets: the old animation would ease to the stale zoom.
             host.removeAnimation(forKey: "aether.fill")
@@ -198,7 +208,18 @@ public final class AetherPlayerView: PlatformBaseView, HeldStillSurface {
         videoRectObservation = nil
         guard let player = layer as? AVPlayerLayer else { return }
         videoRectObservation = player.observe(\.videoRect, options: []) { [weak self] _, _ in
-            DispatchQueue.main.async { MainActor.assumeIsolated { self?.applyFillTransform(animated: false) } }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    // The plane settles a moment after a rotation's layout pass; ease over what is left of it.
+                    #if canImport(UIKit)
+                    let resize = ResizeFollow.template(on: self.layer).flatMap { ResizeFollow.remainder(of: $0, on: self.layer) }
+                    #else
+                    let resize: CABasicAnimation? = nil
+                    #endif
+                    self.applyFillTransform(animated: false, following: resize)
+                }
+            }
         }
     }
 
@@ -224,7 +245,9 @@ public final class AetherPlayerView: PlatformBaseView, HeldStillSurface {
 
     /// The aspect-fill rectangle is larger than the view, so the view clips it while the fit is on.
     private var wantsClipping: Bool {
-        // A zoomed picture overflows the view on at least one axis.
+        // A cover zoom overflows the view on at least one axis, and a fit zoom past painted bars
+        // pushes those bars past it. Only a fit of the whole frame stays inside, and clipping costs
+        // nothing there.
         if fillArea != nil { return true }
         guard let sample = hostedLayer as? AVSampleBufferDisplayLayer else { return false }
         // The area frame can exceed this view, so the view clips it.
@@ -281,13 +304,30 @@ public final class AetherPlayerView: PlatformBaseView, HeldStillSurface {
 
     private func applyLayerFrame() {
         guard hostedLayer != nil || stillLayer != nil else { return }
+        #if canImport(UIKit)
+        // AE#1167: inside a rotation UIKit animates only this view's backing layer, so the picture's
+        // layers take its animation over; otherwise they move at once, as before.
+        let resize = ResizeFollow.template(on: layer)
+        let followed: [CALayer] = resize == nil ? []
+            : ([hostedLayer, overlayLayer, presenter.layer, presenter.playerLayer] as [CALayer?]).compactMap { $0 }
+        let before = followed.map(\.frame)
+        #else
+        let resize: CABasicAnimation? = nil
+        #endif
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         hostedLayer?.frame = hostedFrame
         overlayLayer?.frame = bounds
         presenter.layout(bounds)
+        #if canImport(UIKit)
+        if let resize {
+            for (sublayer, old) in zip(followed, before) {
+                ResizeFollow.follow(sublayer, from: old, to: sublayer.frame, template: resize)
+            }
+        }
+        #endif
         CATransaction.commit()
-        applyFillTransform(animated: false)
+        applyFillTransform(animated: false, following: resize)
     }
 
     // MARK: - Engine-only attachment
@@ -357,6 +397,7 @@ public final class AetherPlayerView: PlatformBaseView, HeldStillSurface {
         pictureFit = nil
         pictureArea = nil
         fillArea = nil
+        fillScaling = .cover
         fillSoftwareSize = nil
         videoRectObservation = nil
         applyFillTransform(animated: false)

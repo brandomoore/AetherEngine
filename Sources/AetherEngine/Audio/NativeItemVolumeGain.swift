@@ -51,7 +51,8 @@ public final class NativeItemVolumeGain {
     public static func makeHLSAsset(url: URL, httpHeaders: [String: String] = [:]) -> AVURLAsset? {
         guard needsLegacyMedia, HLSOriginRelay.originKey(for: url) != nil,
               let relay = RemoteHLSSubtitleProxy.relayOnly(originURL: url, httpHeaders: httpHeaders,
-                                                           timelineOrigin: nil, captureAudio: true) else {
+                                                           timelineOrigin: nil, captureAudio: true,
+                                                           proxied: EngineNetwork.keepsFromAVPlayer(url)) else {
             return nil
         }
         let external = HLSLocalServer.localActiveIPAddress().flatMap {

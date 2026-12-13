@@ -1685,6 +1685,7 @@ final class DisplayCriteriaController {
         guard Self.writers.object(forKey: window.avDisplayManager) === self else {
             didApply = false
             lastApplied = nil
+            preWriteRelation = nil
             return
         }
         logPanelReadout("before reset", window: window)

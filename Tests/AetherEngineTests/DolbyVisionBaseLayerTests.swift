@@ -181,14 +181,17 @@ struct DolbyVisionBaseLayerTests {
         for type in ["FEL", "MEL", "FEL", "MEL"] {
             engine.sourceDolbyVisionEnhancementLayerType = type
             engine.sourceMeasuredFrameRate = AVRational(num: 25, den: 1)
+            engine.sourceCarriesHDR10PlusMetadata = true
             try await engine.refreshReopenedVideoPresentation(
                 demuxer, options: options, generation: engine.loadGeneration,
                 preservingMeasuredFrameRate: true)
             #expect(engine.sourceMeasuredFrameRate?.num == 25)
+            #expect(engine.sourceCarriesHDR10PlusMetadata)
             try await engine.refreshReopenedVideoPresentation(
                 demuxer, options: options, generation: engine.loadGeneration,
                 preservingMeasuredFrameRate: false)
             #expect(engine.sourceMeasuredFrameRate == nil)
+            #expect(!engine.sourceCarriesHDR10PlusMetadata)
             #expect(engine.videoFormat == (type == "MEL" ? .dolbyVision : .hdr10))
             #expect(engine.sourceVideoFormat == .dolbyVision)
             #expect(engine.sourceDVProfile == 7)
@@ -251,14 +254,17 @@ struct DolbyVisionBaseLayerTests {
     @MainActor
     func selectiveMELSessionEvidence() throws {
         let engine = try AetherEngine()
+        engine.setLoadedDolbyVisionHandling(.profile7MELOnly)
         engine.lastDetectedVideoCodec = AV_CODEC_ID_HEVC
         engine.sourceDVProfile = 7
         engine.sourceDolbyVisionEnhancementLayerType = "MEL"
         #expect(engine.resolvedDolbyVisionHandling(.profile7MELOnly) == .automatic)
         engine.lastDetectedVideoCodec = AV_CODEC_ID_NONE // background teardown clears the decoder cache
         #expect(engine.resolvedDolbyVisionHandling(.profile7MELOnly) == .automatic)
+        #expect(engine.sessionDolbyVisionHandling == .automatic)
         engine.sourceDolbyVisionEnhancementLayerType = "FEL" // newly inspected authored title
         #expect(engine.resolvedDolbyVisionHandling(.profile7MELOnly) == .profile7BaseLayer)
+        #expect(engine.sessionDolbyVisionHandling == .baseLayerOnly)
         engine.sourceDVProfile = 5
         engine.sourceDolbyVisionRPUProfile = 7
         engine.sourceDolbyVisionEnhancementLayerType = "MEL"

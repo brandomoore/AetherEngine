@@ -1,14 +1,16 @@
 import Foundation
 import CommonCrypto
+import os
 
 /// Live HLS ingest as a forward-only `IOReader`. Resolves master -> highest-BANDWIDTH variant, polls the media playlist, fetches MPEG-TS segments through a bounded prefetch pipeline (#177: up to `maxConcurrentSegmentFetches` in flight, committed in playlist order), and exposes a single TS byte stream for `AetherEngine.load(source: .custom(reader, formatHint: "mpegts"), options: <isLive>)`.
 ///
-/// MPEG-TS segments on the main variant, clear or AES-128 clear-key (decrypted by `HLSSegmentDecryptor`). SAMPLE-AES, fMP4 (EXT-X-MAP), unreachable and stalled streams go terminal with `HLSIngestError`, and the host falls back to another route.
+/// MPEG-TS or fMP4 (`EXT-X-MAP`) segments on the main variant, clear or AES-128 clear-key (decrypted by `HLSSegmentDecryptor`). An fMP4 stream is its init section followed by its segments, read by FFmpeg's `mp4` demuxer; the reader names that demuxer itself (`resolveSegmentFormatHint`), so a host's `"mpegts"` hint does not have to change. SAMPLE-AES, unreachable and stalled streams go terminal with `HLSIngestError`, and the host falls back to another route.
 ///
-/// Demuxed-audio (ARD-style video-only variants + separate EXT-X-MEDIA:TYPE=AUDIO,URI=...): the resolver spins up a companion `HLSLiveIngestReader` on the rendition playlist and exposes it as `companionAudioReader`. The companion accepts TS and Apple packed audio (ADTS AAC with ID3v2 PRIV program-clock timestamp; ARD masteraudio1 style). `resolveSegmentFormatHint` blocks until the first segment is classified so the engine picks the right FFmpeg demuxer. `packedAudioTimestampOffset90k` anchors the synthesized side-audio clock.
+/// Demuxed-audio (ARD-style video-only variants + separate EXT-X-MEDIA:TYPE=AUDIO,URI=...): the resolver spins up a companion `HLSLiveIngestReader` on the rendition playlist and exposes it as `companionAudioReader`. The companion accepts TS, fMP4 and Apple packed audio (ADTS AAC with ID3v2 PRIV program-clock timestamp; ARD masteraudio1 style). `resolveSegmentFormatHint` blocks until the first segment is classified so the engine picks the right FFmpeg demuxer. `packedAudioTimestampOffset90k` anchors the synthesized side-audio clock.
 ///
 /// FIFO caps at 16 MB plus at most one segment of overshoot.
-public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @unchecked Sendable {
+public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, FragmentedSegmentBoundarySource,
+    @unchecked Sendable {
 
     /// Governs first-segment acceptance: `.mainVideo` requires TS; `.companionAudio` also accepts Apple packed audio.
     enum Role {
@@ -125,6 +127,9 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
     private var _joinBacklogSeconds: Double?
     /// AE#684: the join batch has been committed to the FIFO in full / has been seen consumed.
     private var _joinBatchCommitted = false
+    /// A segment has gone into the FIFO. Past this point a request that cannot reach the origin
+    /// gets `midStreamNetworkLossRetryBudget` instead of the tune's budget.
+    private var _hasDeliveredSegment = false
     private var _joinSpent = false
     /// Installed by the resolver before the first FIFO byte; nil = muxed audio.
     private var _companionAudioReader: HLSLiveIngestReader?
@@ -133,7 +138,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
     /// AE#359: EXT-X-PROGRAM-DATE-TIME of the first segment this reader joined at, i.e. the wall time
     /// the engine's own timeline starts at. The anchor a sibling rendition is placed against.
     private var _joinWallClock: Date?
-    /// "mpegts" or "aac", classified from the first segment's leading bytes, written before that segment's first FIFO byte.
+    /// "mpegts", "aac" or "mp4", classified from the first segment's leading bytes (and its init section), written before that segment's first FIFO byte.
     private var _segmentFormatHint: String?
     private var _packedAudioTimestampOffset90k: Int64?
     /// `LoadOptions.liveEdgeCushionSeconds`, validated, set by the engine before the first read: the
@@ -163,6 +168,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
     /// continuations are always resumed outside the lock. Cancelling one waiter wakes only that waiter
     /// while sibling segments or companion readers still wait on the shared fetch; cancelling the last
     /// active waiter aborts the fetch task too so a hung key URI does not hold an origin slot.
+    /// Internal only so tests can drive it; any caller outside a single-threaded test must hold the lock.
     final class InFlightKeyFetch: @unchecked Sendable {
         let id: UInt64
         var task: Task<Void, Never>?
@@ -177,6 +183,8 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
         }
 
         init(id: UInt64) { self.id = id }
+
+        var waiterCount: Int { waiters.count }
 
         func reserveWaiterID(owner: HLSLiveIngestReader) -> UInt64 {
             nextWaiterID &+= 1
@@ -275,6 +283,25 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
     /// First-segment classification latch; touched only from the ingest task's ordered commit path.
     private var sniffedFirstSegment = false
 
+    /// AE#1221: leading segments a companion stepped over because their PMT names no audio. Touched
+    /// only from the ingest task's ordered commit path.
+    private var skippedSilentLeadingSegments = 0
+
+    /// AE#1221: at most this many leading segments without audio are stepped over. A bumper is a few
+    /// seconds; a rendition that stays silent longer than this fails the open as before.
+    static let maxSilentLeadingSegments = 4
+
+    /// The init section (EXT-X-MAP) the byte stream carries and its bytes, nil for MPEG-TS. Touched
+    /// only from the ingest task's ordered commit path.
+    private var streamInitSection: (section: HLSInitSection, bytes: Data)?
+
+    /// Set when the ingest ended at a segment whose init section changed (or whose carriage did): the
+    /// media sequence of that segment, where a fresh reader picks up. Guarded by `startLock`.
+    private var _carriageSeamSequence: Int?
+    /// The join point a reader built for a seam hands on to the readers after it: the session's own,
+    /// not the one-off `.sequence` it started at. Nil uses `_joinPoint`. Guarded by `startLock`.
+    private var _reopenJoinPoint: HLSPlaylistTracker.JoinPoint?
+
     public var terminalError: HLSIngestError? {
         // Keep the public terminal-state contract; the engine consumes the original cause below.
         terminalFailure.map { ($0 as? HLSIngestError) ?? .playlistUnreachable(status: -1) }
@@ -369,15 +396,24 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
 
     /// Blocks (bounded by `formatResolveTimeout`) until the first segment is classified. Classification happens before any FIFO byte, so the demuxer that opens immediately after reads from byte 0. Returns nil when the ingest went terminal or timed out.
     public func resolveSegmentFormatHint() -> String? {
+        resolveSegmentFormatHint(abortingWhen: { false })
+    }
+
+    /// The same wait, given up (returning nil) as soon as `shouldAbort` says so: it is checked at least
+    /// every `formatResolveAbortPoll`. A demuxer open waits here before it has a provider a close
+    /// could cancel, so this is how a close reaches it.
+    func resolveSegmentFormatHint(abortingWhen shouldAbort: () -> Bool) -> String? {
         startIfNeeded(attachingConsumer: true)
         let deadline = Date().addingTimeInterval(Self.formatResolveTimeout)
         formatCondition.lock()
-        while !formatResolved, Date() < deadline {
-            if !formatCondition.wait(until: deadline) { break }
+        while !formatResolved, Date() < deadline, !shouldAbort() {
+            _ = formatCondition.wait(until: min(deadline, Date().addingTimeInterval(Self.formatResolveAbortPoll)))
         }
         formatCondition.unlock()
         return startLock.withLock { _segmentFormatHint }
     }
+
+    static let formatResolveAbortPoll: TimeInterval = 0.05
 
     /// 30s: ingest's per-fetch timeouts (10s request / 30s resource, 3 attempts) keep healthy streams inside this; anything slower is dead and should fail fast to the server-muxed route.
     private static let formatResolveTimeout: TimeInterval = 30
@@ -470,7 +506,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
     /// audio reader's lifetime is owned by its parent and never reopens independently.
     func makeFreshMainReader() -> HLSLiveIngestReader? {
         guard role == .mainVideo else { return nil }
-        let activeTransport = transport.isInvalidated ? TuneTransport() : transport
+        let activeTransport = transport.isInvalidated ? TuneTransport(deadlines: transport.deadlines) : transport
         let fresh = HLSLiveIngestReader(playlistURL: playlistURL, httpHeaders: currentHeaders, role: .mainVideo,
                                         partnerCoordination: nil, transport: activeTransport,
                                         allowsCompanionAudio: false, diagnosticContext: diagnosticContext,
@@ -481,9 +517,19 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
         // AE#1090: a session behind the edge picks up where this reader stopped delivering. The bytes
         // still in the dead FIFO are lost either way, which is a few seconds at 1x pacing, against the
         // whole delay a live-edge rejoin would throw away.
-        let (point, resume) = startLock.withLock { (_joinPoint, _nextUndeliveredSequence) }
-        if point != .liveEdge {
-            fresh.setJoinPoint(resume.map { .sequence($0) } ?? point)
+        let (point, resume, seam, ownPoint) = startLock.withLock {
+            (_reopenJoinPoint ?? _joinPoint, _nextUndeliveredSequence, _carriageSeamSequence, _joinPoint)
+        }
+        if let seam {
+            // The old stream ended at an init section change; the fresh one starts with the new init
+            // at that segment, so nothing between the two is lost. Later reopens keep the session's
+            // own join point (a live-edge session still rejoins at the edge).
+            fresh.setJoinPoint(.sequence(seam))
+            fresh.startLock.withLock { fresh._reopenJoinPoint = point }
+        } else if point != .liveEdge {
+            // A seam reader that died before its first segment still starts at the seam, never back
+            // at the session's own join point, which would replay what played before the seam.
+            fresh.setJoinPoint(resume.map { .sequence($0) } ?? ownPoint)
         }
         return fresh
     }
@@ -511,18 +557,42 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
     /// OriginRequestBudget enforces provider limits across tunes.
     static let sharedSessionConnectionsPerHost = 64
 
+    /// The real-time limits a tune runs under. Production always uses the shipped values.
+    ///
+    /// Tests that hold a request at a gated origin set longer ones through `deadlinesForTesting`. A
+    /// held request with no bytes ends after `request` seconds, and a CI runner can leave a test
+    /// unscheduled for longer than that between holding it and looking at what the reader did.
+    struct Deadlines: Sendable, Equatable {
+        var request: TimeInterval = 10
+        var resource: TimeInterval = 30
+        var admissionRetry: TimeInterval = HLSLiveIngestReader.refreshRetryBudget
+        /// One admission wait. Past it a learned cap may be gone over. `budgetSlotWaitSecondsForTesting`
+        /// still wins where a test sets it.
+        var slotWait: TimeInterval = HLSLiveIngestReader.budgetSlotWaitSeconds
+        /// Playlist refreshes in a row without a new segment before the ingest ends as stalled. At
+        /// most 6 s apart, so this is a clock too.
+        var stalledRefreshes: Int = 6
+
+        static let shipped = Deadlines()
+    }
+
+    /// Read once, when a tune's transport is built, on the task that builds it. Companion readers and
+    /// in-session reopens share or inherit that transport, so they keep the same limits. A reader
+    /// built off that task (a detached thread or task, a dispatch queue) gets the shipped limits.
+    @TaskLocal static var deadlinesForTesting: Deadlines?
+
     /// Configuration factory for a tune's ephemeral `URLSession`. Internal so tests can verify the
     /// exact shipped per-tune connection pool and private cookie-jar settings directly.
-    static func makeSharedSessionConfiguration() -> URLSessionConfiguration {
+    static func makeSharedSessionConfiguration(deadlines: Deadlines = .shipped) -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral
         config.httpMaximumConnectionsPerHost = sharedSessionConnectionsPerHost
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         config.urlCache = nil
         config.urlCredentialStorage = nil
-        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForRequest = deadlines.request
         // 30s resource ceiling: one-shot fetches must fail fast so the host can fall back. The c7592ed no-ceiling lesson applies to long-lived stream connections, not bounded one-shot fetches.
-        config.timeoutIntervalForResource = 30
-        return config
+        config.timeoutIntervalForResource = deadlines.resource
+        return EngineNetwork.configure(config)
     }
 
     /// Tune-scoped ephemeral `URLSession`, private cookie jar, and bounded AES-128 key cache shared
@@ -538,9 +608,12 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
         var keyCacheOrder: [String] = []
         var inFlightKeyFetches: [String: InFlightKeyFetch] = [:]
         var nextKeyFetchID: UInt64 = 0
+        let deadlines: HLSLiveIngestReader.Deadlines
 
-        init() {
-            let config = HLSLiveIngestReader.makeSharedSessionConfiguration()
+        init(deadlines: HLSLiveIngestReader.Deadlines? = nil) {
+            let deadlines = deadlines ?? HLSLiveIngestReader.deadlinesForTesting ?? .shipped
+            self.deadlines = deadlines
+            let config = HLSLiveIngestReader.makeSharedSessionConfiguration(deadlines: deadlines)
             self.cookieStorage = (config.httpShouldSetCookies
                 && config.httpCookieAcceptPolicy != .never
                 && config.httpCookieStorage !== HTTPCookieStorage.shared) ? config.httpCookieStorage : nil
@@ -602,25 +675,15 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
 
     convenience init(playlistURL: URL, httpHeaders: [String: String] = [:], role: Role,
                      credentialOrigin: URL? = nil,
-                     partnerOriginURL: URL? = nil,
                      diagnosticContext: SourceNetworkDiagnostics.Context? = SourceNetworkDiagnostics.context,
                      followsSessionHeaders: Bool = false,
                      allowsCompanionAudio: Bool = true) {
-        let coordination: PartnerCoordination?
-        if let partnerOriginURL {
-            let seeded = PartnerCoordination()
-            seeded.markStarted(role: .mainVideo)
-            seeded.record([partnerOriginURL], for: .mainVideo)
-            coordination = seeded
-        } else {
-            coordination = nil
-        }
         self.init(
             playlistURL: playlistURL,
             httpHeaders: httpHeaders,
             role: role,
             credentialOrigin: credentialOrigin,
-            partnerCoordination: coordination,
+            partnerCoordination: nil,
             allowsCompanionAudio: allowsCompanionAudio,
             diagnosticContext: diagnosticContext,
             followsSessionHeaders: followsSessionHeaders
@@ -643,6 +706,11 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
     public func seek(offset: Int64, whence: Int32) -> Int64 {
         -1 // forward-only, unknown length; reject including AVSEEK_SIZE
     }
+
+    var endedAtCarriageSeam: Bool { startLock.withLock { _carriageSeamSequence != nil } }
+
+    /// fMP4: the bytes read so far end where a segment does (`FragmentedSegmentBoundarySource`).
+    var deliveredUpToSegmentBoundary: Bool { fifo.lastReadEndedOnSegmentBoundary }
 
     public func close() {
         startLock.lock()
@@ -743,6 +811,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
                     }
                 }
                 if media.hasUnsupportedEncryption { throw HLSIngestError.encryptedNotSupported }
+                if let invalidMap = media.invalidMap { throw invalidMap }
                 if media.isEncrypted, !loggedEncryptedDirectPlay {
                     loggedEncryptedDirectPlay = true
                     EngineLog.emit(
@@ -750,7 +819,6 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
                         category: .engine
                     )
                 }
-                if media.hasMap { throw HLSIngestError.unsupportedSegmentFormat }
                 // AE#447: sample at half the SERVED segment duration, not half the advertised target.
                 // A padded advert (`segment + 1`, which the RFC allows and packagers habitually serve)
                 // makes the poll coarser than the source's real cadence, and arrivals then quantize
@@ -760,9 +828,11 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
                 let servedSegment = media.segments.last?.duration ?? media.targetDuration
                 refreshInterval = min(6, max(1, min(servedSegment, media.targetDuration) / 2))
 
+                // A batch a companion stepped over whole (AE#1221) delivered nothing, so the next one
+                // is the join: its first segment is where the stream really starts.
                 let isJoin = !sniffedFirstSegment
                 let fresh = tracker.newSegments(in: media)
-                if tracker.stallCount > 6 { throw HLSIngestError.ingestStalled }
+                if tracker.stallCount > transport.deadlines.stalledRefreshes { throw HLSIngestError.ingestStalled }
                 if pacer != nil, !fresh.isEmpty, tracker.lastBatchRejoinedAtEdge {
                     pacer = nil
                     EngineLog.emit(
@@ -836,10 +906,11 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
                     let firstSequence = tracker.lastBatchFirstSequence
                     let pacedArrivalsFrom = joinBurst ?? 0
                     let durations = fresh.map(\.duration)
-                    guard try await ingestSegmentBatch(fresh, mediaURL: mediaURL, dueTimes: dueTimes,
+                    let outcome = try await ingestSegmentBatch(fresh, mediaURL: mediaURL, dueTimes: dueTimes,
                                                        onDelivered: { [self] index in
                         let now = Self.monotonicNow()
                         startLock.withLock {
+                            _hasDeliveredSegment = true
                             if let firstSequence { _nextUndeliveredSequence = firstSequence + index + 1 }
                             if dueTimes != nil, index >= pacedArrivalsFrom {
                                 _cadenceMeter.recordArrival(at: now)
@@ -852,8 +923,21 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
                             // is its burst.
                             if isJoin, let joinBurst, index + 1 == joinBurst { _joinBatchCommitted = true }
                         }
-                    }) else {
-                        return // FIFO closed underneath us
+                    })
+                    switch outcome {
+                    case .committed: break
+                    case .closed: return // FIFO closed underneath us
+                    case .carriageSeam(let index):
+                        let seam = firstSequence.map { $0 + index }
+                        startLock.withLock { _carriageSeamSequence = seam }
+                        EngineLog.emit(
+                            "[HLSIngest] init section changed at segment \(fresh[index].uri) "
+                            + "(sequence \(seam.map(String.init) ?? "unknown")); ending this stream there so a fresh "
+                            + "demuxer opens on the new init" + (role == .companionAudio ? " (demuxed audio rendition)" : ""),
+                            category: .engine
+                        )
+                        fifo.finish()
+                        return
                     }
                     if isJoin { startLock.withLock { _joinBatchCommitted = true } }
                 }
@@ -907,9 +991,22 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
         }
     }
 
+    /// How a batch ended: committed in full, the FIFO closed underneath it, or the segment at the
+    /// index needs an init section other than the one the stream carries.
+    enum BatchOutcome: Equatable {
+        case committed
+        case closed
+        case carriageSeam(index: Int)
+    }
+
+    /// fMP4: the init section of a segment (`EXT-X-MAP`) is fetched alongside the batch's first
+    /// segments, outside the window, and written once, in front of the first segment. A later MAP
+    /// whose bytes are the same continues the stream. One whose bytes differ, or a change between
+    /// MPEG-TS and fMP4, cannot: FFmpeg's `mp4` demuxer reads one `moov` per stream and skips any
+    /// later one. The batch then stops in front of that segment (`carriageSeam`).
     private func ingestSegmentBatch(_ segments: [HLSMediaSegment], mediaURL: URL,
                                     dueTimes: [Double]? = nil,
-                                    onDelivered: (Int) -> Void = { _ in }) async throws -> Bool {
+                                    onDelivered: (Int) -> Void = { _ in }) async throws -> BatchOutcome {
         // Resolve request origins before choosing the window. A bad segment URI fails the batch;
         // a bad key URI still matters only if its segment is present.
         let resolved: [(segment: HLSMediaSegment, url: URL, keyURL: URL?)] = try segments.map { segment in
@@ -942,10 +1039,22 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
             }
             return window
         }
-        return try await withThrowingTaskGroup(of: (Int, Data).self) { group -> Bool in
+        // The init sections this batch needs whose bytes are not in hand, in playlist order. Only the
+        // one the stream carries is; a batch can leave it and come back to it (X, Y with X's bytes, X).
+        var pendingInits: [HLSInitSection] = []
+        for item in resolved {
+            guard let section = item.segment.initSection, section != streamInitSection?.section,
+                  !pendingInits.contains(section) else { continue }
+            pendingInits.append(section)
+        }
+        let carried = streamInitSection
+        return try await withThrowingTaskGroup(of: (Int, Data).self) { group -> BatchOutcome in
             var nextToSpawn = 0
             var nextToCommit = 0
             var ready: [Int: Data] = [:]
+            // Init sections land under negative keys, -1 - their index in `pendingInits`.
+            var initBytes: [HLSInitSection: Data] = [:]
+            if let carried { initBytes[carried.section] = carried.bytes }
 
             func isDue(_ index: Int) -> Bool {
                 guard let dueTimes else { return true }
@@ -964,6 +1073,22 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
                 }
             }
 
+            // An init that fails lands as empty bytes (a fetched init is never empty). Only the init the
+            // stream starts with fails the ingest. A later one ends the stream at its segment like a
+            // changed init, so a packager that lists the playlist before the ad's init reached the CDN
+            // costs a reopen, not the session.
+            let initFailures = OSAllocatedUnfairLock<[HLSInitSection: Error]>(initialState: [:])
+            for (offset, section) in pendingInits.enumerated() {
+                group.addTask {
+                    do {
+                        return (-1 - offset, try await self.fetchInitSection(section, mediaURL: mediaURL))
+                    } catch {
+                        if Task.isCancelled || error is CancellationError { throw error }
+                        initFailures.withLock { $0[section] = error }
+                        return (-1 - offset, Data())
+                    }
+                }
+            }
             spawnDue()
             while nextToCommit < resolved.count {
                 if nextToSpawn == nextToCommit, let dueTimes {
@@ -974,9 +1099,17 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
                     continue
                 }
                 guard let (index, bytes) = try await group.next() else { break }
-                ready[index] = bytes
-                while let head = ready.removeValue(forKey: nextToCommit) {
+                if index < 0 {
+                    initBytes[pendingInits[-1 - index]] = bytes
+                } else {
+                    ready[index] = bytes
+                }
+                while let head = ready[nextToCommit] {
                     let segment = resolved[nextToCommit].segment
+                    if !head.isEmpty, let section = segment.initSection, initBytes[section] == nil {
+                        break // its init section is still in flight
+                    }
+                    ready[nextToCommit] = nil
                     nextToCommit += 1
                     if segment.discontinuityBefore {
                         // Phase 1 decision (design spec): the seam is logged, the actual
@@ -988,19 +1121,70 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
                         onDelivered(nextToCommit - 1)
                         continue
                     }
+                    let initToWrite: Data?
+                    if !sniffedFirstSegment, role == .companionAudio, segment.initSection == nil,
+                       skippedSilentLeadingSegments < Self.maxSilentLeadingSegments,
+                       TransportStreamAudioPresence.classify(head) == .noAudio {
+                        // AE#1221: the side demuxer would open on this segment alone and find no audio.
+                        skippedSilentLeadingSegments += 1
+                        EngineLog.emit("[HLSIngest] demuxed audio rendition: leading segment \(segment.uri) "
+                                       + "declares no audio stream (a bumper?); skipping it "
+                                       + "(\(skippedSilentLeadingSegments)/\(Self.maxSilentLeadingSegments))",
+                                       category: .engine)
+                        onDelivered(nextToCommit - 1)
+                        continue
+                    }
                     if !sniffedFirstSegment {
                         sniffedFirstSegment = true
-                        try classifyFirstSegment(head)
+                        let section = segment.initSection
+                        let sectionBytes = section.flatMap { initBytes[$0] }
+                        if let section, let failure = initFailures.withLock({ $0[section] }) { throw failure }
+                        try classifyFirstSegment(head, initSection: sectionBytes)
+                        if let section, let sectionBytes {
+                            streamInitSection = (section, sectionBytes)
+                            initToWrite = sectionBytes
+                        } else {
+                            initToWrite = nil
+                        }
+                    } else if segment.initSection != streamInitSection?.section {
+                        guard let section = segment.initSection, let current = streamInitSection,
+                              initBytes[section] == current.bytes else {
+                            if let section = segment.initSection, let failure = initFailures.withLock({ $0[section] }) {
+                                EngineLog.emit("[HLSIngest] init section \(section.uri) failed (\(failure)); "
+                                               + "ending the stream at its segment for a fresh reader to retry",
+                                               category: .engine)
+                            }
+                            group.cancelAll()
+                            return .carriageSeam(index: nextToCommit - 1)
+                        }
+                        // The same init under another URI or range (a packager that versions the URI
+                        // per discontinuity): the stream already carries it.
+                        streamInitSection = (section, current.bytes)
+                        initToWrite = nil
+                    } else {
+                        initToWrite = nil
                     }
-                    guard fifo.write(head) else { // closed underneath us
+                    if let initToWrite, !fifo.write(initToWrite) {
                         group.cancelAll()
-                        return false
+                        return .closed
+                    }
+                    // An fMP4 segment ends a read, so a demuxer can tell where the next one starts.
+                    guard fifo.write(head, endsSegment: streamInitSection != nil) else { // closed underneath us
+                        group.cancelAll()
+                        return .closed
                     }
                     onDelivered(nextToCommit - 1)
                 }
                 spawnDue()
             }
-            return true
+            // Every segment and init section was spawned, so a drained group with segments left would
+            // be a bookkeeping fault; fail loudly rather than report the batch as delivered.
+            guard nextToCommit == resolved.count else {
+                EngineLog.emit("[HLSIngest] batch ended with \(resolved.count - nextToCommit) segment(s) not delivered",
+                               category: .engine)
+                throw HLSIngestError.ingestStalled
+            }
+            return .committed
         }
     }
 
@@ -1088,8 +1272,49 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
         }
     }
 
-    /// Classify the first segment and publish format + PRIV timestamp before any byte is written to the FIFO (ordering contract). Companion packed audio without a parsable PRIV timestamp goes terminal: no way to align side audio without risking silent A/V desync.
-    private func classifyFirstSegment(_ bytes: Data) throws {
+    /// An `EXT-X-MAP` init section: fetched with the segments' headers and budget, its sub-range cut
+    /// like a segment's, decrypted when a key covers it. Unlike a segment it cannot be skipped, so a
+    /// 404 is terminal. An init section that arrives as ISO BMFF is used as it is, even under a key: a
+    /// packager that writes the key before the map does not always encrypt the init. One that does
+    /// not, and has no IV to decrypt it with, fails rather than reach the demuxer as ciphertext.
+    private func fetchInitSection(_ section: HLSInitSection, mediaURL: URL) async throws -> Data {
+        guard let url = HLSPlaylistParser.resolve(uri: section.uri, against: mediaURL) else {
+            throw HLSIngestError.playlistInvalid(reason: "unresolvable segment URI")
+        }
+        let fetched = try await fetchSegment(url, duration: 0, byteRange: section.byteRange)
+        guard !fetched.isEmpty else { throw HLSIngestError.playlistUnreachable(status: 404) }
+        if LiveSegmentFormat.isFragmentedMP4(fetched) { return fetched }
+        if let crypt = section.crypt {
+            guard crypt.iv.count == kCCBlockSizeAES128 else {
+                EngineLog.emit("[HLSIngest] EXT-X-MAP init section is encrypted and its key has no IV; failing fast for host fallback",
+                               category: .engine)
+                throw HLSIngestError.encryptedNotSupported
+            }
+            guard let keyURL = HLSPlaylistParser.resolve(uri: crypt.keyURI, against: mediaURL) else {
+                throw HLSIngestError.segmentDecryptFailed(reason: "unresolvable key URI")
+            }
+            let key = try await fetchKeyForSegment(keyURL)
+            let clear = try decryptSegment(fetched, key: key, crypt: crypt)
+            if LiveSegmentFormat.isFragmentedMP4(clear) { return clear }
+        }
+        EngineLog.emit("[HLSIngest] EXT-X-MAP init section is not fMP4 (\(fetched.count) B); failing fast for host fallback",
+                       category: .engine)
+        throw HLSIngestError.unsupportedSegmentFormat
+    }
+
+    /// Classify the first segment and publish format + PRIV timestamp before any byte is written to the FIFO (ordering contract). Companion packed audio without a parsable PRIV timestamp goes terminal: no way to align side audio without risking silent A/V desync. A segment under an init section is fMP4 for both roles, read by the `mp4` demuxer.
+    private func classifyFirstSegment(_ bytes: Data, initSection: Data?) throws {
+        if initSection != nil {
+            guard LiveSegmentFormat.isFragmentedMP4(bytes) else {
+                EngineLog.emit("[HLSIngest] EXT-X-MAP playlist whose first segment is not fMP4; failing fast for host fallback",
+                               category: .engine)
+                throw HLSIngestError.unsupportedSegmentFormat
+            }
+            EngineLog.emit("[HLSIngest] fMP4 segments (EXT-X-MAP): init section + fragments to the mp4 demuxer",
+                           category: .engine)
+            publishSegmentFormat(hint: "mp4", packedOffset90k: nil)
+            return
+        }
         let format = LiveSegmentFormat.classify(bytes)
         switch role {
         case .mainVideo:
@@ -1237,16 +1462,53 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
     static let refreshRetryBudget: TimeInterval = 60
 
     /// How long a refresh or segment is retried when the origin cannot be reached or answers with any
-    /// other 5xx. That is not a refusal that lifts by itself: a dead channel or a lost network would
-    /// otherwise sit behind a spinner for a minute before the host's reopen or fallback gets a turn.
-    /// FIFO and producer buffer give 10 to 20 s of slack, so 12 s still bridges a single CDN timeout.
+    /// other 5xx. That is not a refusal that lifts by itself: a dead channel would otherwise sit
+    /// behind a spinner for a minute before the host's reopen or fallback gets a turn. FIFO and
+    /// producer buffer give 10 to 20 s of slack, so 12 s still bridges a single CDN timeout. A lost
+    /// link after the first delivered segment gets `midStreamNetworkLossRetryBudget` instead.
     static let unreachableRetryBudget: TimeInterval = 12
 
     /// The retry budget for a failure with this HTTP status, nil for a transport error. A retry loop
     /// keeps the longest budget it has seen, so one transport blip inside a refusal does not end it.
+    /// The retry loops ask `retryBudget(forStatus:error:afterDelivery:)`, which lifts a link outage
+    /// mid-stream to `midStreamNetworkLossRetryBudget`.
     static func retryBudget(forStatus status: Int?) -> TimeInterval {
         guard let status, refusalStatuses.contains(status) else { return unreachableRetryBudget }
         return refreshRetryBudget
+    }
+
+    /// How long a request is retried on a link-outage transport error (`isLinkOutageError`) after
+    /// this reader has delivered a segment. Mid-stream, that is usually the viewer's own network:
+    /// a satellite link handing over between beams (airplane Wi-Fi) goes silent for 10 to 15 s and
+    /// then carries on. `unreachableRetryBudget` ran out just before such a gap ended and ended a
+    /// channel that was about to resume. A tune, a 5xx, and origin-side transport failures such as
+    /// `cannotConnectToHost` or TLS errors keep the short 12 s budget so a dead channel still fails
+    /// over fast.
+    static let midStreamNetworkLossRetryBudget: TimeInterval = 28
+
+    /// Transport errors produced by a lost or stalled client link rather than a dead origin.
+    static func isLinkOutageError(_ error: Error) -> Bool {
+        guard let code = (error as? URLError)?.code else { return false }
+        switch code {
+        case .timedOut, .networkConnectionLost, .notConnectedToInternet,
+             .cannotFindHost, .dnsLookupFailed, .dataNotAllowed, .internationalRoamingOff:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// `retryBudget(forStatus:)`, with a link-outage transport error after the first delivered
+    /// segment given `midStreamNetworkLossRetryBudget`.
+    static func retryBudget(forStatus status: Int?, error: Error? = nil, afterDelivery: Bool) -> TimeInterval {
+        if status == nil, afterDelivery, let error, isLinkOutageError(error) {
+            return midStreamNetworkLossRetryBudget
+        }
+        return retryBudget(forStatus: status)
+    }
+
+    private var hasDeliveredSegment: Bool {
+        startLock.withLock { _hasDeliveredSegment }
     }
 
     /// The steady wait between those retries. One small request a second, never growing: a refusal of
@@ -1282,31 +1544,61 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
         return attempt <= 2 ? 0.25 * Double(attempt) : refusedRefreshRetryInterval
     }
 
+    /// One request's admission retries. It keeps its place in the budget queue across attempts
+    /// (`position`), so a request whose wait timed out is not sent to the back of the line again on
+    /// every retry. A learned cap is gone over after the first timed-out wait, as before the retry
+    /// loop existed; only an explicit `maxConcurrentSourceRequests` ceiling waits out the contention
+    /// budget and then ends the request.
+    private struct AdmissionRetry {
+        enum Next { case now, after(TimeInterval), giveUp }
+
+        private(set) var position = OriginRequestBudget.QueuePosition()
+        private(set) var allowLeafOvercommit = false
+        private var startedAt: Date?
+        private var attempts = 0
+        private let retryBudget: TimeInterval
+
+        init(retryBudget: TimeInterval) { self.retryBudget = retryBudget }
+
+        mutating func next(after admission: BudgetAdmissionTimeoutError, slotWaitOverride: TimeInterval?) -> Next {
+            if !admission.hasExplicitHostLimit, !allowLeafOvercommit {
+                allowLeafOvercommit = true
+                return .now
+            }
+            let start = startedAt ?? Date()
+            startedAt = start
+            attempts += 1
+            let delay = HLSLiveIngestReader.admissionRetryDelay(attempt: attempts, slotWaitOverride: slotWaitOverride)
+            guard Date().addingTimeInterval(delay) < start.addingTimeInterval(retryBudget)
+            else { return .giveUp }
+            return .after(delay)
+        }
+
+        /// After an admitted attempt: the next wait is a new request and queues as one.
+        mutating func reset() {
+            position = OriginRequestBudget.QueuePosition()
+            startedAt = nil
+            attempts = 0
+            allowLeafOvercommit = false
+        }
+    }
+
     /// Initial playlist fetch at startup: retries local `OriginRequestBudget` slot contention within
     /// `refreshRetryBudget` so a previous session unwinding or a single-slot companion overlap does not
     /// kill the new tune on its first admission wait, while keeping HTTP/parse failures fail-fast.
     private func fetchInitialPlaylist(_ url: URL) async throws -> (HLSPlaylist, URL) {
-        var contentionStartedAt: Date?
-        var contentionAttempts = 0
-        var allowLeafOvercommit = false
+        var contention = AdmissionRetry(retryBudget: transport.deadlines.admissionRetry)
         while true {
             try Task.checkCancellation()
             do {
-                return try await fetchPlaylist(url, allowLeafOvercommit: allowLeafOvercommit)
+                return try await fetchPlaylist(
+                    url, allowLeafOvercommit: contention.allowLeafOvercommit, position: contention.position)
             } catch let admission as BudgetAdmissionTimeoutError {
-                let start = contentionStartedAt ?? Date()
-                contentionStartedAt = start
-                contentionAttempts += 1
-                let delay = Self.admissionRetryDelay(
-                    attempt: contentionAttempts, slotWaitOverride: budgetSlotWaitSecondsForTesting)
-                guard Date().addingTimeInterval(delay) < start.addingTimeInterval(Self.refreshRetryBudget) else {
-                    if !admission.hasExplicitHostLimit, !allowLeafOvercommit {
-                        allowLeafOvercommit = true
-                        continue
-                    }
-                    throw URLError(.timedOut)
+                switch contention.next(after: admission, slotWaitOverride: budgetSlotWaitSecondsForTesting) {
+                case .now: continue
+                case .after(let delay): try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                case .giveUp: throw URLError(.timedOut)
                 }
-                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             }
         }
     }
@@ -1321,9 +1613,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
     /// once. Returns the playlist and the URL it was read from, which later refreshes use.
     private func refreshMediaPlaylist(_ mediaURL: URL, canReresolve: Bool) async throws -> (HLSMediaPlaylist, URL) {
         var networkStartedAt: Date?
-        var contentionStartedAt: Date?
-        var contentionAttempts = 0
-        var allowLeafOvercommit = false
+        var contention = AdmissionRetry(retryBudget: transport.deadlines.admissionRetry)
         var budget = Self.unreachableRetryBudget
         var url = mediaURL
         var failures = 0
@@ -1331,7 +1621,8 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
             try Task.checkCancellation()
             startLock.withLock { _playlistRetryAfter = nil }
             do {
-                let (playlist, finalURL) = try await fetchPlaylist(url, allowLeafOvercommit: allowLeafOvercommit)
+                let (playlist, finalURL) = try await fetchPlaylist(
+                    url, allowLeafOvercommit: contention.allowLeafOvercommit, position: contention.position)
                 guard case .media(let media) = playlist else {
                     throw HLSIngestError.playlistInvalid(reason: "expected media playlist on refresh")
                 }
@@ -1346,23 +1637,13 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
                 }
                 return (media, finalURL)
             } catch let admission as BudgetAdmissionTimeoutError {
-                let start = contentionStartedAt ?? Date()
-                contentionStartedAt = start
-                contentionAttempts += 1
-                let delay = Self.admissionRetryDelay(
-                    attempt: contentionAttempts, slotWaitOverride: budgetSlotWaitSecondsForTesting)
-                guard Date().addingTimeInterval(delay) < start.addingTimeInterval(Self.refreshRetryBudget) else {
-                    if !admission.hasExplicitHostLimit, !allowLeafOvercommit {
-                        allowLeafOvercommit = true
-                        continue
-                    }
-                    throw URLError(.timedOut)
+                switch contention.next(after: admission, slotWaitOverride: budgetSlotWaitSecondsForTesting) {
+                case .now: continue
+                case .after(let delay): try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                case .giveUp: throw URLError(.timedOut)
                 }
-                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             } catch let error as HLSIngestError {
-                contentionStartedAt = nil
-                contentionAttempts = 0
-                allowLeafOvercommit = false
+                contention.reset()
                 guard case .playlistUnreachable(let status) = error else { throw error }
                 if Self.isGoneStatus(status) {
                     guard canReresolve, url == mediaURL else { throw error }
@@ -1387,6 +1668,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
                 let netStart = networkStartedAt ?? Date()
                 networkStartedAt = netStart
                 failures += 1
+                budget = max(budget, Self.retryBudget(forStatus: nil, error: error, afterDelivery: hasDeliveredSegment))
                 try await waitBeforeRetrying(error, failures: failures, deadline: netStart.addingTimeInterval(budget))
                 url = Self.nextRefreshURL(after: failures, current: url, sessionURL: mediaURL,
                                           loadedURL: playlistURL, canReresolve: canReresolve)
@@ -1454,6 +1736,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
     /// request never holds a parent portal slot idle while waiting on a media or key CDN.
     private func budgeted(
         _ url: URL, label: String, allowLeafOvercommit: Bool = false,
+        position: OriginRequestBudget.QueuePosition? = nil,
         _ fetch: () async throws -> (Data, URLResponse)
     ) async throws -> (Data, URLResponse) {
         try Task.checkCancellation()
@@ -1462,7 +1745,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
         let parents = [budgetOriginURL, credentialOrigin]
         let abortSignal = OriginRequestBudget.AbortSignal()
         let abortID = try registerBudgetAbort(abortSignal)
-        let slotWait = budgetSlotWaitSecondsForTesting ?? Self.budgetSlotWaitSeconds
+        let slotWait = budgetSlotWaitSecondsForTesting ?? transport.deadlines.slotWait
         let overcommit: OriginRequestBudget.OvercommitPolicy = allowLeafOvercommit ? .learnedOnly : .pacerOnly
         let tickets: [OriginRequestBudget.Ticket]?
         do {
@@ -1475,7 +1758,8 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
                             timeout: slotWait,
                             overcommit: overcommit,
                             abortSignal: abortSignal,
-                            shouldAbort: { abortSignal.isAborted || (self?.isClosed ?? true) }
+                            shouldAbort: { abortSignal.isAborted || (self?.isClosed ?? true) },
+                            position: position
                         )
                         if let acquired, (abortSignal.isAborted || (self?.isClosed ?? true)) {
                             for ticket in acquired { budget.release(ticket) }
@@ -1544,7 +1828,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
     func makeRequest(_ url: URL, byteRange: HLSByteRange? = nil) -> URLRequest {
         var request = URLRequest(engineURL: url)
         let allowed = RedirectHeaderPolicy.credentialsAllowed(from: credentialOrigin, to: url)
-        if !allowed {
+        if !RedirectHeaderPolicy.jarCookiesAllowed(from: credentialOrigin, to: url) {
             request.httpShouldHandleCookies = false
         }
         for (field, value) in RedirectHeaderPolicy.scoped(
@@ -1567,9 +1851,11 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
     }
 
     /// Fetch + parse a playlist. Returns parsed playlist and final URL after redirects (relative segment URIs resolve against it).
-    private func fetchPlaylist(_ url: URL, allowLeafOvercommit: Bool = false) async throws -> (HLSPlaylist, URL) {
+    private func fetchPlaylist(
+        _ url: URL, allowLeafOvercommit: Bool = false, position: OriginRequestBudget.QueuePosition? = nil
+    ) async throws -> (HLSPlaylist, URL) {
         let (data, response) = try await budgeted(
-            url, label: "ingest-playlist", allowLeafOvercommit: allowLeafOvercommit
+            url, label: "ingest-playlist", allowLeafOvercommit: allowLeafOvercommit, position: position
         ) {
             try await BoundedPlaylistFetch.data(
                 for: self.makeRequest(url),
@@ -1592,9 +1878,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
         var lastFailure: Error = HLSIngestError.playlistUnreachable(status: -1)
         let limit = BoundedFetch.segmentLimit(forDuration: duration)
         var networkStartedAt: Date?
-        var contentionStartedAt: Date?
-        var contentionAttempts = 0
-        var allowLeafOvercommit = false
+        var contention = AdmissionRetry(retryBudget: transport.deadlines.admissionRetry)
         var budget = Self.unreachableRetryBudget
         var attempt = 0
         while true {
@@ -1605,7 +1889,8 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
                 let (data, response): (Data, URLResponse)
                 do {
                     (data, response) = try await budgeted(
-                        url, label: "ingest-segment", allowLeafOvercommit: allowLeafOvercommit
+                        url, label: "ingest-segment", allowLeafOvercommit: contention.allowLeafOvercommit,
+                        position: contention.position
                     ) {
                         try await BoundedFetch.data(
                             for: self.makeRequest(url, byteRange: byteRange),
@@ -1619,9 +1904,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
                     // Audit NET-112: an endless body is the origin's answer, not a blip to retry.
                     throw HLSIngestError.playlistInvalid(reason: "segment exceeds \(limit) bytes")
                 }
-                contentionStartedAt = nil
-                contentionAttempts = 0
-                allowLeafOvercommit = false
+                contention.reset()
                 let lastStatus = (response as? HTTPURLResponse)?.statusCode ?? -1
                 lastFailure = HLSIngestError.playlistUnreachable(status: lastStatus)
                 status = lastStatus
@@ -1638,19 +1921,11 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
                 retryAfter = (response as? HTTPURLResponse)?
                     .value(forHTTPHeaderField: "Retry-After").flatMap(TimeInterval.init)
             } catch let admission as BudgetAdmissionTimeoutError {
-                let start = contentionStartedAt ?? Date()
-                contentionStartedAt = start
-                contentionAttempts += 1
-                let delay = Self.admissionRetryDelay(
-                    attempt: contentionAttempts, slotWaitOverride: budgetSlotWaitSecondsForTesting)
-                guard Date().addingTimeInterval(delay) < start.addingTimeInterval(Self.refreshRetryBudget) else {
-                    if !admission.hasExplicitHostLimit, !allowLeafOvercommit {
-                        allowLeafOvercommit = true
-                        continue
-                    }
-                    throw URLError(.timedOut)
+                switch contention.next(after: admission, slotWaitOverride: budgetSlotWaitSecondsForTesting) {
+                case .now: continue
+                case .after(let delay): try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                case .giveUp: throw URLError(.timedOut)
                 }
-                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                 continue
             } catch let error as HLSIngestError {
                 throw error
@@ -1664,7 +1939,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
             // Two quick retries for a blip, as before; then the steady pace of a refused refresh,
             // within the same budget the refresh would get for this failure.
             let delay = attempt <= 2 ? 0.5 * Double(attempt) : Self.retryWait(retryAfter: retryAfter)
-            budget = max(budget, Self.retryBudget(forStatus: status))
+            budget = max(budget, Self.retryBudget(forStatus: status, error: lastFailure, afterDelivery: hasDeliveredSegment))
             guard Date().addingTimeInterval(delay) < netStart.addingTimeInterval(budget) else {
                 throw lastFailure
             }
@@ -1746,9 +2021,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
         initialAttempt: (() async throws -> Data)? = nil
     ) async throws -> Data {
         var networkStartedAt: Date?
-        var contentionStartedAt: Date?
-        var contentionAttempts = 0
-        var allowLeafOvercommit = false
+        var contention = AdmissionRetry(retryBudget: transport.deadlines.admissionRetry)
         var budget = Self.unreachableRetryBudget
         var attempt = 0
         var usedInitialAttempt = false
@@ -1762,28 +2035,19 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
                     usedInitialAttempt = true
                     return try await initialAttempt()
                 }
-                return try await fetchKeyInternal(url, allowLeafOvercommit: allowLeafOvercommit)
+                return try await fetchKeyInternal(
+                    url, allowLeafOvercommit: contention.allowLeafOvercommit, position: contention.position)
             } catch let admission as BudgetAdmissionTimeoutError {
-                let start = contentionStartedAt ?? Date()
-                contentionStartedAt = start
-                contentionAttempts += 1
-                let delay = Self.admissionRetryDelay(
-                    attempt: contentionAttempts, slotWaitOverride: budgetSlotWaitSecondsForTesting)
-                guard Date().addingTimeInterval(delay) < start.addingTimeInterval(Self.refreshRetryBudget) else {
-                    if !admission.hasExplicitHostLimit, !allowLeafOvercommit {
-                        allowLeafOvercommit = true
-                        continue
-                    }
-                    throw URLError(.timedOut)
+                switch contention.next(after: admission, slotWaitOverride: budgetSlotWaitSecondsForTesting) {
+                case .now: continue
+                case .after(let delay): try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                case .giveUp: throw URLError(.timedOut)
                 }
-                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                 continue
             } catch is CancellationError {
                 throw CancellationError()
             } catch let httpFailure as KeyHTTPFailure {
-                contentionStartedAt = nil
-                contentionAttempts = 0
-                allowLeafOvercommit = false
+                contention.reset()
                 if Task.isCancelled || isClosed { throw httpFailure.error }
                 guard case .playlistUnreachable(let code) = httpFailure.error else {
                     throw httpFailure.error
@@ -1795,9 +2059,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
                 retryAfter = httpFailure.retryAfter
                 lastFailure = httpFailure.error
             } catch let error as HLSIngestError {
-                contentionStartedAt = nil
-                contentionAttempts = 0
-                allowLeafOvercommit = false
+                contention.reset()
                 if Task.isCancelled || isClosed { throw error }
                 switch error {
                 case .segmentDecryptFailed:
@@ -1821,7 +2083,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
             networkStartedAt = netStart
             attempt += 1
             let delay = attempt <= 2 ? 0.5 * Double(attempt) : Self.retryWait(retryAfter: retryAfter)
-            budget = max(budget, Self.retryBudget(forStatus: status))
+            budget = max(budget, Self.retryBudget(forStatus: status, error: lastFailure, afterDelivery: hasDeliveredSegment))
             guard Date().addingTimeInterval(delay) < netStart.addingTimeInterval(budget) else {
                 throw lastFailure
             }
@@ -1842,7 +2104,9 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
         }
     }
 
-    private func fetchKeyInternal(_ url: URL, allowLeafOvercommit: Bool) async throws -> Data {
+    private func fetchKeyInternal(
+        _ url: URL, allowLeafOvercommit: Bool, position: OriginRequestBudget.QueuePosition? = nil
+    ) async throws -> Data {
         try Task.checkCancellation()
         let cacheKey = url.absoluteString
 
@@ -1877,7 +2141,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
                     }
                     do {
                         let data = try await activeReader.fetchKeyUncached(
-                            url, cacheKey: cacheKey, allowLeafOvercommit: allowLeafOvercommit)
+                            url, cacheKey: cacheKey, allowLeafOvercommit: allowLeafOvercommit, position: position)
                         result = .success(data)
                         break
                     } catch is CancellationError where !Task.isCancelled && activeReader.isClosed {
@@ -1919,12 +2183,15 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
         }
     }
 
-    private func fetchKeyUncached(_ url: URL, cacheKey: String, allowLeafOvercommit: Bool) async throws -> Data {
+    private func fetchKeyUncached(
+        _ url: URL, cacheKey: String, allowLeafOvercommit: Bool,
+        position: OriginRequestBudget.QueuePosition? = nil
+    ) async throws -> Data {
         let data: Data
         let response: URLResponse
         do {
             (data, response) = try await budgeted(
-                url, label: "ingest-key", allowLeafOvercommit: allowLeafOvercommit
+                url, label: "ingest-key", allowLeafOvercommit: allowLeafOvercommit, position: position
             ) {
                 try await BoundedFetch.data(
                     for: self.makeRequest(url),
@@ -1963,4 +2230,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, @uncheck
 
     var cachedKeyCount: Int { transport.keyLock.withLock { transport.keyCache.count } }
     var inFlightKeyFetchCount: Int { transport.keyLock.withLock { transport.inFlightKeyFetches.count } }
+    var inFlightKeyWaiterCount: Int {
+        transport.keyLock.withLock { transport.inFlightKeyFetches.values.reduce(0) { $0 + $1.waiterCount } }
+    }
 }

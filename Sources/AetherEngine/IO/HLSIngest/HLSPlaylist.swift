@@ -37,7 +37,7 @@ struct HLSMasterPlaylist: Equatable {
 }
 
 /// AES-128 clear-key context (Pluto/Samsung-TV+ style). `iv`: explicit EXT-X-KEY IV attribute or big-endian media-sequence number per RFC 8216 §5.2.
-struct HLSSegmentCrypt: Equatable {
+struct HLSSegmentCrypt: Hashable {
     let keyURI: String
     let iv: Data
 }
@@ -80,12 +80,18 @@ struct HLSByteRange: Hashable {
     }
 }
 
+/// EXT-X-MAP (RFC 8216 4.3.2.5): the init section (an fMP4 `ftyp` + `moov`) that every segment after
+/// the tag needs, until the next tag. A segment without one is self-contained (MPEG-TS).
+struct HLSInitSection: Hashable {
+    let uri: String
+    /// Nil when the init section is its whole resource.
+    let byteRange: HLSByteRange?
+    /// The AES-128 key in effect at the tag. Its IV is the tag's explicit one, or empty when the
+    /// playlist gave none (an encrypted init section has no media sequence number to derive it from).
+    let crypt: HLSSegmentCrypt?
+}
+
 struct HLSMediaSegment: Equatable {
-    struct Initialization: Equatable {
-        let uri: String
-        let byteRange: HLSByteRange?
-        var crypt: HLSSegmentCrypt? = nil
-    }
     let uri: String
     let duration: Double
     let discontinuityBefore: Bool
@@ -96,17 +102,18 @@ struct HLSMediaSegment: Equatable {
     let programDateTime: Date?
     /// Nil when the segment is its whole resource.
     let byteRange: HLSByteRange?
-    let initialization: Initialization?
+    /// The EXT-X-MAP in effect for this segment, nil for a self-contained (MPEG-TS) segment.
+    let initSection: HLSInitSection?
 
     init(uri: String, duration: Double, discontinuityBefore: Bool, crypt: HLSSegmentCrypt? = nil,
-         programDateTime: Date? = nil, byteRange: HLSByteRange? = nil, initialization: Initialization? = nil) {
+         programDateTime: Date? = nil, byteRange: HLSByteRange? = nil, initSection: HLSInitSection? = nil) {
         self.uri = uri
         self.duration = duration
         self.discontinuityBefore = discontinuityBefore
         self.crypt = crypt
+        self.initSection = initSection
         self.programDateTime = programDateTime
         self.byteRange = byteRange
-        self.initialization = initialization
     }
 }
 
@@ -116,9 +123,15 @@ struct HLSMediaPlaylist: Equatable {
     let segments: [HLSMediaSegment]
     let hasEndList: Bool
     let isEncrypted: Bool
-    /// True for SAMPLE-AES / SAMPLE-AES-CTR or AES-128 with no URI; AES-128 with a URI is supported and decrypted inline.
+    /// Only identity AES-128 with a key URI and a valid explicit or derived IV is supported.
     let hasUnsupportedEncryption: Bool
     let hasMap: Bool
+    /// Why an EXT-X-MAP could not be read. Readers that need the init bytes must refuse it;
+    /// the carriage probe and VOD checks only need to know that the playlist declares a map.
+    var invalidMap: HLSIngestError? = nil
+    /// `#EXT-X-PLAYLIST-TYPE` as `.event` or `.vod` (AE#1249). Nil when the playlist declares none or a
+    /// value the RFC does not define; never `.live`, since a missing tag proves nothing.
+    var playlistType: HLSPlaylistType? = nil
 }
 
 enum HLSPlaylist: Equatable {
@@ -225,7 +238,7 @@ enum HLSPlaylistParser {
         var isEncrypted = false
         var hasUnsupportedEncryption = false
         var hasMap = false
-        var initialization: HLSMediaSegment.Initialization?
+        var playlistType: HLSPlaylistType?
         var pendingDuration: Double?
         var pendingDiscontinuity = false
         // AES-128 keys are "sticky": one EXT-X-KEY tag governs all following segments until the next tag. Pluto/Samsung-TV+ emit one tag per segment with the same URI and an incrementing explicit IV.
@@ -238,6 +251,9 @@ enum HLSPlaylistParser {
         // previous segment, which must then be a sub-range of the same resource.
         var pendingByteRange: (length: Int, offset: Int?)?
         var previousRangeEnd: (uri: String, end: Int)?
+        // EXT-X-MAP is sticky like EXT-X-KEY: it applies to every segment after it until the next one.
+        var currentInitSection: HLSInitSection?
+        var invalidMap: HLSIngestError?
 
         for line in lines {
             if line.hasPrefix("#EXT-X-TARGETDURATION:") {
@@ -273,8 +289,9 @@ enum HLSPlaylistParser {
                 case "AES-128":
                     isEncrypted = true
                     currentKeyURI = attribute("URI", in: line)
-                    currentExplicitIV = attribute("IV", in: line).flatMap(parseHexIV)
-                    if attribute("IV", in: line) != nil && currentExplicitIV == nil { hasUnsupportedEncryption = true }
+                    let rawIV = attribute("IV", in: line)
+                    currentExplicitIV = rawIV.flatMap(parseHexIV)
+                    if rawIV != nil && currentExplicitIV == nil { hasUnsupportedEncryption = true }
                     // A keyless AES-128 tag is unusable; treat as unsupported.
                     if currentKeyURI == nil { hasUnsupportedEncryption = true }
                 default:
@@ -290,20 +307,17 @@ enum HLSPlaylistParser {
                 pendingByteRange = try parseByteRange(line.dropFirst("#EXT-X-BYTERANGE:".count))
             } else if line.hasPrefix("#EXT-X-MAP:") {
                 hasMap = true
-                initialization = nil
-                if let uri = attribute("URI", in: line) {
-                    if let raw = attribute("BYTERANGE", in: line) {
-                        if let range = try? parseByteRange(raw[...]), let offset = range.offset,
-                           offset <= Int.max - range.length {
-                            initialization = .init(uri: uri, byteRange: .init(offset: offset, length: range.length))
-                        }
-                    } else {
-                        initialization = .init(uri: uri, byteRange: nil)
-                    }
-                    if let key = currentKeyURI {
-                        if let iv = currentExplicitIV { initialization?.crypt = .init(keyURI: key, iv: iv) }
-                        else { hasUnsupportedEncryption = true }
-                    }
+                do {
+                    currentInitSection = try parseInitSection(line, keyURI: currentKeyURI, explicitIV: currentExplicitIV)
+                } catch let error as HLSIngestError {
+                    currentInitSection = nil
+                    if invalidMap == nil { invalidMap = error }
+                }
+            } else if line.hasPrefix("#EXT-X-PLAYLIST-TYPE:") {
+                switch line.dropFirst("#EXT-X-PLAYLIST-TYPE:".count).trimmingCharacters(in: .whitespaces) {
+                case "EVENT": playlistType = .event
+                case "VOD": playlistType = .vod
+                default: playlistType = nil
                 }
             } else if line.hasPrefix("#EXT-X-ENDLIST") {
                 hasEndList = true
@@ -344,7 +358,8 @@ enum HLSPlaylistParser {
                     discontinuityBefore: pendingDiscontinuity,
                     crypt: crypt,
                     programDateTime: segmentDate,
-                    byteRange: byteRange, initialization: initialization
+                    byteRange: byteRange,
+                    initSection: currentInitSection
                 ))
                 pendingDuration = nil
                 pendingDiscontinuity = false
@@ -364,7 +379,9 @@ enum HLSPlaylistParser {
             hasEndList: hasEndList,
             isEncrypted: isEncrypted,
             hasUnsupportedEncryption: hasUnsupportedEncryption,
-            hasMap: hasMap
+            hasMap: hasMap,
+            invalidMap: invalidMap,
+            playlistType: playlistType
         )
     }
 
@@ -381,6 +398,28 @@ enum HLSPlaylistParser {
         return value
     }
 
+    /// An `EXT-X-MAP` line. `URI` is required. `BYTERANGE` without an offset starts at byte 0, since
+    /// there is no previous sub-range for it to continue. An AES-128 key in effect at the tag applies
+    /// to the init section too. RFC 8216 4.3.2.5 requires that key to carry an explicit IV; without one
+    /// the IV is left empty here, and the reader keeps an init section that arrives clear and fails one
+    /// that does not, rather than guess.
+    private static func parseInitSection(_ line: String, keyURI: String?, explicitIV: Data?) throws -> HLSInitSection {
+        guard let uri = attribute("URI", in: line), !uri.isEmpty else {
+            throw HLSIngestError.playlistInvalid(reason: "EXT-X-MAP without URI")
+        }
+        var byteRange: HLSByteRange?
+        if let raw = attribute("BYTERANGE", in: line) {
+            let parsed = try parseByteRange(Substring(raw))
+            let offset = parsed.offset ?? 0
+            guard offset <= Int.max - parsed.length else {
+                throw HLSIngestError.playlistInvalid(reason: "BYTERANGE out of range")
+            }
+            byteRange = HLSByteRange(offset: offset, length: parsed.length)
+        }
+        let crypt = keyURI.map { HLSSegmentCrypt(keyURI: $0, iv: explicitIV ?? Data()) }
+        return HLSInitSection(uri: uri, byteRange: byteRange, crypt: crypt)
+    }
+
     /// `<length>[@<offset>]`, both decimal integers. A zero length names no bytes, so it is refused
     /// with the malformed forms rather than fetched as a request no origin can answer.
     private static func parseByteRange(_ text: Substring) throws -> (length: Int, offset: Int?) {
@@ -395,7 +434,6 @@ enum HLSPlaylistParser {
         return (length, offset)
     }
 
-    /// Parse a `0x`-prefixed hex EXT-X-KEY IV into 16-byte big-endian Data. Returns nil on malformed length (caller falls back to sequence-number IV).
     /// ISO 8601 with fractional seconds is what every broadcaster emits; the plain form is accepted
     /// because the spec allows it.
     private static func parseProgramDateTime(_ raw: String) -> Date? {
@@ -408,6 +446,7 @@ enum HLSPlaylistParser {
     private static let fractionalDateStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
     private static let plainDateStyle = Date.ISO8601FormatStyle()
 
+    /// Parse a 16-byte explicit IV. Only an absent IV may fall back to the media sequence number.
     private static func parseHexIV(_ raw: String) -> Data? {
         var hex = raw.trimmingCharacters(in: .whitespaces)
         if hex.hasPrefix("0x") || hex.hasPrefix("0X") { hex = String(hex.dropFirst(2)) }

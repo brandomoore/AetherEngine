@@ -115,6 +115,14 @@ What decides now is where the reading came from: a run that overlaps nothing the
 - `#418 segN opened no run of its own to measure`
 - `#418 segN superseded before it was measured`
 
+**AE#1211: the range starts where BOTH tracks have samples.** A segment's first audio packet usually presents a little after its first video frame, up to one audio packet, because audio is routed to a segment by its own timestamp. AVPlayer then reports a run as held from the audio start while the picture sits exactly on the seam, and the reading took the gap for a displacement. Measured on `tc-bframes.mkv` (44.1 kHz) resumed at 33 s, gate at 30.500: FLAC in 4096-sample frames opens its audio at 30.557 and AAC at 30.511, and the reading published -0.057 and -0.011 against a picture that had not moved. The fix takes that gap off before the reading. The muxer measures each segment's lead-in when it cuts it, and the segment cache keeps it on the segment's `SegmentLineage`, so it is re-adopted, parked for a Resume and evicted with the bytes. The local server hands the value on with every segment it serves, and the placement reading, its run search and the #481 landing reading use the value of the bytes AVPlayer got. It is kept for every segment, not only an epoch's first, because a landing can open a run on a segment cut inside an epoch.
+
+Both placement lines name it: `AVPlayer holds it from item 30.557s (audio from 0.057s after the picture)`. `axisErr` stays at its value through this defect, because it compares the picture with AVPlayer's own item time and AVPlayer placed the segment correctly. Only `capErr`, which compares the picture with the engine's `sourceTime`, moves by the logged amount. On the FLAC clip at 20.5 s the `capErr` tail went from `+0.064`..`+0.164` to `+0.017`/`-0.025` (three runs each). A resume at 55 with seeks to 37, 24, 120, 15 and 95 now confirms every placement, where before it composed up to `+0.136`.
+
+**AE#1247: after an exact seek the first range opens at the seek target.** AVPlayer reports the run as held from where it was asked to go, and fills it in down to the segment's start later, on some landings never. On `tc-bframes.mkv` (seg24 at 99.500) a seek to 100.3 waited and read `99.521` (the segment plus its audio lead-in), while seeks to 99.7 and 100.0 read their first range at `99.700` and `100.000`. Those lay within `placementSeamToleranceSeconds` of the seam, so the reading published bases of -0.179 and -0.479 s, and `capErr` stayed at +0.204 and +0.496 for the stretch. A resume at 99.7 did the same. `NativeAVPlayerHost.lastSeekItemSeconds` records every seek target: the host's own seeks, the mount seek, and the jumps AVPlayer reports itself (`timeJumpedNotification`, for AVKit, Control Center and the lock screen). A target at item 0 is not recorded, since nothing lies below it to fill in. The placement sampler takes the value that stood when its placement was published, so a later seek does not change what it filters. A run that opens there (within 2 ms, the CMTime rounding) is left out of the placement reading and the #481 landing reading. The one exception is a target on the seam this session's axis predicts, where the target and the segment's start are the same number; on the playlist position of a timeline that carries an axis they are not, so the raw pass never makes it. A placement whose only run is that one counts as held, so it ends on `opened no run of its own to measure, but AVPlayer holds those bytes` and keeps the composed axis. After the change all five arms read `capErr` within one frame, and a clip whose video starts 83 ms after its audio keeps its 0.083 s axis.
+
+The host's audio delay (AE#464) is part of the lead-in, because it moves the audio inside the segment. Measured on the same clip at 33 s with `--audio-delay 300`: before, the map ran `+0.36` s behind the picture (`capErr`); with the delay counted, it stays inside one frame. At `--audio-delay -300` the audio starts before the picture, the lead-in is zero, and nothing changes.
+
 Round 4 also needs a fixture with B-FRAMES, and `Scripts/timecode-fixture.sh` now writes one (`tc-bframes.mkv`). `-preset ultrafast` disables them, so on `tc-drought.mkv` a segment's dts and pts are one number and the gate's offset is the same either way. On real content they are not: the gate opens on a random-access point in DECODE order, and taking the offset there put the axis `video_delay` frames under the truth on every epoch. The pair isolates exactly that.
 
 **Round 8: how far a placement sits below its axis is MEASURED, in seconds.** Rounds 5, 6 and 7 read that distance as a multiple of the epoch's presentation lead: round 5 shipped the multiple as arithmetic, round 6 measured it per source, round 7 held the median of its readings. The premise was that the distance is a geometry of the source. It is not. `Scripts/timecode-fixture.sh` writes three clips identical except for their reorder depth. Same burst arm over a throttled origin (`Scripts/slowrange.py`, 3200 kbps + 100 ms), `--picture-probe` reading the axis off AVPlayer's own video output, 2 runs each, every run identical:
@@ -428,6 +436,20 @@ Samples were taken at the start position and, for the comparison below, at the m
 - With an MPEG-2 decode in the same process, the totals move by up to 0.6 ms from run to run, because the decoder's threads are counted too. The raw-input runs above repeat within 0.1 ms after the first.
 - Not measured on an Apple TV yet.
 
+### DASH subsegment fetches (AE#1212)
+
+Measured with `aetherctl play` on a Mac (M3, macOS 27) against a synthetic DASH title (300 s, 852x480 H.264 at about 540 kb/s with 5 s subsegments, plus AAC, one sidx per file) behind a range origin with a per-request first-byte delay and a per-connection rate limit, 3 runs each. It decided the subsegment cache and the fetch ahead in [formats.md](formats.md#mpeg-dash-on-demand).
+
+| Origin | Before: open / first frame | After: open / first frame |
+|---|---|---|
+| 150 ms first byte, 8 Mb/s | 4744 to 4767 ms / 4.94 to 4.99 s | 638 to 649 ms / 1.33 to 1.66 s |
+| 400 ms first byte, 3 Mb/s | 12580 to 12620 ms / 12.9 to 13.4 s | 1650 to 1658 ms / 3.17 to 3.20 s |
+
+- Before, the cache held eight 1 MiB blocks per file counted from byte 0, filled through the ranged reader's window that starts at 256 KiB. The open fetched each file's head again and then 256 KiB, 512 KiB and 1 MiB in series: about 3.5 MB in six requests before the first frame, where the first subsegment of each file is about 400 KB together.
+- After, the open asks for both heads and then the first subsegment of each file in parallel.
+- Over 60 s of the 480p title: 50 requests and 10.0 MB after, 12 requests and 21.5 MB before (the old path fetched far ahead in long ranges).
+- Without any block cache, one video file took 1,042 requests for 45 s; the 1 MiB block cache brought that to 65.
+
 ## Engine architecture
 
 Measurements behind [architecture.md](architecture.md), [architecture-native.md](architecture-native.md) and [architecture-software.md](architecture-software.md).
@@ -448,6 +470,7 @@ Current rule: [architecture-software.md › Deinterlace timing log](architecture
 - The copy out of FFmpeg's pool costs about a third of the graph at 1080i (3.9 ms for two output frames).
 - `decode` is this thread's wait in libavcodec, not the decode itself: MPEG-2 decodes on frame threads.
 - None of this is an Apple TV figure. The decoder thread's share of a 16.7 ms field interval is what an Apple TV log should be read against.
+- The table predates FFmpegBuild 4.0.1 (AE#1193), whose `bwdif_videotoolbox` reads integer texture views and runs one lane for luma. Run through the FFmpeg CLI on an M1, that took 1080i NV12 at field rate from about 6.1 to 3.7 ms per input frame, with the same frames. The `pull` column above has not been measured again.
 
 ### Segment cutting by decode time
 
@@ -456,6 +479,19 @@ Observed: comparing a packet's DTS against PTS-valued boundaries split GOPs acro
 Current rule: [architecture-native.md › Cutting segments at runtime](architecture-native.md#cutting-segments-at-runtime).
 
 The earlier code assigned each packet to a segment by its DTS against PTS-valued boundaries. With B-frame reorder, a keyframe whose DTS trailed its PTS fell into the previous segment, so the next segment started mid-GOP and depended on its predecessor. A fresh decode at that boundary (rebuffer recovery) showed brief blocky corruption (#92).
+
+### HDR still tone-map graph
+
+Measured on 2026-12-08 on a MacBook Pro (M3 Max, macOS) with a debug test build, FFmpegBuild 4.0.1. A 1920x1080 10-bit BT.2020 PQ frame was mapped 20 times, each time with a new `HDRToneMapper` and then with one kept mapper. Per still, in ms:
+
+| Output width | New graph | Kept graph |
+|---|---|---|
+| 320 (scrub still) | 4.1 | 0.5 |
+| 640 (I-frame JPEG) | 4.5 | 0.9 |
+
+Building the graph is most of the cost. Every cache-backed scrub extractor shares one graph, so a drag across segments of one source pays it once, not once per segment.
+
+Current rule: [architecture-native.md › Trick play and scrub stills](architecture-native.md#trick-play-and-scrub-stills).
 
 ### Native scrub picture latency
 
@@ -697,6 +733,96 @@ Current rule: [api.md › upscalesFullHDVideo](api.md#upscalesfullhdvideo).
 
 Line art on the same box and source size reads 20 to 22 ms of GPU at 24 fps. The GPU times are paced readings, so the governor's lower clock is in them.
 
+**One kernel per plane.** Measured on 2026-12-06, M1 Max, macOS 27.2.1. The stage first ran two kernels per plane (a row pass into a float32 texture, then a column pass), with `float4` arithmetic on every plane. Fusing the two passes per plane, with one lane for luma and two for CbCr, gives the same output bit for bit and takes 43% off the GPU time. A standalone harness ran the shipped and the new kernels on the same IOSurface frames (one frame from each of three xiph.org scenes, 300 timed runs each), and compared every output sample:
+
+| 1920x1080 to 3840x2160 | Two passes, `float4` | Fused | Change |
+|---|---|---|---|
+| GPU per frame, 10-bit, back to back | 0.43 ms | 0.24 ms | -43% |
+| GPU per frame, 8-bit, back to back | 0.40 ms | 0.24 ms | -39% |
+| GPU per frame, 10-bit, paced at 24 fps | 0.88 ms | 0.55 ms | -38% |
+
+| Step on the way | GPU, 10-bit | Exact |
+|---|---|---|
+| One lane for luma, two for CbCr, still two passes | 0.37 ms | yes |
+| Plus two outputs per thread | 0.32 ms | yes |
+| Fused, 32 x 64 tile (shipped) | 0.24 ms | yes |
+| Luma and chroma dispatched concurrently | no gain | yes |
+
+- On an M1 (2026-12-07, `aetherctl bench`), the GPU median went from 1.90 to 1.05 ms per frame and the wall time from 2.38 to 1.43 ms.
+- Exact at 1916x1036, 1920x800, 1440x1080, 1919x1079 and 1281x721 sources, and a 2560x1440 target, 8 and 10-bit. Not one sample differs. `LanczosFusedKernelTests` keeps that check in the suite, for the 32 x 64 tile and the 32 x 32 tile that A8 and A10X GPUs take (16 KB of threadgroup memory).
+- The saving is mostly memory traffic. The temp textures were 25 MB per frame written and read back at 3840 wide. An Apple TV has far less bandwidth than an M1 Max, so its gain may differ either way. Not measured there yet.
+
+### EWA Lanczos (`ewaLanczos`)
+
+Measured on 2026-12-06 (quality) and 2026-12-07 (cost, against the fused Lanczos-3 of AE#1225), Apple M1 Max, macOS 27.2.1. The answer first: **On the M1 Max EWA Lanczos costs the same GPU time as the separable Lanczos-3 at 2x and 3x, more at 4/3 and a cropped rip; on an Apple TV 4K (A15) about twice as much (below), and scores 0.2 to 1.3 VMAF NEG lower on every scene.** That made it an option beside `.lanczos`, not its replacement.
+
+Current rule: [api.md › ewaLanczos](api.md#ewalanczos).
+
+**Quality.** The 13 clips and method of [Lanczos for 1080p](#lanczos-for-1080p), one 4K frame each, brought to 1080p three ways and back to 4K. Luma, VMAF 4K NEG and PSNR-Y, means over the 13 scenes. The fused Lanczos-3 gives the same bytes as the two-pass one measured here (`LanczosFusedKernelTests`), so its column still holds.
+
+| Downscale to 1080p | Lanczos-3 | `ewa_lanczos` | `ewa_lanczossharp` | `ewa_lanczos4sharpest` | `ewa_lanczos`, sigmoid |
+|---|---|---|---|---|---|
+| Lanczos, VMAF NEG | 94.99 | 94.57 | 94.66 | 94.08 | 94.71 |
+| Bicubic, VMAF NEG | 94.26 | 93.88 | 93.98 | 93.12 | 94.01 |
+| Area, VMAF NEG | 92.61 | 92.35 | 92.41 | 90.81 | 92.46 |
+| Lanczos, PSNR-Y | 40.74 dB | 40.36 dB | 40.43 dB | 40.60 dB | 40.40 dB |
+
+- No EWA filter was ahead of Lanczos-3 in any of the 39 scene and downscale pairs, except sigmoid once (by 0.02).
+- The sigmoid raised `ewa_lanczos` in 38 of 39 pairs, by 0.12 on average.
+- VMAF does not score how evenly a scaler treats edge directions, which is what EWA changes. Nobody has compared the two on a TV.
+
+**Correctness.** The GPU planes match a double-precision reference of the same math within 1 code (at most 0.06% of samples off by one, 1080p frames of the same scenes, every filter, 8 and 10-bit), with the border of a snapped target exact. On luma they match libplacebo's own polar sampler (7.387.0) within 0.58 codes, the same code on 99.7% of samples.
+
+**Cost.** GPU time per frame, 10-bit, one frame per command buffer, median of 300, back to back, two runs that agreed within 0.01 ms. Lanczos-3 is the fused kernel of AE#1225 (32 x 64 tile):
+
+| Source to target | Kernel | Lanczos-3 | `ewa_lanczos` | `ewa_lanczos4sharpest` |
+|---|---|---|---|---|
+| 1920x1080 to 3840x2160 | repeating | 0.24 ms | 0.24 ms | 0.50 ms |
+| 1920x800 to 3840x1600 | repeating | 0.18 ms | 0.18 ms | 0.37 ms |
+| 1280x720 to 3840x2160 | repeating | 0.22 ms | 0.22 ms | 1.02 ms |
+| 1916x1036 to 3840x2076 | repeating, snapped | 0.23 ms | 0.25 ms | 0.49 ms |
+| 1920x1080 to 2560x1440 | repeating | 0.14 ms | 0.20 ms | 0.57 ms |
+| 1904x800 to 3840x1612 | any ratio | 0.18 ms | 2.22 ms | 4.13 ms |
+
+- Paced at 24 fps, where the GPU clocks down, Lanczos-3 and `ewa_lanczos` both read 0.50 ms and `ewa_lanczos4sharpest` 1.01 ms.
+- `aetherctl bench` (the whole stage) agrees. GPU median 243 us for Lanczos, 239 us for EWA at 1080p, 249 us for 1916x1036 and 2224 us for 1904x800.
+- `ewa_lanczossharp` and the sigmoid cost the same as `ewa_lanczos`. Anti-ringing (0.5) takes it to 0.41 ms at 2x.
+- 8-bit reads the same within 0.01 ms.
+- The repeating kernel is compiled per plan. That takes a few ms when Metal has it cached, and up to 250 ms the first time.
+- The any-ratio kernel spends its time in arithmetic. A threadgroup copy of the table, unrolled loops and row spans each left it at 2.75 to 2.9 ms. That is why the snap exists. 1916x1036 took 2.75 ms on that kernel and 0.24 ms snapped.
+- Every repeating plan in this table fits 16 KB of threadgroup memory (A8, A10X), on both planes and for every filter (`EWAKernelLimitsTests`).
+
+### Which scaler below 1080p (AE#1229)
+
+Measured on 2026-12-10, Apple M1 (7 GPU cores), macOS 27.2. **The answer first: at 720p Lanczos-3 and EWA Lanczos beat the super-resolution chain by 9 to 20 VMAF points and cost a tenth. At SD the super-resolution chain wins on compressed frames, by its ML pass alone.** That is why the automatic route splits at 1024x576 ([api.md › upscalesLowResolutionVideo](api.md#upscaleslowresolutionvideo)).
+
+**Method.** The 13 xiph.org scenes of [Lanczos for 1080p](#lanczos-for-1080p), frame 0 each, cropped to 3840x2160 and taken to 8-bit. Each was brought down with swscale's Lanczos to 1280x720 and to 720x480 (the anamorphic 16:9 DVD frame). Compressed variants: x264 CRF 20 (preset slow) for 720p, MPEG-2 intra at `-q:v 4` for SD (about 48 KB a frame, a DVD I-frame). Each input then ran through the engine's own stages to 3840x2160 (`UpscaleBenchmarkStage`, the stage playback builds), and VMAF NEG (`vmaf_v0.6.1neg`, luma) was taken against the 4K frame. Bilinear is what the Apple TV does without the stage.
+
+| Source | Bilinear | MetalFX alone | ML, then MetalFX (automatic) | ML, then Lanczos-3 | Lanczos-3 | `ewa_lanczos` | `ewa_lanczossharp` |
+|---|---|---|---|---|---|---|---|
+| 720p, clean | 71.04 | 82.28 | 63.66 | 66.07 | **83.62** | 82.47 | 82.77 |
+| 720p, CRF 20 | 59.24 | **68.08** | 57.97 | 59.25 | 67.32 | 66.83 | 67.00 |
+| 480p, clean | 43.91 | 61.54 | 55.97 | 56.97 | **64.06** | 61.40 | 62.12 |
+| 480p, MPEG-2 | 32.42 | 46.06 | **49.23** | 49.26 | 45.96 | 44.76 | 45.18 |
+
+- 720p: Lanczos-3 is ahead of the automatic chain in 13 of 13 scenes clean and 11 of 13 at CRF 20. The ML pass (1.5x) is what costs it: with ML first, the scaler after it hardly matters.
+- 480p MPEG-2: the automatic chain is ahead of Lanczos-3 in 12 of 13 scenes. ML then Lanczos-3 scores the same as ML then MetalFX (49.26 against 49.23), so after the ML pass MetalFX buys nothing but cost.
+- Clean SD frames favour Lanczos-3. Real SD is compressed, so the route follows the MPEG-2 row.
+- VT super resolution on macOS may not be the model tvOS ships. An Apple TV run would settle it.
+
+**On an Apple TV.** The same 52 inputs ran through the automatic stage on an Apple TV 4K (A15, tvOS 27.2.1). Its VMAF matched the Mac's to 0.01 in every row, so tvOS ships the same super-resolution model and the table holds there.
+
+**Cost**, `aetherctl bench` on the M1 and `runPerFrameBenchmarks` on the A15, wall time per frame back to back. M1 medians of two runs (GPU in brackets), then the A15:
+
+| Source to 3840x2160 | Automatic (ML, MetalFX) | MetalFX alone | Lanczos-3 | `ewa_lanczos` |
+|---|---|---|---|---|
+| 720x480 | 15.2 ms (8.1 ms) | | 1.3 ms (0.9 ms) | 14.3 ms (13.6 ms), any-ratio kernel |
+| 1280x720 | 19.9 ms (9.4 ms) | 5.0 ms (4.3 ms) | 1.3 ms (0.9 ms) | 1.6 ms (1.1 ms) |
+| 1920x1080 | | | 1.5 ms (1.0 ms) | 1.7 ms (1.2 ms) |
+| A15: 720x480 | 29.5 ms | | 5.1 ms | 20.3 ms, any-ratio kernel |
+| A15: 1280x720 | 33.9 ms | 16.7 ms | 2.5 ms | 5.3 ms |
+| A15: 1920x1080 | | | 2.8 ms | 6.0 ms |
+
 ### Bed regression in a Debug build (AE#1106)
 
 Measured on an M1 on 2026-11-21. **With per-bin Swift loops the bed regression ran at 0.2x real time in an unoptimised build, so a host's Debug build stalled TrueHD Atmos on every segment. Through Accelerate it runs at 11x there, and twice as fast optimised.** An Apple TV has not been measured since the change.
@@ -800,6 +926,21 @@ Current rule: [architecture-native.md › MP4 without composition offsets](archi
 
 Reported by @orut34iop; the HEVC case (#699) by @ijuniorfu.
 
+### Live fMP4 demux index growth
+
+FFmpeg's `mp4` demuxer keeps an index entry for every sample it reads, and on a forward-only source it frees none of them. MPEG-TS keeps no such index, so a live TS channel never showed it.
+
+Measured 2026-12-06:
+
+| Run | What grew |
+| --- | --- |
+| `ffprobe` 9.0.2 on a piped fMP4, 1,000 vs 30,000 fragments of 8 samples | RSS 16.3 MB to 30.9 MB: about 61 bytes per packet |
+| `FragmentedMP4LiveDemuxIndexTests`, 400 two-second segments through `Demuxer` (FFmpeg n8.1.3) | index of the video stream: 3,200 entries without the trim, at most 24 with it, the same 3,200 packets either way |
+
+At 61 bytes a packet, a 50 fps channel with 48 kHz AAC (about 97 packets a second) grows by about 21 MB an hour. The demuxer drops its whole index when its byte position reads 0 at a packet read, and the live ingest gives it a point to do that at every segment end ([formats.md › fMP4 segments](formats.md#fmp4-segments-ext-x-map)).
+
+The forward-only declaration is part of it: with the AVIO context left seekable, the demuxer skips each `mdat` to look for the next `moof` and read the 400-segment test stream to its end (95,256 bytes) before the first packet. On a live stream that end never comes.
+
 ### Writers that push timestamps
 
 Measured on three reporting files: writers that push decode-order timestamps to keep them monotonic leave B pictures out of order in every player. These readings set the repair's limits: how late a keyframe may be pushed, how far the cutter reaches back, how many pictures a head is sampled for, and the shift clamp.
@@ -882,6 +1023,36 @@ There is no other tick budget (#941 round 3). Ticks once ran on wall time and ex
 
 **The landing after a seek.** A hole behind the playhead has a third face: the landing itself. The gate that reconstructs the active line at a seek target seeds it from the newest set decoded behind the playhead, and that set is the active line only if nothing on its stream happened in between. The store's silence is read as that proof, and over a stretch nobody read, it proves nothing. A run re-aimed just after it harvested a set leaves that set's own clear on the far side of the skipped ground. The set then decodes at the landing looking unclosed and publishes over the new scene, ending at the next stored packet, which is the far side of the authored silence rather than its own successor (report: a two-second sound-effect caption standing ten seconds over the wrong scene, on both an Apple TV 4K and a Mac).
 
+### AAC priming over the relay (Sodalite#267)
+
+Measured 2026-12-04 on macOS 27 with AVPlayer, the click of a 1 kHz burst against a white frame every 2 s, the audio captured through ScreenCaptureKit and mapped to item time. A negative number is audio ahead of the picture; the run-to-run noise is about 10 ms. Rule: [formats › Audio](formats.md#audio).
+
+| Fixture | Source played directly | Relay before | Relay after |
+| --- | --- | --- | --- |
+| MP4, HE-AAC v1 (afconvert), audio edit list | -8 ms | -96 to -111 ms | -4 to -22 ms |
+| MP4, AAC-LC (ffmpeg `aac`), audio edit list | -9 ms | -67 ms | -22 ms |
+| MP4, AAC-LC (afconvert), audio edit list | -23 ms | -67 ms | -22 ms |
+| MKV, HE-AAC with `CodecDelay` | (AVPlayer does not open it) | not measured | -22 ms |
+| MP4, AAC-LC, no audio edit list | -10 ms | -23 ms | -22 ms (unchanged) |
+| ffmpeg's own HLS fMP4 of the HE-AAC MP4 | | 0 to -18 ms | |
+
+- Patching only the init of a "before" session with the one `elst` entry moved it from -96 to -10 / -23 ms. An `elst` on the video track as well changed nothing.
+- `AVAssetReader` on the relay's segments showed why: without an edit list it reports an implicit edit starting at 0.088 s, which is 2112 samples at the 24 kHz the HE-AAC track decodes at.
+- An end-of-item still read (`holdOutgoingPicture(on:)`) depends on this too. With the audio no longer cut 44 ms short, the item in `Issue1113OutgoingPictureTests` ended at 4.008 to 4.012 s against a last frame at 4.000 s, and a seek 1 ms back from the item end rendered nothing. The seekable range ended at 4.000 s.
+
+### H.264 HDR on the media playlist on tvOS
+
+Measured: on an Apple TV 4K (A10X, tvOS 26.6.1) an H.264 Main PQ 2160p film whose HDR master was refused with `-11848` showed wrong colours on the media playlist, and the right colours on the software path. That decided that tvOS moves such a session to the software path.
+
+Current rule: [formats.md › HDR routing](formats.md#hdr-routing).
+
+All figures are SSIM of the shown picture against the source, read by one host's picture judge (Playova's round tool):
+
+- 2026-11-29, engine 7.66.0 with host patches: the media playlist read 0.54; a build that reloads on the software path after the refusal read 0.87 the same morning, the colour judged right (that run kept no log of the path).
+- 2026-12-01, this rule on main with five other open fixes: 0.873, then 0.868 and 0.871 for two more opens in the same process, the second of them routed media-direct by the latch and moved at load (`code=0`). An HEVC HDR10 film in the same state stayed native, the colour right.
+- The box was locked to HDR output (Format 4K HDR, Match Content off). In the same process it had just accepted an HEVC HDR master, and the H.264 HDR master was still refused, so on the A10X the refusal comes from the H.264 PQ master, not from a panel in SDR.
+- An earlier judge, on 2026-11-22, read the media playlist at 0.82 against the source and the same film on a Mac at 0.95. Those two are not comparable with the figures above.
+
 ## Host API
 
 Measurements and API history behind [api.md](api.md).
@@ -894,6 +1065,16 @@ Current rule: [api.md › `.ended` is terminal](api.md#ended-is-terminal).
 
 - Through 6.28.0 the software path's master clock kept its rate past end of media, so a session left standing published a position that grew without bound (20.13 s on a 12.0 s source after 20 s, against 11.97 s from a native session on the same file). A host reading the clock after `.ended` on those builds sees that, not a drifting session (AE#374).
 - The audio-only path (a source without a video track, decoded through FFmpeg) had the same defect through 7.27.0 and parks the same way since (AE#694).
+
+### A resumed title at its end (AE#1177)
+
+Through 7.78.0 a native session that started mid-title could take 20 s to report `.ended`. Both end checks read AVPlayer's raw clock against the display-axis `duration`.
+
+Current rule: [architecture-native.md › End-of-item recovery](architecture-native.md#end-of-item-recovery).
+
+- Fixture: 60 s HEVC TS over HTTP, keyframes every 2 s up to 49.49 s, none after. Resumed at 40 s, the gate opened on the keyframe at 43.48 s (shift 3.484 s against an origin of 1.478 s), so AVPlayer's clock ran 2.006 s behind the display axis.
+- The video ran out at AVPlayer 58.006 s, which is 60.012 s of the 60.024 s title. The #287 check took that for an early end and re-seeked into the empty playlist tail. The end came after the 20 s deadline, with the state on paused meanwhile. Same result after a seek to 58.5 s and when playing through.
+- With the fold, the item ends at the `didPlayToEndTime`, 2 of 2 seek runs and the play-through run. A title started from 0 (no offset) ended at once before and after. A 20 s video with 40 s of audio still gets its #287 recovery and ends at 40.0 s.
 
 ### Live resume clamp
 
@@ -1089,6 +1270,44 @@ Measured with `aetherctl play --native-hls --sidecar en=<url> --subs en` on macO
 golfista's bare-AVPlayer runs on tvOS 27 and macOS 27 match the first and third rows (item failed at 30.3 s; stall at media 114 s with no resume).
 
 A sidecar that takes exactly 120 s sits on `SidecarTextFetch`'s 120 s idle budget. In one run it was cut off, the rendition stayed unselected, and playback carried on with the buffer filling to 300 s.
+
+### Which hosts a proxy configuration takes
+
+Measured 2026-12-05 on macOS 27.2 for AE#1196: a `URLSession` whose configuration carries one `ProxyConfiguration(socksv5Proxy:)` pointing at a SOCKS5 listener on loopback, asked for `http://<host>:<port>/` where the listener connects every request to a local origin. A host name that exists nowhere can then only be answered through the proxy. It decided `EngineNetwork.proxies(host:configurations:)`, which the native remote HLS route reads; the current rule is [api.md › Proxy configurations](api.md#proxy-configurations).
+
+| List | Host asked | Result |
+| --- | --- | --- |
+| no `matchDomains` | `media.aether-proxy.test` | `CONNECT` with a domain address, name resolved by the proxy |
+| no `matchDomains` | `127.0.0.1`, `localhost` | answered directly, nothing at the proxy |
+| `matchDomains` `aether-proxy.test` | `aether-proxy.test`, `media.…`, `a.b.…`, `AETHER-PROXY.TEST` | through the proxy |
+| same | `xaether-proxy.test`, `other.test` | not sent to the proxy (`NSURLErrorCannotFindHost`, the name does not exist) |
+| `matchDomains` `*.aether-proxy.test` or `.aether-proxy.test` | `aether-proxy.test`, `media.aether-proxy.test` | through the proxy, both spellings |
+| `matchDomains` `10.9.8.7` | `10.9.8.7` | `CONNECT` with an IPv4 address |
+| `excludedDomains` `cdn.aether-proxy.test` | `cdn.…`, `a.cdn.…` | not sent to the proxy |
+| same | `media.aether-proxy.test`, `xcdn.aether-proxy.test` | through the proxy |
+| `matchDomains` and `excludedDomains` together | `cdn.aether-proxy.test` | not sent to the proxy: the exclusion wins |
+
+The getter of `excludedDomains` does not return what was set, which is why the engine's own check reads `matchDomains` only (same date and system, Xcode 27.1):
+
+| Set | `matchDomains` reads | `excludedDomains` reads |
+| --- | --- | --- |
+| `matchDomains = ["m.test"]` | `["m.test"]` | `["m.test"]` |
+| `excludedDomains = ["x.m.test"]` | `[]` | `[]` |
+| both, in either order | `["m.test"]` | `["m.test"]` |
+
+The system still honours the exclusion that was set, as the table above shows.
+
+A `ProxyConfiguration` is a struct, but a copy shares its state with the original:
+
+- `var copy = original; copy.matchDomains = ["copy.test"]` leaves `original.matchDomains` at `["copy.test"]` too, and the same for `allowFailover`.
+- A `URLSessionConfiguration` that was given `[original]` reads `["later.test"]` after `copy.matchDomains = ["later.test"]`.
+
+So a host builds a new configuration for a change and sets the list again, rather than editing one it has handed over.
+
+Two more readings from the same listener, taken on 2026-12-04 before the request was filed:
+
+- A stream task (`streamTask(withHostName:port:)`, a hand-written HTTP/1.1 exchange) arrives as the same `CONNECT`, so `HeldSourceConnection` and `PersistentHTTP1Transport` need no case of their own.
+- With the proxy's port closed and `allowFailover` left at its default (false), the request fails with `NSURLErrorCannotConnectToHost` and nothing reaches the origin.
 
 ### API history notes
 

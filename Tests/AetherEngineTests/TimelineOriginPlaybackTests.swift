@@ -108,6 +108,10 @@ struct TimelineOriginPlaybackTests {
         defer { origin.stop() }
         let engine = try AetherEngine()
         defer { engine.stop() }
+        // A viewer's drag posts its jumps milliseconds apart. Three awaited seeks on a loaded runner
+        // were more than 0.3 s apart, and the first one was reported on its own (2 reports, the first
+        // at 20). The settle is what this test pins, not how fast the runner seeks.
+        engine.timelineGapSettleSeconds = 10
         var reported: [Double] = []
         let subscription = engine.timelineGapSeek.sink { reported.append($0) }
         defer { subscription.cancel() }
@@ -115,6 +119,9 @@ struct TimelineOriginPlaybackTests {
                                   startPosition: 32, options: Self.options())
         try await waitFor { Self.playing(engine) && engine.currentTime >= 32 }
         let player = try #require(engine.nativeHost?.avPlayer)
+        // AVKit holds the rate at 0 while the viewer drags. Played on, AVPlayer ran 0.83 s further in
+        // the gap before a loaded runner delivered the jump notification, and the report read that.
+        player.rate = 0
         for target in [20.0, 15.0, 8.0] {
             _ = await player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
                                   toleranceBefore: .zero, toleranceAfter: .zero)
@@ -140,6 +147,36 @@ struct TimelineOriginPlaybackTests {
         outcomes.removeAll()
         await engine.seek(to: 10)
         #expect(outcomes == [.rejected(.beforeTimelineOrigin)])
+        #expect(!engine.isSeeking)
+    }
+
+    @Test("a gap seek during load is rejected at once, not stashed for the replay")
+    func gapSeekDuringLoadIsRejected() async throws {
+        let engine = try AetherEngine()
+        defer { engine.stop() }
+        engine.setLoadedOptionsForTesting(Self.options())
+        engine.state = .loading
+        var outcomes: [SeekEvent.Outcome] = []
+        var reported: [Double] = []
+        let events = engine.seekEvents.sink { outcomes.append($0.outcome) }
+        let gaps = engine.timelineGapSeek.sink { reported.append($0) }
+        defer { events.cancel(); gaps.cancel() }
+        let clockBefore = engine.currentTime
+        await engine.seek(to: 10)
+        #expect(outcomes == [.rejected(.beforeTimelineOrigin)])
+        #expect(reported == [10])
+        #expect(engine.pendingPreReadySeek == nil)
+        #expect(engine.currentTime == clockBefore)
+        #expect(!engine.isSeeking)
+        // A seek past the origin is still stashed as before (#178).
+        await engine.seek(to: 40)
+        #expect(engine.pendingPreReadySeek?.seconds == 40)
+        // A later gap seek supersedes that stash, so the replay goes nowhere.
+        outcomes.removeAll()
+        await engine.seek(to: 12)
+        #expect(engine.pendingPreReadySeek == nil)
+        #expect(outcomes == [.superseded, .rejected(.beforeTimelineOrigin)])
+        #expect(engine.currentTime == clockBefore)
         #expect(!engine.isSeeking)
     }
 

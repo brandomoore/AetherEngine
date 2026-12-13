@@ -210,18 +210,63 @@ enum VideoRoutingPolicy {
     /// base layer: libavcodec decodes its IPT-PQ-c2 signal as YCbCr (green/purple cast), so the software
     /// path is never a correct fallback for it. P7 / P8.x keep the gate; their base layer is standard
     /// Main10 that the software path decodes with correct color.
+    ///
+    /// H.264 whose chroma is not 4:2:0 goes to software ahead of the probe where the native path does not
+    /// render it (`nativeRendersNon420H264`). Measured on an Apple TV 4K: H.264 High 4:4:4 Predictive at
+    /// 720x406, `canHardwareDecode -> true`, `dispatch: codec=27 → native`, the item `readyToPlay` and
+    /// playing, and `isReadyForDisplay` only 33.5 s later; libavcodec decodes the same file in real time.
     static func forcesSoftwareForUndecodableFormat(
         codecID: AVCodecID,
         dvProfile: Int?,
+        h264Profile: Int32 = AV_PROFILE_UNKNOWN,
+        pixelFormat: Int32 = -1,
+        nativeRendersNon420H264: Bool = VideoRoutingPolicy.nativeRendersNon420H264,
         canHardwareDecode: () -> Bool
     ) -> Bool {
         switch codecID {
         case AV_CODEC_ID_HEVC where hevcDolbyVisionHasIPTBase(dvProfile):
             return false
+        case AV_CODEC_ID_H264 where routesH264AheadOfProbe(
+            profile: h264Profile, pixelFormat: pixelFormat, nativeRendersNon420H264: nativeRendersNon420H264):
+            return true
         case AV_CODEC_ID_H264, AV_CODEC_ID_HEVC, AV_CODEC_ID_AV1:
             return !canHardwareDecode()
         default:
             return false
+        }
+    }
+
+    /// Whether the native path puts H.264 High 4:2:2 / High 4:4:4 on screen in time. Measured false on an
+    /// Apple TV 4K (A10X), although VideoToolbox builds a hardware session for the config record. Only tvOS
+    /// is ruled out; every other platform keeps the probe's answer, which is what the gate asked before.
+    #if os(tvOS)
+    static let nativeRendersNon420H264 = false
+    #else
+    static let nativeRendersNon420H264 = true
+    #endif
+
+    /// Whether the tvOS rule sends this H.264 stream to software without asking the probe. The load uses it
+    /// to skip the AE#348 re-ask after the panel settles, which only a probe answer needs.
+    static func routesH264AheadOfProbe(
+        profile: Int32, pixelFormat: Int32 = -1,
+        nativeRendersNon420H264: Bool = VideoRoutingPolicy.nativeRendersNon420H264
+    ) -> Bool {
+        !nativeRendersNon420H264 && h264ChromaIsNot420(profile: profile, pixelFormat: pixelFormat)
+    }
+
+    /// Whether H.264 carries 4:2:2 or 4:4:4 chroma. The pixel format decides when the probe found one:
+    /// x264 writes High 4:4:4 Predictive (244) for lossless 4:2:0 too, and High 4:2:2 (122) can carry 4:2:0.
+    /// Without a pixel format the profile stands in: 122, 244 and CAVLC 4:4:4 Intra (44), with or without
+    /// libavcodec's Intra flag (`AV_PROFILE_H264_INTRA`, 0x800). An unknown profile keeps the probe's answer.
+    static func h264ChromaIsNot420(profile: Int32, pixelFormat: Int32 = -1) -> Bool {
+        if pixelFormat >= 0, let desc = av_pix_fmt_desc_get(AVPixelFormat(rawValue: pixelFormat)) {
+            return desc.pointee.nb_components >= 3
+                && (desc.pointee.log2_chroma_w != 1 || desc.pointee.log2_chroma_h != 1)
+        }
+        guard profile >= 0 else { return false }
+        switch profile & ~0x800 {
+        case 122, 244, 44: return true
+        default: return false
         }
     }
 
@@ -388,7 +433,9 @@ enum VideoRoutingPolicy {
         _ handling: DolbyVisionHandling, codecID: AVCodecID, dvProfile: Int?,
         enhancementLayerType: String?, foldsFEL: Bool = true
     ) -> DolbyVisionHandling {
-        guard handling.inspectsProfile7EnhancementLayer else { return handling }
+        guard handling.inspectsProfile7EnhancementLayer else {
+            return handling.resolved(forDolbyVisionProfile: dvProfile)
+        }
         var acceptsFEL = false
         #if DolbyVisionFelCurves
         acceptsFEL = handling == .profile7KnownLayers && enhancementLayerType == "FEL" && foldsFEL
@@ -405,7 +452,45 @@ enum VideoRoutingPolicy {
         switch handling {
         case .automatic: return false
         case .baseLayerOnly: return true
+        case .baseLayerOnlyForProfile7: return dvProfile == 7
         case .profile7BaseLayer, .profile7MELOnly, .profile7KnownLayers: return codecID == AV_CODEC_ID_HEVC && dvProfile == 7
+        }
+    }
+
+    /// The `[AetherEngine] dolbyVisionHandling=` line for a Dolby Vision source, or nil for `.automatic`,
+    /// which changes nothing. Says which way the option resolved (AE#1157) and whether the base layer is
+    /// shown, so a log tells a Profile 7-only choice that passed a title by from one that took it.
+    static func dolbyVisionHandlingLogLine(
+        option: DolbyVisionHandling,
+        routedProfile: Int?,
+        blCompatID: Int?,
+        presentsBaseLayer: Bool
+    ) -> String? {
+        let source = routedProfile.map { "DV Profile \($0)" } ?? "DV source without a profile record"
+        let requestsBase: Bool
+        switch option.resolved(forDolbyVisionProfile: routedProfile) {
+        case .baseLayerOnly: requestsBase = true
+        case .profile7BaseLayer, .baseLayerOnlyForProfile7: requestsBase = routedProfile == 7
+        case .profile7MELOnly, .profile7KnownLayers: requestsBase = presentsBaseLayer
+        case .automatic: requestsBase = false
+        }
+        if requestsBase {
+            let resolution = option == .baseLayerOnly ? "" : " resolved to baseLayerOnly"
+            if presentsBaseLayer {
+                return "[AetherEngine] dolbyVisionHandling=\(option.rawValue)\(resolution): \(source) "
+                    + "presents its base layer; the format clamp and the criteria request leave Dolby Vision "
+                    + "unclaimed"
+            }
+            // Compatibility 0 is the IPT-PQ-c2 base the docs name; anything else simply has no base layer
+            // the engine can serve on its own (a codec other than HEVC or AV1).
+            let reason = blCompatID == 0 || blCompatID == nil
+                ? "(IPT-PQ-c2, VUI unspecified)" : "(not an HEVC / AV1 YCbCr HDR base)"
+            return "[AetherEngine] dolbyVisionHandling=\(option.rawValue)\(resolution) ignored: \(source) "
+                + "compat=\(blCompatID ?? 0) has no base layer to present \(reason); keeping the Dolby Vision route"
+        } else {
+            guard option != .automatic else { return nil }
+            return "[AetherEngine] dolbyVisionHandling=\(option.rawValue) resolved to automatic: \(source) "
+                + "keeps its Dolby Vision route"
         }
     }
 

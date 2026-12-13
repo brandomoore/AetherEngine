@@ -121,7 +121,7 @@ final class LegacyHLSGainMedia: @unchecked Sendable {
                 state.variants.formUnion(variants)
             }
         case .media(let media):
-            guard !media.hasUnsupportedEncryption else {
+            guard !media.hasUnsupportedEncryption, media.invalidMap == nil else {
                 state.withLock {
                     $0.windows.removeValue(forKey: url)
                     $0.protectedPlaylists.insert(url)
@@ -165,13 +165,14 @@ final class LegacyHLSGainMedia: @unchecked Sendable {
                 guard segment.duration.isFinite, segment.duration > 0,
                       let target = HLSPlaylistParser.resolve(uri: segment.uri, against: base),
                       segment.crypt == nil || key(segment.crypt) != nil,
-                      segment.initialization?.crypt == nil || key(segment.initialization?.crypt) != nil else { return }
+                      segment.initSection?.crypt == nil || key(segment.initSection?.crypt) != nil else { return }
                 if segment.discontinuityBefore { discontinuity = discontinuity &+ 1 }
-                let initialization = segment.initialization.flatMap { map in
+                let initialization = segment.initSection.flatMap { map in
                     HLSPlaylistParser.resolve(uri: map.uri, against: base).map { Resource(url: $0, range: map.byteRange) }
                 }
+                guard segment.initSection == nil || initialization != nil else { return }
                 fragments.append(.init(id: .init(url: target, range: segment.byteRange), initialization: initialization,
-                    key: key(segment.crypt), initializationKey: key(segment.initialization?.crypt),
+                    key: key(segment.crypt), initializationKey: key(segment.initSection?.crypt),
                     start: start, duration: segment.duration, discontinuity: discontinuity, date: segment.programDateTime))
                 start += segment.duration
             }
@@ -308,9 +309,15 @@ final class LegacyHLSGainMedia: @unchecked Sendable {
             if let cached { return cached }
             return try relay?.recoverGainResource(resource, limit: byteLimit)
         }
-        func clear(_ resource: Resource, key: Fragment.Key?) throws -> Data? {
+        func clear(_ resource: Resource, key: Fragment.Key?, isInitSection: Bool = false) throws -> Data? {
             guard let body = try bytes(resource) else { return nil }
             guard let key else { return body }
+            // A packager can put the key before a clear init. A ciphertext init, unlike a segment,
+            // has no sequence number to use instead of a missing explicit IV.
+            if isInitSection {
+                if LiveSegmentFormat.isFragmentedMP4(body) { return body }
+                guard !key.iv.isEmpty else { throw HLSIngestError.encryptedNotSupported }
+            }
             guard let value = try bytes(key.resource) else { return nil }
             guard value.count == 16,
                   let decoded = HLSSegmentDecryptor.decryptAES128CBC(body, key: value, iv: key.iv) else {
@@ -319,7 +326,9 @@ final class LegacyHLSGainMedia: @unchecked Sendable {
             return decoded
         }
         guard let body = try clear(fragment.id, key: fragment.key) else { return nil }
-        let header = try fragment.initialization.flatMap { try clear($0, key: fragment.initializationKey) }
+        let header = try fragment.initialization.flatMap {
+            try clear($0, key: fragment.initializationKey, isInitSection: true)
+        }
         guard fragment.initialization == nil || header != nil else { return nil }
         return .init(fragment: fragment, bytes: body, initialization: header, playlist: url)
     }

@@ -199,7 +199,7 @@ A known trade-off of the route.
 
 With `LoadOptions.objectAudioRendering` set, the host keeps the objects (`SoftwareAtmosRoute`):
 
-- **E-AC-3 JOC on tvOS** is decoded by the system's own Atmos decoder into the speaker bed and reaches the renderer as PCM. Measured on an Apple TV 4K (tvOS 27) into an AV receiver showing Dolby Atmos, in step with the picture and after seeks, on a Profile 7 FEL film (AE#995). Over AirPlay, and on macOS, the track goes to the renderer compressed instead.
+- **E-AC-3 JOC on tvOS** is decoded by the system's own Atmos decoder into the speaker bed and reaches the renderer as PCM. Measured on an Apple TV 4K (tvOS 27) into an AV receiver showing Dolby Atmos, in step with the picture and after seeks, on a Profile 7 FEL film (AE#995). Over AirPlay, and on macOS, the track goes to the renderer compressed instead, unless night mode, a dialogue lift or a loudness target runs on the bed: then macOS decodes it into the bed as well, so it can be shaped ([Formats › Audio shaping](formats.md#audio-shaping)).
 - **TrueHD Atmos and DTS:X** are rendered into a speaker bed, delivered as PCM on a local route and as APAC over AirPlay.
 
 Live sessions keep the plain PCM decode either way.
@@ -351,7 +351,7 @@ The load probes the first RPU's `el_type` (`DolbyVisionRecordAudit.probeEnhancem
 | P7, `el_type` FEL | `.automatic` | true (opt-in; the default is false) | VideoToolbox HEVC hardware + Metal | software host, `DualLayerVideoDecoder` |
 | P7, `el_type` FEL | `.automatic` | false (the default), a build without the `DualLayerDolbyVision` trait, or no VideoToolbox HEVC hardware decode | any | native (8.1 conversion where the display takes Dolby Vision, otherwise the HDR10 base layer) |
 | P7, `el_type` MEL | `.automatic` | any | any | native (as above; the conversion loses nothing for MEL) |
-| P7, any | `.baseLayerOnly` | any | any | HDR10 base layer |
+| P7, any | `.baseLayerOnly` or `.baseLayerOnlyForProfile7` | any | any | HDR10 base layer |
 
 The software host instantiates `DualLayerVideoDecoder` only for the first row. A Profile 7 forced onto the software path by any other combination gets a plain `HardwareVideoDecoder` for the base layer.
 
@@ -899,7 +899,24 @@ With the `DolbyVisionFelCurves` trait (off by default), a Profile 7 FEL source o
 3. Both layers are decoded by VideoToolbox from the GOP's keyframe up to that frame. 100 000 positions are drawn on the enhancement layer's luma grid (`FelCurveSampler`, dark pixels and letterbox included).
 4. The mean inverse-quantised luma residual is fitted as a curve over base-layer luma (`FelCurveFit`): ordinary least squares with the stream's own luma pivots.
 5. Every frame of the scene then carries its own luma polynomial plus that curve, coefficient by coefficient (`dovi_rpu_set_polynomial_mapping`, a LibDovi addition). A frame whose luma pivots differ from the scene's first frame carries that frame's curve instead.
-6. The conversion is mode 1 then mode 2, so the FEL RPU's mapping survives as an MEL one's does on the plain route.
+6. At every later keyframe of the scene, the engine decodes that keyframe's pair as well and checks the curve against it (AE#1156). The check is described below.
+7. The conversion is mode 1 then mode 2, so the FEL RPU's mapping survives as an MEL one's does on the plain route.
+
+**The keyframe check.** A curve fitted on a scene's first picture can stop fitting when the scene brightens or darkens later. In one Minions scene, fire lit the picture up after the fit, and pixels above code 512 stayed 45 to 65 VDR codes too dark.
+
+At each later keyframe the engine therefore fits a second curve to that keyframe alone and compares both on the keyframe's samples. The difference of their mean squared errors leaves out the fine detail no curve can follow. What remains is the bias the old curve adds (`FelCurveFit.drift`). Above 8 VDR codes (two 10-bit codes) the scene continues from the new curve. It also does when the keyframe's luma pivots differ from the scene's first frame, because those frames would otherwise all carry the first frame's whole luma mapping. A scene whose first picture could not be decoded gets its curve at the next keyframe the same way.
+
+The check runs only at a real keyframe, and not when a scene starts before it in display order (an open GOP's leading pictures), since that scene has just been fitted.
+
+On the nine FEL clips below, the drift stayed under 5.1 codes at every keyframe but one, which reached 16.8. The check costs one more decoded picture pair per GOP, about 1 s per minute of UHD on an M1. It never runs in a load's first GOP, so the start is as fast as before.
+
+**What it holds in memory** (AE#1209). Both VideoToolbox sessions are open only while a fit decodes. Every fit starts at its GOP's keyframe, so nothing carries over from one to the next, and the sessions close once the pictures are out. Their frames are only read as pixels, so they skip the colour and HDR10 attachments the playback decoders add, and with them the copy into a pool of their own. The enhancement layer's parameter sets are kept for the next open, in case a later keyframe does not repeat them. A reopen that fails mid-film costs only that fit. Its scenes keep the stream's mapping and the next fit tries again. A first open that fails, or three reopens in a row, report `.failed` for the rest of the load.
+
+Measured with `aetherctl felcurves` on an M3 Max, peak footprint before and after: Panem 55 to 36 MB, Mockingjay 98 to 32 MB, La La Land 63 to 29 MB, Minions battle 1 38 to 32 MB, WALL-E 55 to 35 MB. Run time stayed the same and every RPU came out bit for bit the same. On Panem, dropping the copy took the peak from 55 to 41 MB, and closing the sessions between fits took it on to 36 MB and the resident size from 122 to 79 MB. On a Mac VideoToolbox keeps part of its surfaces outside the process, so an Apple TV saves more than these numbers show.
+
+**Where the base decoder opens from** (AE#1233). The base-layer decoder opens from the stream's configuration record. When that fails, it opens from the VPS, SPS and PPS in the keyframe. An `hev1` MP4 whose `hvcC` lists no parameter sets carries them only there, and its configuration record fails with `sessionCreationFailed(-4)`.
+
+When the record has never opened a session, later fits go straight to the keyframe's sets. A record that opened before and fails once mid-film only falls back for that fit. A load that starts off a keyframe waits for the first keyframe before it calls the open failed. When both routes fail, the log line names both errors.
 
 A scene without a residual (`disable_residual_flag`, MEL) or whose picture cannot be decoded keeps the stream's mapping as it is.
 
@@ -909,13 +926,36 @@ A GOP with a picture that has neither a PTS nor a DTS keeps the stream's mapping
 
 **What it cannot do.** A curve maps every pixel of a scene with the same value the same way. So the fold recovers the enhancement layer's global effect (brightness per tone) and none of its local detail (12-bit refinement, grain, texture), nor a residual whose size depends on colour as well as brightness.
 
-**Measured** against the composed FEL picture at every keyframe, Delta E ITP median over frames (whole picture / letterbox excluded):
+**Measured** with `aetherctl felcheck` ([CLI](cli.md#felcheck)). Every second frame of each clip is compared with the picture composed from both layers. The distance is Delta E ITP (ITU-R BT.2124), where about 1 is the smallest difference a viewer sees side by side.
 
-| Sample | Profile 8.1 conversion without the fold | with the fold (`aetherctl felcurves`) |
-|---|---|---|
-| UHD Blu-ray FEL A, 60 s, 28 scene cuts | 2.46 / 3.28 | 1.49 / 2.00 |
-| UHD Blu-ray FEL B, 60 s, dark, 11 scene cuts | 8.90 / 12.12 | 0.81 / 1.03 |
-| UHD Blu-ray FEL C, 120 s, no scene marks, a new mapping every frame | 4.83 / 6.91 | 2.10 / 3.00 |
+Each frame gets one number, its mean over the picture between the letterbox bars. The table gives the distribution of those numbers over all measured frames:
+
+- **mapping** is the Profile 8.1 conversion without the fold. It keeps the stream's own mapping, MMR chroma included, and drops the residual.
+- **fold** is the mapping plus the folded luma curve, with the keyframe check.
+- **worst scene** is the scene with the highest mean of its frames.
+
+| Sample | Length, scenes | mapping: median / p95 / p99 / max | fold: median / p95 / p99 / max | worst scene, mapping / fold |
+|---|---|---|---|---|
+| UHD Blu-ray FEL A | 60 s, 29 | 2.96 / 9.02 / 12.03 / 12.12 | 1.31 / 2.20 / 2.49 / 2.88 | 12.03 / 1.73 |
+| UHD Blu-ray FEL B, dark | 60 s, 12 | 10.63 / 12.42 / 12.48 / 12.52 | 0.84 / 1.27 / 1.37 / 1.44 | 12.47 / 1.26 |
+| UHD Blu-ray FEL C, no scene marks | 120 s, 120 GOPs | 6.48 / 9.68 / 11.63 / 12.20 | 2.85 / 4.88 / 5.87 / 7.03 | 11.61 / 6.40 |
+| Minions, fireworks | 35 s, 13 | 17.70 / 24.28 / 37.60 / 46.71 | 1.51 / 2.23 / 2.76 / 3.12 | 33.85 / 1.86 |
+| Minions, battle 1 | 51 s, 17 | 26.30 / 41.50 / 55.10 / 55.34 | 1.40 / 2.07 / 2.81 / 3.45 | 55.07 / 1.93 |
+| Minions, battle 2 | 51 s, 29 | 17.92 / 33.14 / 63.40 / 63.81 | 1.35 / 2.65 / 4.28 / 7.70 | 61.04 / 3.31 |
+| WALL-E, three clips | 140 s, 82 | 0.15 to 0.20 / at most 0.40 | the same as the mapping | 0.35 / 0.35 |
+
+The base layer alone (what an HDR10 display shows) has a median at most 12 % above the mapping column on every clip. On WALL-E the enhancement layer barely changes the picture, so there is nothing to fold. A Ghost in the Shell clip from the same set is MEL: its RPU switches the residual off, so it has no FEL picture to compare with.
+
+The keyframe check changed two clips. On Minions battle 1 the fold's p95 went from 3.25 to 2.07 and its worst scene from 3.03 to 1.93. Battle 2 moved slightly (median 1.39 to 1.35). Every other clip came out bit for bit the same, because no curve drifted.
+
+**Where the fold loses.** On 6,205 measured frames:
+
+- The fold's frame mean is above the mapping's on 102 frames.
+- 101 of those are within 0.04 of it, dark frames where both are under 0.8.
+- One frame of sample C loses by 0.86 (3.82 against 2.96). Sample C has no scene marks, so a cut that falls between two keyframes keeps the previous curve until the next keyframe.
+- On no frame of any clip is the fold's 99th-percentile pixel more than 0.5 above the mapping's.
+
+**What these clips cannot show.** Nine clips of 35 to 120 s are not whole films. The fold's largest misses come from light that changes inside a GOP, where no keyframe check sees it. A flash in Minions battle 2, for example, reaches 7.70 against the mapping's 49.2 at 34.7 s. A title that does this often, or a long stretch without scene marks, can do worse than these numbers. `felcheck` runs on a whole film (`--every 23` measures about one frame per second, in about 30 s per minute of video on an M1), and its output says how often the fold loses there.
 
 On macOS, `AVPlayerLayer` shows the folded stream served by `aetherctl serve` pixel-identical to the folded RPUs injected offline. On an M1 debug build the pass folds 60 s of FEL in 6 to 12 s.
 
@@ -936,6 +976,21 @@ A display that takes Dolby Vision and a Mac apply it as well. So the fold pauses
 
 **Switching it off per load.** `LoadOptions.foldsDolbyVisionFEL` (default `true`) turns the fold off for one load, for a title a viewer reports or an A/B check on one build. It is a tuning field that `reloadAtCurrentPosition(applying:)` carries. Without the trait it is ignored. The load logs `[FelCurves] fold not armed: <reason>` when a Profile 7 conversion runs without the fold.
 
+**What the fold is doing now** (AE#1158). `AetherEngine.dolbyVisionFoldState` publishes it, so a host can show it next to `dolbyVisionConversion`. Only `.active` changes the picture; every other case plays the stream's mapping. `.off` carries a `DolbyVisionFoldState.OffReason`, `.paused` a `DolbyVisionFoldState.PauseReason`.
+
+| Value | Meaning |
+|---|---|
+| nil | No Profile 7 conversion, or the fold is not decided yet |
+| `.notBuilt` | The engine was built without `DolbyVisionFelCurves` |
+| `.notApplicable` | A MEL (or no RPU): nothing to fold |
+| `.off(.loadOption)` | `foldsDolbyVisionFEL` is false for this load. Decided before the source is read, so a MEL reads this too |
+| `.off(.liveSource)`, `.off(.enhancementRouteTap)`, `.off(.separateAudioSource)` | A session the fold does not run on |
+| `.active` | Folding |
+| `.paused(.displayWithoutDolbyVision)` | The panel presents HDR without Dolby Vision; it resumes at the next keyframe after that ends |
+| `.failed` | The base-layer decoder did not open (or no video stream to sample), so every scene keeps the stream's mapping |
+
+It resets to nil on every load and stop. A seek or track switch that rebuilds the stream keeps the last value until the new stream has decided. A packet whose RPU fails to convert does not change the state; that frame shows its HDR10 base, as without the fold.
+
 ## 8. Document map
 
 | Document | Role |
@@ -943,6 +998,6 @@ A display that takes Dolby Vision and a Mac apply it as well. So the fold pauses
 | this file | design, implementation, evidence, verification |
 | [formats.md](formats.md#dolby-vision-signaling) | Profile 7 behaviour as a host sees it |
 | [installation.md](installation.md#optional-components) | the `DualLayerDolbyVision` and `DolbyVisionFelCurves` traits, and how to turn them on |
-| [api.md](api.md) | `preferDualLayerDolbyVision`, `dualLayerRoute`, `dolbyVisionHandling`, `foldsDolbyVisionFEL`, `probeDolbyVisionEnhancementLayer(url:options:)`, `prewarmDualLayerDolbyVision()` |
+| [api.md](api.md) | `preferDualLayerDolbyVision`, `dualLayerRoute`, `dolbyVisionHandling`, `foldsDolbyVisionFEL`, `dolbyVisionFoldState`, `probeDolbyVisionEnhancementLayer(url:options:)`, `prewarmDualLayerDolbyVision()` |
 | [cli.md](cli.md) | `feltest`, `dvsurvey`, `dovitest`, `play --cycle-el`, `felcurves` |
 | [Probes/DolbyVisionPulse](../Probes/DolbyVisionPulse/README.md) | the pulse test behind §4.5: clips, tvOS host, filming harness, analysis |

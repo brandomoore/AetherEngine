@@ -1,4 +1,5 @@
 import Foundation
+import AetherLibavformat
 import AetherLibavcodec
 import AetherLibavutil
 
@@ -85,7 +86,7 @@ extension HLSVideoEngine {
         sourceReopenable: Bool
     ) -> Bool {
         switch reason {
-        case .segmentStall:
+        case .segmentStall, .decryptionRefused:
             return true
         case .sourceReplay, .eof, .readError, .keyframeStarvation:
             return !sourceReopenable
@@ -335,6 +336,16 @@ extension HLSVideoEngine {
         // request within the forward-wait window of the dead producer's front: the wedge detector
         // died with the pump and the provider's restart escalation judged by index distance alone,
         // so the tail request parked 30 s at a time into -12889 (rrgomes' seg719 trace).
+        if case .decryptionRefused(let kind) = reason, !isLiveSession {
+            EngineLog.emit(
+                "[HLSVideoEngine] AE#1180 the pump met a sample the keys do not cover (\(kind.rawValue)); "
+                + "a revive would read it again, surfacing it",
+                category: .session
+            )
+            let error: AetherEngineError = kind == .encryptedWithoutKey ? .encryptedWithoutKey : .decryptionFailed
+            surfaceVODSourceFailure(-1, error.errorDescription ?? kind.rawValue, kind: kind)
+            return
+        }
         if case .readError(let code) = reason, !isLiveSession {
             // A sequential origin admits no revive: the fresh demuxer can only reopen from byte 0
             // and then fails its anchor seek on the non-seekable pb, burning a connection slot on
@@ -405,8 +416,10 @@ extension HLSVideoEngine {
             provider?.markLiveProductionHalted()
         }
         switch reason {
-        case .stopRequested, .muxerFailed, .backpressureWedge, .needsAudioSampleEntryPrime, .videoConfigurationChanged:
-            // muxerFailed and needsAudioSampleEntryPrime never reach here (their arms above return first).
+        case .stopRequested, .muxerFailed, .backpressureWedge, .needsAudioSampleEntryPrime, .videoConfigurationChanged,
+             .decryptionRefused:
+            // muxerFailed, needsAudioSampleEntryPrime and decryptionRefused never reach here (their arms
+            // above return first).
             return
         case .sourceReplay:
             if reopenTransport == .none {
@@ -1380,6 +1393,17 @@ extension HLSVideoEngine {
                     codec.width, codec.height)
         }
         guard let priorVideo, let nextVideo, priorVideo == nextVideo else { return false }
+        // fMP4 carries the parameter sets only in the init section, never in band, and the reopen keeps
+        // the saved ones. A live ingest reopen onto a changed init (the ingest ends its stream there)
+        // is a new layout unless the video configuration record is the same.
+        if customSourceReopenFactory != nil, previous.isFragmentedMP4Container || dem.isFragmentedMP4Container {
+            let priorRecord = previous.withStream(at: videoStreamIndex) { Self.codecConfigurationRecord($0) }
+            let nextRecord = dem.withStream(at: videoStreamIndex) { Self.codecConfigurationRecord($0) }
+            guard priorRecord == nextRecord else {
+                EngineLog.emit("[HLSVideoEngine] live reopen: fMP4 video configuration record changed", category: .session)
+                return false
+            }
+        }
         guard let audio = savedAudioConfig, sideAudioDemuxer == nil else { return true }
         let liveSession = isLiveSession
         func audioSignature(_ source: Demuxer) -> (AVCodecID, Int32, Int32, Int32, Int32)? {
@@ -1395,8 +1419,26 @@ extension HLSVideoEngine {
             }
         }
         guard let priorAudio = audioSignature(previous),
-              let nextAudio = audioSignature(dem) else { return false }
-        return priorAudio == nextAudio
+              let nextAudio = audioSignature(dem), priorAudio == nextAudio else { return false }
+        // The AAC AudioSpecificConfig of fMP4 also lives only in the init section: AAC-LC to HE-AAC at
+        // the same rate and channel count would otherwise be stream-copied under the saved config.
+        if customSourceReopenFactory != nil, previous.isFragmentedMP4Container || dem.isFragmentedMP4Container {
+            let priorRecord = previous.withStream(at: audio.sourceStreamIndex) { Self.codecConfigurationRecord($0) }
+            let nextRecord = dem.withStream(at: audio.sourceStreamIndex) { Self.codecConfigurationRecord($0) }
+            guard priorRecord == nextRecord else {
+                EngineLog.emit("[HLSVideoEngine] live reopen: fMP4 audio configuration changed", category: .session)
+                return false
+            }
+        }
+        return true
+    }
+
+    /// The stream's codec extradata (avcC / hvcC record, or an audio codec's config) as bytes, empty
+    /// when it has none.
+    nonisolated static func codecConfigurationRecord(_ stream: UnsafeMutablePointer<AVStream>) -> Data {
+        guard let codec = stream.pointee.codecpar, let extradata = codec.pointee.extradata,
+              codec.pointee.extradata_size > 0 else { return Data() }
+        return Data(bytes: extradata, count: Int(codec.pointee.extradata_size))
     }
 
     /// NSLock unavailable from async contexts; this synchronous helper wraps the check.

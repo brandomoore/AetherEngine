@@ -150,6 +150,29 @@ struct HLSLiveIngestSessionConfigTests {
 
     // MARK: - Tests
 
+    /// The test hook must never reach a tune that did not ask for it, and the shipped limits stay put.
+    @Test("a reader built under deadlinesForTesting gets those limits, any other the shipped ones")
+    func testDeadlinesStayScoped() async {
+        #expect(HLSLiveIngestReader.Deadlines.shipped.request == 10)
+        #expect(HLSLiveIngestReader.Deadlines.shipped.resource == 30)
+        #expect(HLSLiveIngestReader.Deadlines.shipped.admissionRetry == HLSLiveIngestReader.refreshRetryBudget)
+        #expect(HLSLiveIngestReader.Deadlines.shipped.slotWait == HLSLiveIngestReader.budgetSlotWaitSeconds)
+
+        let url = URL(string: "http://127.0.0.1:9/media.m3u8")!
+        let patient = HLSLiveIngestReader.Deadlines(request: 600, resource: 700, admissionRetry: 800)
+        let scoped = HLSLiveIngestReader.$deadlinesForTesting.withValue(patient) {
+            HLSLiveIngestReader(playlistURL: url)
+        }
+        defer { scoped.close() }
+        #expect(scoped.session.configuration.timeoutIntervalForRequest == 600)
+        #expect(scoped.session.configuration.timeoutIntervalForResource == 700)
+
+        let plain = HLSLiveIngestReader(playlistURL: url)
+        defer { plain.close() }
+        #expect(plain.session.configuration.timeoutIntervalForRequest == 10)
+        #expect(plain.session.configuration.timeoutIntervalForResource == 30)
+    }
+
     @Test("makeSharedSessionConfiguration sets connection headroom, cache policy, and timeouts")
     func sharedSessionConfigurationMatchesContract() {
         let config = HLSLiveIngestReader.makeSharedSessionConfiguration()
@@ -577,7 +600,10 @@ struct HLSLiveIngestSessionConfigTests {
         #expect(companion.isTransportInvalidated)
     }
 
-    @Test("background pipeline release closes live ingest readers, invalidates transport, and preserves customSourceNotSeekable refusal")
+    // Its one-segment playlist never grows. On a loaded one-thread runner the load outlasted the
+    // shipped stall rule, and the reader had ended as ingestStalled before the release it watches.
+    @Test("background pipeline release closes live ingest readers, invalidates transport, and preserves customSourceNotSeekable refusal",
+          .patientPlaylistStall)
     @MainActor
     func backgroundReleaseClosesLiveIngestAndKeepsReloadRefusal() async throws {
         let seg = try LongGOPTransportStreamFixture.data()

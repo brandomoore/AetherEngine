@@ -35,6 +35,8 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         let packetCount: Int
         let bytes: Int
         let residentBytes: Int
+        /// The published buffer position: bridges audio timestamp jitter (AE#1202), so it is not a
+        /// cached-seek answer. `prepareSeek` keeps the strict coverage.
         let frontier: Double?
         let generation: UInt64
         let seeking: Bool
@@ -216,7 +218,7 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         condition.lock(); defer { condition.unlock() }
         applyCacheTimingLocked()
         return Snapshot(packetCount: count, bytes: bytes, residentBytes: residentBytes,
-                        frontier: sourceRepositioning || closed ? nil : frontierLocked(),
+                        frontier: sourceRepositioning || closed ? nil : frontierLocked(bridgesAudioJitter: true),
                         generation: generation, seeking: seeking, sourceEnded: ended,
                         sourceEpoch: sourceEpoch, cacheSeekHits: cacheSeekHits,
                         cacheSeekMisses: cacheSeekMisses)
@@ -570,8 +572,8 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         var packet: SoftwareStoredPacket
         // The video anchor's record lies after every skipped one, so the store cannot run dry here.
         repeat {
-            guard let data = try fifo.pop() else { throw ReadError.corruptFIFO }
-            packet = try SoftwareStoredPacket.decode(data)
+            guard let popped = try fifo.popRecord(Self.decodeRecord) else { throw ReadError.corruptFIFO }
+            packet = popped
             guard videoSkip > 0 else { break }
             videoSkip -= 1
         } while packet.streamIndex == video.index
@@ -602,6 +604,16 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         return packet
     }
 
+    /// Reads one record lent by the store. With FFmpeg it lands straight in a padded decoder buffer;
+    /// the standalone packet-cache scripts build without FFmpeg and take the plain copy.
+    private static func decodeRecord(_ record: UnsafeRawBufferPointer) throws -> SoftwareStoredPacket {
+        #if canImport(AetherLibavcodec)
+        try SoftwareStoredPacket.decodeForDecoder(record)
+        #else
+        try SoftwareStoredPacket.decode(record)
+        #endif
+    }
+
     /// The audio point a hit at `seconds` restarts from: the latest one at least the decoder lead
     /// before the target, else the earliest one around the target (session start, after a gap).
     private func audioRestartPointLocked(for seconds: Double) -> Keyframe? {
@@ -614,7 +626,9 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
             ?? usable.min { $0.seconds < $1.seconds }
     }
 
-    private func frontierLocked(at seconds: Double? = nil) -> Double? {
+    /// `bridgesAudioJitter` is for the published buffer position only (AE#1202). A cached seek and
+    /// the producer's park keep the strict answer.
+    private func frontierLocked(at seconds: Double? = nil, bridgesAudioJitter: Bool = false) -> Double? {
         guard !cacheTimingInvalid else { return nil }
         let clock = seconds ?? sourceClock
         let videoEnd: Double?
@@ -627,7 +641,8 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         }
         let audioEnd = audio.flatMap { stream in
             audioCoverage.frontierSeconds(containing: clock,
-                timeBaseNumerator: stream.numerator, timeBaseDenominator: stream.denominator)
+                timeBaseNumerator: stream.numerator, timeBaseDenominator: stream.denominator,
+                bridgesTimestampJitter: bridgesAudioJitter)
         }
         return SoftwarePacketCoverage.combinedFrontier(
             video: videoEnd, audio: audioEnd, requiresAudio: audio != nil)
@@ -750,17 +765,17 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
                 return
             }
             failureOrigin = .envelope
-            let data = try packet.encoded()
+            let recordBytes = packet.encodedByteCount
             operations.lock()
             condition.lock()
             let valid = token == sourceEpoch && !closed && !sourceRepositioning
             condition.unlock()
             if valid {
                 do {
-                    let recordReservation = min(byteBudget, data.count)
-                        + min(8, byteBudget - min(byteBudget, data.count))
+                    let recordReservation = min(byteBudget, recordBytes)
+                        + min(8, byteBudget - min(byteBudget, recordBytes))
                     try fifo.trimConsumed(toByteBudget: byteBudget - recordReservation)
-                    let cursor = try fifo.append(data)
+                    let cursor = try fifo.append(encoding: packet)
                     let state = fifo.snapshot
                     if packet.streamIndex == video.index {
                         cacheTiming?.append(packet, cursor: cursor, epoch: token)

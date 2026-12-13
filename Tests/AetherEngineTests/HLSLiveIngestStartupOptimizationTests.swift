@@ -1,5 +1,6 @@
 import CommonCrypto
 import Foundation
+import os
 import Testing
 @testable import AetherEngine
 
@@ -8,7 +9,14 @@ import Testing
 ///   single-request origins so video keeps the sole slot).
 /// - Overlapping AES-128 key fetch with segment download, deduplicating concurrent misses for the
 ///   same key URI, keeping failed key fetches uncached, and preserving 404 segment skip semantics.
-@Suite("Live HLS ingest startup optimizations", .timeLimit(.minutes(3)))
+///
+/// The tests hold requests at gated origins and look at what the reader did meanwhile, so the
+/// reader's real-time limits must not run out first. Shipped, a held request with no bytes ends
+/// after 10 s and frees its slot, and a CI runner left a test unscheduled for longer than that. Main
+/// was red from PR #1147 on with an "overlap" that was the slot of a timed-out request. The suite
+/// runs with limits past its time limit (`.patientLiveIngest`), and off the cooperative pool so a
+/// starved pool does not add to the delay. A real hang is then reported by the time limit.
+@Suite("Live HLS ingest startup optimizations", .timeLimit(.minutes(3)), .offCooperativePool, .patientLiveIngest)
 struct HLSLiveIngestStartupOptimizationTests {
 
     // MARK: - Loopback origin
@@ -250,7 +258,7 @@ struct HLSLiveIngestStartupOptimizationTests {
 
     // MARK: - Companion audio eager startup
 
-    @Test("companion audio starts eagerly while main video is still fetching", .offCooperativePool)
+    @Test("companion audio starts eagerly while main video is still fetching")
     func companionAudioStartsEagerlyWhileMainVideoFetches() async throws {
         let v1 = Self.makeTSSegment(tag: 1)
         let v2 = Self.makeTSSegment(tag: 2)
@@ -302,7 +310,7 @@ struct HLSLiveIngestStartupOptimizationTests {
         reader.close()
     }
 
-    @Test("companion audio does not start eagerly when origin budget is 1", .offCooperativePool)
+    @Test("companion audio does not start eagerly when origin budget is 1")
     func companionAudioDoesNotStartEagerlyWhenOriginBudgetIsOne() async throws {
         let v1 = Self.makeTSSegment(tag: 1)
         let v2 = Self.makeTSSegment(tag: 2)
@@ -630,7 +638,8 @@ struct HLSLiveIngestStartupOptimizationTests {
         return Data(base64Encoded: b64, options: .ignoreUnknownCharacters)!
     }
 
-    @Test("eagerly started companion with no attached consumer does not block main joinIsSpent")
+    @Test("eagerly started companion with no attached consumer does not block main joinIsSpent",
+          .patientPlaylistStall)
     func unreadEagerCompanionDoesNotBlockMainJoinIsSpent() async throws {
         let v1 = Self.makeTSSegment(tag: 1)
         let v2 = Self.makeTSSegment(tag: 2)
@@ -669,7 +678,8 @@ struct HLSLiveIngestStartupOptimizationTests {
         #expect(reader.joinIsSpent)
     }
 
-    @Test("closing a companion on muxed-audio fallback unblocks joinIsSpent and frees buffered bytes", .offCooperativePool)
+    @Test("closing a companion on muxed-audio fallback unblocks joinIsSpent and frees buffered bytes",
+          .patientPlaylistStall)
     func closedCompanionOnMuxedFallbackUnblocksJoinIsSpentAndFreesBuffer() async throws {
         let v1 = Self.makeTSSegment(tag: 1)
         let v2 = Self.makeTSSegment(tag: 2)
@@ -1015,6 +1025,26 @@ struct HLSLiveIngestStartupOptimizationTests {
         }.value
         let companion = try #require(reader.companionAudioReader as? HLSLiveIngestReader)
 
+        // `joinIsSpent` latches only when someone reads it, and the producer's no-cut watchdog ends
+        // this load 35 s after its last segment (the fixture cuts two). Read only after `start()`, a
+        // one-thread CI runner that left this task unscheduled that long found the reader closed, and
+        // the fact never came true. A thread reads it from the start, the way manifest renders do.
+        // It also notes whether the companion was closed by then, so the order still counts.
+        let joinSpentSeen = OSAllocatedUnfairLock<(seen: Bool, companionClosed: Bool)>(
+            initialState: (false, false))
+        let stopWatching = OSAllocatedUnfairLock(initialState: false)
+        defer { stopWatching.withLock { $0 = true } }
+        Thread.detachNewThread { [weak reader, weak companion] in
+            while !stopWatching.withLock({ $0 }), let reader {
+                if reader.joinIsSpent {
+                    let closed = companion?.isIngestClosed ?? true
+                    joinSpentSeen.withLock { $0 = (true, closed) }
+                    return
+                }
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+        }
+
         let session = HLSVideoEngine(
             url: URL(string: "aether-custom://source")!,
             isLiveSession: true,
@@ -1034,7 +1064,9 @@ struct HLSLiveIngestStartupOptimizationTests {
 
         #expect(companion.isIngestClosed)
         #expect(companion.bufferedByteCount == 0)
-        try await waitFor { reader.joinIsSpent }
+        try await waitFor { joinSpentSeen.withLock { $0.seen } }
+        #expect(joinSpentSeen.withLock { $0.companionClosed },
+                "joinIsSpent latched while the unusable companion was still open")
     }
 
     @Test("AES-128 key fetch falls back to serial after segment download when origin is single-slot")
@@ -1101,14 +1133,21 @@ struct HLSLiveIngestStartupOptimizationTests {
         v1.m4s
         """.utf8)
         let audioSeg = Self.makeTSSegment(tag: 31)
+        // The map is fMP4 but the segment under it is MPEG-TS, a carriage the ingest refuses
+        // (`unsupportedSegmentFormat`); fMP4 itself plays since the live ingest reads EXT-X-MAP.
+        let initSection = FragmentedMP4LiveFixture.initSection(.video)
+        let tsUnderMap = Self.makeTSSegment(tag: 32)
 
-        // 1. Direct HLSLiveIngestReader: main variant goes terminal on EXT-X-MAP after eagerly starting
-        // its companion audio reader; companion must close without waiting for caller reader.close().
+        // 1. Direct HLSLiveIngestReader: main variant goes terminal on an EXT-X-MAP segment that is not
+        // fMP4 after eagerly starting its companion audio reader; companion must close without waiting
+        // for caller reader.close().
         do {
             let origin = try #require(GatedHLSOrigin(
                 routes: [
                     "/master.m3u8": .init(status: 200, body: Self.demuxedMasterPlaylist),
                     "/video.m3u8": .init(status: 200, body: fmp4VideoPlaylist),
+                    "/init.mp4": .init(status: 200, body: initSection),
+                    "/v1.m4s": .init(status: 200, body: tsUnderMap),
                     "/audio.m3u8": .init(status: 200, body: Self.liveTwoSegmentAudioPlaylist),
                     "/a1.ts": .init(status: 200, body: audioSeg),
                     "/a2.ts": .init(status: 200, body: audioSeg),
@@ -1135,6 +1174,8 @@ struct HLSLiveIngestStartupOptimizationTests {
                 routes: [
                     "/master.m3u8": .init(status: 200, body: Self.demuxedMasterPlaylist),
                     "/video.m3u8": .init(status: 200, body: fmp4VideoPlaylist),
+                    "/init.mp4": .init(status: 200, body: initSection),
+                    "/v1.m4s": .init(status: 200, body: tsUnderMap),
                     "/audio.m3u8": .init(status: 200, body: Self.liveTwoSegmentAudioPlaylist),
                     "/a1.ts": .init(status: 200, body: audioSeg),
                     "/a2.ts": .init(status: 200, body: audioSeg),
@@ -1234,8 +1275,11 @@ struct HLSLiveIngestStartupOptimizationTests {
         let waiter1 = Task { try await reader.fetchKey(keyURL) }
         let waiter2 = Task { try await reader.fetchKey(keyURL) }
 
+        // Both waiters on the one fetch. Counting requests alone passed with only waiter1 in: a waiter2
+        // that started after waiter1's cancel opened a fetch of its own, three requests in all.
         try await waitFor {
             origin.hitCount(for: "/hung-key.bin") == 1 && reader.inFlightKeyFetchCount == 1
+                && reader.inFlightKeyWaiterCount == 2
         }
 
         // Cancelling only one waiter keeps the shared key fetch alive for the remaining waiter.
@@ -1255,10 +1299,10 @@ struct HLSLiveIngestStartupOptimizationTests {
         #expect(origin.hitCount(for: "/hung-key.bin") == 2)
     }
 
-    @Test("Closing a companion and cancelling its key task leaves the main key waiter intact",
+    @Test("Closing a companion and cancelling its key task leaves the main key waiter intact (PR #1178)",
           arguments: [false, true])
     @MainActor
-    func companionKeyWaiterCancelledTwice(attachBeforeClose: Bool) async throws {
+    func pr1178CompanionKeyWaiterCancelledTwice(attachBeforeClose: Bool) async throws {
         let url = URL(fileURLWithPath: "/shared.key")
         let main = HLSLiveIngestReader(playlistURL: url)
         let companion = HLSLiveIngestReader(playlistURL: url)
@@ -2032,7 +2076,7 @@ struct HLSLiveIngestStartupOptimizationTests {
         #expect(budget.snapshot(for: segURL)?.inflight == 1)
     }
 
-    @Test("makeFreshMainReader() suppresses companion audio creation on demuxed master playlists", .offCooperativePool)
+    @Test("makeFreshMainReader() suppresses companion audio creation on demuxed master playlists")
     func makeFreshMainReaderSuppressesCompanionAudio() async throws {
         let v1 = Self.makeTSSegment(tag: 1)
         let v2 = Self.makeTSSegment(tag: 2)

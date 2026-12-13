@@ -9,8 +9,8 @@ import AetherLibswresample
 import os
 
 /// FFmpeg software audio decoder: compressed AVPackets -> multichannel interleaved Float32 PCM in CMSampleBuffers
-/// for AVSampleBufferAudioRenderer. Uses libswresample to interleaved Float32 at source rate/channels (up to 7.1)
-/// with proper AudioChannelLayout. Non-Atmos tracks only; EAC3+JOC Atmos passes through AVPlayer.
+/// for AVSampleBufferAudioRenderer. Uses libswresample to interleaved Float32 at source rate/channels (up to 7.1,
+/// or a 7.1.4 / 9.1.6 PCM bed, `WidePCMLayout`) with proper AudioChannelLayout. Non-Atmos tracks only; EAC3+JOC Atmos passes through AVPlayer.
 final class AudioDecoder: @unchecked Sendable {
 
     private var codecContext: UnsafeMutablePointer<AVCodecContext>?
@@ -24,6 +24,13 @@ final class AudioDecoder: @unchecked Sendable {
 
     /// Source stream time base for PTS conversion.
     private var timeBase: AVRational = AVRational(num: 1, den: 90000)
+    private var codecID: AVCodecID = AV_CODEC_ID_NONE
+    /// The load's bridge mode: a 7.1.4 or 9.1.6 PCM bed keeps its width only under `.lossless`
+    /// (`WidePCMLayout`). Set before `open`.
+    var bridgeMode: AudioBridgeMode = .surroundCompat
+    /// The Atmos bed an output above 8 channels is (`WidePCMLayout`); nil at 8 or fewer, which keep
+    /// `audioChannelLayoutTag(for:)`.
+    private var wideBed: SpatialSpeakerLayout?
 
     /// TrueHD/MLP/lossless emit ~40-sample frames (0.83ms @48kHz); feeding 1200+ tiny CMSampleBuffers/sec makes
     /// AVSampleBufferAudioRenderer accept them then silently drop multichannel output. Coalesce to >= this many
@@ -58,14 +65,14 @@ final class AudioDecoder: @unchecked Sendable {
     /// AE#923. Set before `open`; a change mid-session arrives as a new decoder or a re-anchor.
     var shaping = AudioShaping()
     var nativeGainLayout: AudioChannelLayoutTag?
-    private var outputLayoutTag: AudioChannelLayoutTag {
-        if channels == 3, nativeGainLayout == kAudioChannelLayoutTag_MPEG_3_0_A || nativeGainLayout == kAudioChannelLayoutTag_MPEG_3_0_B {
+    private func gainLayoutTag(for width: Int32) -> AudioChannelLayoutTag? {
+        if width == 3, nativeGainLayout == kAudioChannelLayoutTag_MPEG_3_0_A || nativeGainLayout == kAudioChannelLayoutTag_MPEG_3_0_B {
             return kAudioChannelLayoutTag_MPEG_3_0_A
         }
-        if channels == 4, nativeGainLayout == kAudioChannelLayoutTag_Quadraphonic {
+        if width == 4, nativeGainLayout == kAudioChannelLayoutTag_Quadraphonic {
             return kAudioChannelLayoutTag_Quadraphonic
         }
-        return audioChannelLayoutTag(for: channels)
+        return nil
     }
     private var shapingStage: AudioShapingStage?
 
@@ -124,8 +131,15 @@ final class AudioDecoder: @unchecked Sendable {
 
         timeBase = stream.pointee.time_base
         sampleRate = codecpar.pointee.sample_rate
+        codecID = codecpar.pointee.codec_id
         channels = codecpar.pointee.ch_layout.nb_channels
-        if channels <= 0 || channels > 8 { channels = 2 }
+        if case .refused(let reason) = WidePCMLayout.verdict(codecID: codecID, layout: &codecpar.pointee.ch_layout, mode: bridgeMode) {
+            EngineLog.emit("[AudioDecoder] \(channels)-channel source cannot keep its width: \(reason). It plays as stereo.",
+                           category: .swPlayback)
+        }
+        if channels <= 0 || (channels > 8 && !WidePCMLayout.carries(codecID: codecID, layout: &codecpar.pointee.ch_layout, mode: bridgeMode)) {
+            channels = 2
+        }
 
         guard let codec = avcodec_find_decoder(codecpar.pointee.codec_id) else {
             throw AudioDecoderError.unsupportedCodec
@@ -211,9 +225,13 @@ final class AudioDecoder: @unchecked Sendable {
     private func resolvedOutput(for frame: UnsafeMutablePointer<AVFrame>) -> (rate: Int32, channels: Int32) {
         let rate = frame.pointee.sample_rate > 0 ? frame.pointee.sample_rate : sampleRate
         let frameChannels = frame.pointee.ch_layout.nb_channels
-        var width = frameChannels > 0 && frameChannels <= 8 ? frameChannels : channels
+        // A carried bed keeps its width unless a cap or binaural folds it; then it folds from 7.1.
+        let wide = frameChannels > 8 && WidePCMLayout.keepsWidth(under: shaping, sourceChannels: frameChannels)
+            && WidePCMLayout.carries(codecID: codecID, layout: &frame.pointee.ch_layout, mode: bridgeMode)
+        var width = frameChannels > 0 && (frameChannels <= 8 || wide) ? frameChannels : min(channels, 8)
         if shaping.isActive { width = shaping.outputChannels(forSource: width) }
-        return (rate, width)
+        // A wide bed leaves at the rendered bed's rate, as on the bridge.
+        return (wide ? WidePCMLayout.sampleRate : rate, width)
     }
 
     /// AUD-207: a format change replaces the shaping graph, and its held latency belongs to the
@@ -222,7 +240,7 @@ final class AudioDecoder: @unchecked Sendable {
         guard let stage = shapingStage, stage.hasGraph else { return }
         let (rate, width) = resolvedOutput(for: frame)
         var outLayout = AVChannelLayout()
-        makeResamplerOutputLayout(width, into: &outLayout)
+        guard makeOutputLayout(width, frame: frame, into: &outLayout) else { return }
         var inLayout = AVChannelLayout()
         if frame.pointee.ch_layout.nb_channels > 0 {
             av_channel_layout_copy(&inLayout, &frame.pointee.ch_layout)
@@ -243,13 +261,7 @@ final class AudioDecoder: @unchecked Sendable {
 
         var outLayout = AVChannelLayout()
         // #401: this is the order the stamped layout has to name, so both come from one place.
-        if outputLayoutTag == kAudioChannelLayoutTag_MPEG_3_0_A {
-            guard av_channel_layout_from_string(&outLayout, "3.0") >= 0 else { return false }
-        } else if outputLayoutTag == kAudioChannelLayoutTag_Quadraphonic {
-            guard av_channel_layout_from_string(&outLayout, "quad") >= 0 else { return false }
-        } else {
-            makeResamplerOutputLayout(channels, into: &outLayout)
-        }
+        guard makeOutputLayout(channels, frame: frame, into: &outLayout) else { return false }
 
         // Input layout: frame's if valid, else a synthesised default. Key for TrueHD 7.1 (the frame has it right
         // after decoding even when codecpar didn't).
@@ -305,7 +317,8 @@ final class AudioDecoder: @unchecked Sendable {
             nil
         )
         guard ret >= 0, let swr = swrContext else { return false }
-        shapingStage?.applyMatrix(to: swr, input: &inLayout, output: &swrOutLayout)
+        AudioShapingMatrix.applyFold(stage: shapingStage, to: swr, input: &inLayout, output: &swrOutLayout,
+                                     outputFormat: AV_SAMPLE_FMT_FLT)
         guard swr_init(swr) >= 0 else {
             swr_free(&swrContext)
             return false
@@ -421,6 +434,24 @@ final class AudioDecoder: @unchecked Sendable {
         close()
     }
 
+    /// The layout the resampler writes for `width` channels: above 8 only a carried wide PCM source gets
+    /// there, and it leaves in its bed's order. Records that bed for the format description.
+    private func makeOutputLayout(_ width: Int32, frame: UnsafeMutablePointer<AVFrame>, into layout: inout AVChannelLayout) -> Bool {
+        if width > 8, frame.pointee.ch_layout.nb_channels == width,
+           let bed = WidePCMLayout.bed(codecID: codecID, layout: &frame.pointee.ch_layout, mode: bridgeMode) {
+            wideBed = bed
+            WidePCMLayout.outputLayout(for: bed, into: &layout)
+        } else {
+            wideBed = nil
+            switch gainLayoutTag(for: width) {
+            case kAudioChannelLayoutTag_MPEG_3_0_A: return av_channel_layout_from_string(&layout, "3.0") >= 0
+            case kAudioChannelLayoutTag_Quadraphonic: return av_channel_layout_from_string(&layout, "quad") >= 0
+            default: makeResamplerOutputLayout(width, into: &layout)
+            }
+        }
+        return true
+    }
+
     // MARK: - Format Description
 
     private func createFormatDescription() throws {
@@ -436,9 +467,9 @@ final class AudioDecoder: @unchecked Sendable {
             mReserved: 0
         )
 
-        // The format describes the resampler's output, not the compressed track's packing.
+        let layoutTag = wideBed?.channelLayoutTag ?? gainLayoutTag(for: channels) ?? audioChannelLayoutTag(for: channels)
         var layout = AudioChannelLayout(
-            mChannelLayoutTag: outputLayoutTag,
+            mChannelLayoutTag: layoutTag,
             mChannelBitmap: [],
             mNumberChannelDescriptions: 0,
             mChannelDescriptions: (AudioChannelDescription())

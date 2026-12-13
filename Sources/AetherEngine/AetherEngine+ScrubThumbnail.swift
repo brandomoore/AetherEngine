@@ -23,14 +23,21 @@ extension AetherEngine {
 
     /// Closes every scrub-still decoder now and returns once they are closed. Call it when the
     /// scrub ends. The extractors and their cached stills stay, so the next request answers from
-    /// the cache or reopens its decoder. Playback is untouched (AE#1059).
+    /// the cache or reopens its decoder. Playback is untouched (AE#1059). On a software session this
+    /// includes the decoder that serves stills from the packet cache or the live DVR ring, which the
+    /// next still builds again (AE#1153).
     public func releaseScrubPreviewDecoders() async {
         let extractors = scrubThumbnailExtractors.map(\.extractor)
+        let host = softwareHost
         await withTaskGroup(of: Void.self) { group in
             for extractor in extractors {
                 group.addTask { await extractor.releaseDecoder() }
             }
+            if let host {
+                group.addTask { await host.releaseStillDecoder() }
+            }
         }
+        scrubToneMapper.reset()
     }
 
     /// Keeps the open decoders inside `scrubDecoderPixelBudget` before `incoming` decodes. The
@@ -117,7 +124,8 @@ extension AetherEngine {
         guard let carried = source.carriedOffset else { return nil }
         guard let extractor = scrubExtractor(key: source.segmentIndex, identity: source.identity, make: {
             source.makeReader().map {
-                FrameExtractor(residentReader: $0, formatHint: "mp4", identity: source.identity)
+                FrameExtractor(residentReader: $0, formatHint: "mp4", identity: source.identity,
+                               toneMapper: scrubToneMapper)
             }
         }) else { return nil }
         let rawTarget = live ? output : sourceTarget - carried
@@ -151,7 +159,7 @@ extension AetherEngine {
         guard let rung, gen == loadGeneration, !Task.isCancelled, !isCancelled() else { return nil }
         guard let extractor = scrubExtractor(key: Self.ladderStillKey(segmentIndex: rung.segmentIndex), make: {
             FrameExtractor(residentReader: rung.makeReader(), formatHint: "mp4",
-                           identity: "ladder:\(rung.segmentIndex)")
+                           identity: "ladder:\(rung.segmentIndex)", toneMapper: scrubToneMapper)
         }) else { return nil }
         guard let frame = await decodeScrubStill(
             on: extractor, generation: gen, stillWanted: { !Task.isCancelled && !isCancelled() }, {
@@ -290,7 +298,9 @@ extension AetherEngine {
     /// is what the cache exists to avoid. False for a Dolby Vision Profile 5 / 10.0 file without the
     /// `DolbyVisionStillReshaping` trait, which `FrameDecodeContext` refuses every still of.
     var softwareStillsFromLocalFile: Bool {
-        guard let softwareHost, !isLive, !isCustomSource, loadedURL?.isFileURL == true,
+        // A local DASH manifest is no local media: its stills come from the packet cache (AE#1181).
+        guard let softwareHost, !isLive, !isCustomSource, let url = loadedURL, url.isFileURL,
+              !Demuxer.isLocalDASHManifest(url),
               softwareHost.videoYieldsStills else { return false }
         return !softwareHost.servesPacketCacheStills
     }

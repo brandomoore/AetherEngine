@@ -180,25 +180,38 @@ public actor FrameExtractor: StillSource {
     /// AE#792: an extractor over the session's own source, whose requests follow
     /// `updateRequestHeaders(_:)` like the session's other readers.
     init(url: URL, requestHeaderStore: RequestHeaderStore, selectTitleID: Int?,
-         yieldWhile: (@Sendable () -> Bool)?) {
+         decryption: ClearKeyDecryption?, yieldWhile: (@Sendable () -> Bool)?) {
         self.init(context: FrameDecodeContext(url: url, httpHeaders: requestHeaderStore.current,
                                               selectTitleID: selectTitleID,
-                                              requestHeaderStore: requestHeaderStore),
+                                              requestHeaderStore: requestHeaderStore,
+                                              decryption: decryption),
+                  yieldWhile: yieldWhile)
+    }
+
+    /// An extractor over a clone of the session's own custom reader, with the session's keys (AE#1180).
+    init(reader: IOReader, formatHint: String?, selectTitleID: Int?, decryption: ClearKeyDecryption?,
+         yieldWhile: (@Sendable () -> Bool)?) {
+        self.init(context: FrameDecodeContext(reader: reader, formatHint: formatHint,
+                                              selectTitleID: selectTitleID, decryption: decryption),
                   yieldWhile: yieldWhile)
     }
 
     /// Construct over a custom `IOReader` source (a clone with its own cursor).
-    /// The extractor owns the reader and closes it on teardown.
+    /// The extractor owns the reader and closes it on teardown. `selectTitleID` picks the disc title
+    /// when the reader is a disc (a `DiscDirectoryReader` or an ISO); nil is the main title, and it is
+    /// inert for any other source (AE#1170).
     public init(reader: IOReader, formatHint: String? = nil,
+                selectTitleID: Int? = nil,
                 yieldWhile: (@Sendable () -> Bool)? = nil) {
-        self.init(context: FrameDecodeContext(reader: reader, formatHint: formatHint),
+        self.init(context: FrameDecodeContext(reader: reader, formatHint: formatHint,
+                                              selectTitleID: selectTitleID),
                   yieldWhile: yieldWhile)
     }
 
     init(residentReader: IOReader, formatHint: String, identity: String,
-         residentBudget: Duration = .milliseconds(750)) {
+         residentBudget: Duration = .milliseconds(750), toneMapper: HDRToneMapper? = nil) {
         self.init(context: FrameDecodeContext(reader: residentReader, formatHint: formatHint,
-                                              residentBudget: residentBudget),
+                                              residentBudget: residentBudget, toneMapper: toneMapper),
                   yieldWhile: nil, residentIdentity: identity, idleInterval: Self.residentIdleInterval)
     }
 
@@ -456,6 +469,13 @@ public actor FrameExtractor: StillSource {
     /// suite's time limit on a fixed ten-second sleep.
     func setIdleIntervalForTesting(_ interval: Duration) {
         idleInterval = interval
+    }
+
+    /// Tests that park a read on an I/O gate widen the still read deadline: a runner that stalls
+    /// past 8 s between parking and releasing it otherwise fails the read, not the logic under test.
+    func setReadDeadlineForTesting(_ seconds: TimeInterval) async {
+        let context = self.context
+        await runOnQueue { context.readDeadlineSeconds = seconds }
     }
 
     /// Restart the idle countdown (called after every request). After `idleInterval`

@@ -268,6 +268,16 @@ final class HardwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
     /// VideoToolbox grants `imageBufferModifiable`.
     var allowsInPlaceOutputMetadata: Bool = false
 
+    /// Off for a decoder whose frames are only read as pixels and never shown, like the FEL fold's
+    /// lookahead (AE#1209). Nobody reads the colour, aspect and HDR10 attachments there, and a frame that
+    /// lacks one would otherwise be copied into a pool of its own (a 4K P010 pool is about 315 MB). Such
+    /// a decoder also skips the in-band HDR10 scan, whose find rebuilds the session, and the HDR10+ scan.
+    /// Set before `open`.
+    var appliesOutputMetadata = true
+    /// Off for a decoder that is opened again and again (the FEL lookahead opens one per fit), so its
+    /// open lines are written once by the owner rather than every second.
+    var logsOpen = true
+
     func outputIsModifiable(_ infoFlags: VTDecodeInfoFlags) -> Bool {
         allowsInPlaceOutputMetadata || infoFlags.contains(.imageBufferModifiable)
     }
@@ -449,7 +459,7 @@ final class HardwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
             width: width,
             height: height
         )
-        if let sar = initialPAR {
+        if let sar = initialPAR, logsOpen {
             EngineLog.emit(
                 "[HWDecoder] SAR \(sar.num):\(sar.den) on \(width)x\(height) "
                 + "(bitstream=\(codecpar.pointee.sample_aspect_ratio.num):"
@@ -545,7 +555,7 @@ final class HardwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         streamColor = ColorDescription(codecpar: codecpar)
         streamCodecID = codecpar.pointee.codec_id
         streamProfile = codecpar.pointee.profile
-        scansHDR10Plus = codecpar.pointee.color_trc == AVCOL_TRC_SMPTE2084
+        scansHDR10Plus = appliesOutputMetadata && codecpar.pointee.color_trc == AVCOL_TRC_SMPTE2084
         hdr10PlusFraming = .lengthPrefixed(size: NALUnitChain.lengthPrefixSize(
             codecID: streamCodecID, extradata: codecpar.pointee.extradata,
             extradataSize: Int(codecpar.pointee.extradata_size)) ?? 4)
@@ -587,6 +597,7 @@ final class HardwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         }
 
         attachesAV1DolbyVisionRPU = Self.decodesAV1DolbyVision(stream: stream)
+        guard logsOpen else { return }
         EngineLog.emit(
             "[HardwareVideoDecoder] opened \(codecName) \(width)x\(height) "
             + (convertsAnnexBToAVCC ? "(Annex-B->AVCC\(awaitingInitialH264ParameterSets ? ", awaiting SPS/PPS" : "")) " : "")
@@ -1197,6 +1208,7 @@ final class HardwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         // the RPU it extracted; letting VideoToolbox propagate HDR display metadata as well would put a
         // second, possibly different, attachment on the base-layer buffer a bypassed frame goes out as.
 
+        guard logsOpen else { return }
         EngineLog.emit(
             "[HardwareVideoDecoder] opened secondary HEVC \(width)x\(height) 10-bit from parameter sets",
             category: .swPlayback
@@ -1598,11 +1610,14 @@ final class HardwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
             // and VP9 has no in-band HDR10 metadata.
             let scansInBand = codecpar.pointee.codec_id == AV_CODEC_ID_HEVC
                 || codecpar.pointee.codec_id == AV_CODEC_ID_AV1
-            keyFrames = values.isComplete || !scansInBand ? 0 : HDR10StaticMetadataSEI.keyFramesToScan
-            EngineLog.emit("[HardwareVideoDecoder] HDR10 static metadata: \(source) "
-                           + Self.describe(values)
-                           + (keyFrames > 0 ? ", scanning the first \(keyFrames) key frames" : ""),
-                           category: .swPlayback)
+            keyFrames = values.isComplete || !scansInBand || !appliesOutputMetadata
+                ? 0 : HDR10StaticMetadataSEI.keyFramesToScan
+            if logsOpen {
+                EngineLog.emit("[HardwareVideoDecoder] HDR10 static metadata: \(source) "
+                               + Self.describe(values)
+                               + (keyFrames > 0 ? ", scanning the first \(keyFrames) key frames" : ""),
+                               category: .swPlayback)
+            }
         }
         setStaticHDR10(values, keyFramesToScan: keyFrames)
     }
@@ -1745,15 +1760,18 @@ final class HardwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
 
         // A VT output may remain a reference frame after delivery. Only change its metadata
         // in place when the decoder explicitly grants permission; otherwise use an owned copy.
-        let metadata = currentOutputMetadata()
-        var outputBuffer = outputMetadataNormalizer.applyingOutputMetadata(
-            to: imageBuffer,
-            isModifiable: outputIsModifiable(infoFlags),
-            colorPrimaries: metadata.colorPrimaries,
-            transferFunction: metadata.colorTransfer,
-            yCbCrMatrix: metadata.colorMatrix,
-            pixelAspectRatio: metadata.pixelAspectRatio,
-            hdr10: currentStaticHDR10())
+        var outputBuffer = imageBuffer
+        if appliesOutputMetadata {
+            let metadata = currentOutputMetadata()
+            outputBuffer = outputMetadataNormalizer.applyingOutputMetadata(
+                to: imageBuffer,
+                isModifiable: outputIsModifiable(infoFlags),
+                colorPrimaries: metadata.colorPrimaries,
+                transferFunction: metadata.colorTransfer,
+                yCbCrMatrix: metadata.colorMatrix,
+                pixelAspectRatio: metadata.pixelAspectRatio,
+                hdr10: currentStaticHDR10())
+        }
         if attachesAV1DolbyVisionRPU {
             // On VideoToolbox's own output buffer the attachment is set but never reaches the panel: viewed
             // on the built-in XDR display, switching the RPU off and on changed nothing, and neither did the
