@@ -9,6 +9,25 @@ struct DiscRecognition: Sendable {
     let titles: [DiscTitle]
     let selectedTitleIndex: Int
     let extents: [(offset: Int64, length: Int64)]
+    /// Per-clip presentation-offset spans for the selected multi-clip Blu-ray title; empty otherwise.
+    /// Cached so a re-open (subtitle side demuxer, reload) rebuilds the same normalized timeline (AE#105).
+    let clipTimeline: [ClipSpan]
+    /// The selected title's EP-map seek table, cached with it so a re-open seeks the same way.
+    let seekTable: DiscSeekTable?
+    /// The selected DVD title's time map, cached so a re-open seeks the same way.
+    let dvdTimeMap: DVDTimeMap?
+
+    init(formatHint: String, titles: [DiscTitle], selectedTitleIndex: Int,
+         extents: [(offset: Int64, length: Int64)], clipTimeline: [ClipSpan] = [],
+         seekTable: DiscSeekTable? = nil, dvdTimeMap: DVDTimeMap? = nil) {
+        self.seekTable = seekTable
+        self.dvdTimeMap = dvdTimeMap
+        self.formatHint = formatHint
+        self.titles = titles
+        self.selectedTitleIndex = selectedTitleIndex
+        self.extents = extents
+        self.clipTimeline = clipTimeline
+    }
 }
 
 /// Memoizes `DiscReader.wrap` per source identity + selected title.
@@ -40,6 +59,14 @@ enum DiscRecognitionCache {
         if let i = order.firstIndex(of: ck) { order.remove(at: i) }
         order.append(ck)
         return hit
+    }
+
+    /// The title list of any recognition cached for `key`, whichever title it opened. Every entry of one
+    /// source lists the same titles, so a pick by playlist name can find its id here (AE#1171).
+    static func titles(key: String) -> [DiscTitle]? {
+        let prefix = "\(key)#"
+        lock.lock(); defer { lock.unlock() }
+        return order.last(where: { $0.hasPrefix(prefix) }).flatMap { entries[$0]?.titles }
     }
 
     static func store(key: String, selectTitleID: Int?, _ recognition: DiscRecognition) {

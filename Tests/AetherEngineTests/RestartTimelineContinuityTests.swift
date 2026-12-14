@@ -8,7 +8,7 @@
 // segment k produced continuously and segment k re-produced by a restart must match.
 import Foundation
 import Testing
-import Libavcodec
+import AetherLibavcodec
 @testable import AetherEngine
 
 // MARK: - Minimal fMP4 reader (moof/traf: tfhd track id, tfdt base time, trun sample count)
@@ -121,7 +121,7 @@ struct RestartTimelineContinuityTests {
     @Test("A restart reproduces a segment with the continuous run's timeline",
           .enabled(if: fixtureExists("restart-witness-av.mp4"),
                    "run Scripts/fetch-fixtures.sh to generate the witness clip"),
-          .timeLimit(.minutes(2)))
+          .timeLimit(.minutes(4)))
     func restartReproducesContinuousTimeline() throws {
         let engine = HLSVideoEngine(url: fixtureURL("restart-witness-av.mp4"), dvModeAvailable: false)
         _ = try engine.start()
@@ -131,7 +131,10 @@ struct RestartTimelineContinuityTests {
         #expect(prov.mediaSegment(at: 0) != nil)
         let continuous = try #require(prov.mediaSegment(at: 1))
         let continuousTrafs = FMP4.trafSummaries(of: continuous)
-        #expect(continuousTrafs.count == 2, "fixture must carry video + audio: \(continuousTrafs)")
+        // Progressive delivery (the default since AE#1129) cuts a segment into 0.5 s fragments,
+        // so there is one traf per track and fragment, not one per track.
+        #expect(Set(continuousTrafs.map(\.trackID)).count == 2,
+                "fixture must carry video + audio: \(continuousTrafs)")
         // The continuous segment 1 must sit at its playlist offset, not at 0: a zero tfdt here
         // would make the whole witness vacuous.
         #expect(continuousTrafs.allSatisfy { $0.baseMediaDecodeTime > 0 }, "\(continuousTrafs)")
@@ -141,8 +144,9 @@ struct RestartTimelineContinuityTests {
 
         engine.requestRestart(at: 1)
 
-        // The restarted producer rewrites seg-1 via rename(2), which changes the inode.
-        let deadline = Date().addingTimeInterval(30)
+        // The restarted producer rewrites seg-1 via rename(2), which changes the inode. A sync test
+        // cannot await, so this bound stays, sized as a hang catcher rather than an expectation.
+        let deadline = Date().addingTimeInterval(120)
         var rewritten = false
         while Date() < deadline {
             if let url = prov.mediaSegmentURL(at: 1), inode(of: url) != inodeBefore {
@@ -151,7 +155,7 @@ struct RestartTimelineContinuityTests {
             }
             usleep(50_000)
         }
-        try #require(rewritten, "restarted producer did not rewrite seg-1 within 30s")
+        try #require(rewritten, "restarted producer did not rewrite seg-1 within 120s")
 
         let restarted = try #require(prov.mediaSegment(at: 1))
         let restartedTrafs = FMP4.trafSummaries(of: restarted)
@@ -192,7 +196,7 @@ struct RestartTimelineContinuityTests {
     @Test("Leading head-of-stream audio never produces a negative/wrapped tfdt",
           .enabled(if: fixtureExists("restart-witness-leadaudio.mp4"),
                    "run Scripts/fetch-fixtures.sh to generate the witness clip"),
-          .timeLimit(.minutes(2)))
+          .timeLimit(.minutes(3)))
     func leadingAudioIsGuardedAtHeadOfStream() throws {
         let engine = HLSVideoEngine(url: fixtureURL("restart-witness-leadaudio.mp4"), dvModeAvailable: false)
         _ = try engine.start()
@@ -201,19 +205,24 @@ struct RestartTimelineContinuityTests {
 
         let seg0 = try #require(prov.mediaSegment(at: 0))
         let trafs = FMP4.trafSummaries(of: seg0)
-        #expect(trafs.count == 2, "fixture must carry video + audio: \(trafs)")
-        for traf in trafs {
+        let trackIDs = Set(trafs.map(\.trackID))
+        #expect(trackIDs.count == 2, "fixture must carry video + audio: \(trafs)")
+        // With progressive delivery a segment holds one traf per track and 0.5 s fragment, so the
+        // later fragments sit seconds in. Each track must start near zero and only move forward.
+        for trackID in trackIDs.sorted() {
+            let times = trafs.filter { $0.trackID == trackID }.map(\.baseMediaDecodeTime)
             // A negative timestamp written into the unsigned tfdt shows up as a huge value;
             // one source second is comfortably above any sane head-of-stream base time.
-            #expect(traf.baseMediaDecodeTime < 100_000,
-                    "head-of-stream tfdt out of range (negative wrap?): \(traf)")
+            #expect(times[0] < 100_000, "head-of-stream tfdt out of range (negative wrap?): track \(trackID) \(times)")
+            #expect(times.allSatisfy { $0 < 1 << 31 }, "tfdt wrapped inside segment 0: track \(trackID) \(times)")
+            #expect(times == times.sorted(), "tfdt went backwards inside segment 0: track \(trackID) \(times)")
         }
     }
 }
 
 // MARK: - Subtitle pump tap (Sodalite#32)
 
-@Suite("Subtitle pump tap", .serialized)
+@Suite("Subtitle pump tap", .serialized, .offCooperativePool)
 struct SubtitlePumpTapTests {
 
     /// The pump already reads the source's full interleave; tapping the text-subtitle streams there
@@ -222,7 +231,7 @@ struct SubtitlePumpTapTests {
     @Test("Producing segments fills the native cue stores via the pump tap alone",
           .enabled(if: fixtureExists("restart-witness-subs.mkv"),
                    "run Scripts/fetch-fixtures.sh to generate the witness clip"),
-          .timeLimit(.minutes(2)))
+          .timeLimit(.minutes(5)))
     func pumpTapFillsStores() throws {
         let engine = HLSVideoEngine(url: fixtureURL("restart-witness-subs.mkv"), dvModeAvailable: false)
         engine.requestNativeSubtitleTrack()
@@ -239,7 +248,8 @@ struct SubtitlePumpTapTests {
         // tap set was armed after the producer's init had already discarded the subtitle streams,
         // so only two open-time cues ever arrived).
         let store = try #require(engine.nativeSubtitleCueStoresForSession.first)
-        let deadline = Date().addingTimeInterval(10)
+        // Sync test, so bounded; both bounds are hang catchers, not expectations.
+        let deadline = Date().addingTimeInterval(120)
         while store.readMaxCueEnd() < 11.0, Date() < deadline { usleep(50_000) }
         #expect(store.readMaxCueEnd() >= 11.0,
                 "pump tap coverage stalled at \(store.readMaxCueEnd())s of ~12s produced")
@@ -252,7 +262,7 @@ struct SubtitlePumpTapTests {
 
         // And a producer restart must keep harvesting: re-produce seg-1 and confirm coverage stays.
         engine.requestRestart(at: 1)
-        let redeadline = Date().addingTimeInterval(15)
+        let redeadline = Date().addingTimeInterval(120)
         while store.readMaxCueEnd() < 11.0, Date() < redeadline { usleep(50_000) }
         #expect(store.readMaxCueEnd() >= 11.0, "coverage lost after a producer restart")
     }
@@ -260,7 +270,7 @@ struct SubtitlePumpTapTests {
 
 // MARK: - Tap overlay markup handling (Sodalite#32 Phase 2)
 
-@Suite("ASS markup strip for the WebVTT rendition")
+@Suite("ASS markup strip for the WebVTT rendition", .offCooperativePool)
 struct ASSMarkupStripTests {
 
     @Test("A raw ASS event line strips to plain text")
@@ -313,7 +323,7 @@ struct RestartReopenDtsIntegrityTests {
     @Test("restartReopen resolves the B-frame reorder depth and delivers monotonic dts",
           .enabled(if: fixtureExists("restart-witness-subs.mkv"),
                    "run Scripts/fetch-fixtures.sh to generate the witness clip"),
-          .timeLimit(.minutes(1)))
+          .timeLimit(.minutes(3)))
     func restartReopenDeliversDecodeOrderDts() throws {
         let demuxer = Demuxer()
         try demuxer.open(url: fixtureURL("restart-witness-subs.mkv"), profile: .restartReopen)

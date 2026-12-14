@@ -15,9 +15,10 @@
   <a href="https://github.com/superuser404notfound/AetherEngine/actions/workflows/ci.yml"><img src="https://github.com/superuser404notfound/AetherEngine/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://swiftpackageindex.com/superuser404notfound/AetherEngine"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fswiftpackageindex.com%2Fapi%2Fpackages%2Fsuperuser404notfound%2FAetherEngine%2Fbadge%3Ftype%3Dswift-versions"></a>
   <a href="https://swiftpackageindex.com/superuser404notfound/AetherEngine"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fswiftpackageindex.com%2Fapi%2Fpackages%2Fsuperuser404notfound%2FAetherEngine%2Fbadge%3Ftype%3Dplatforms"></a>
-  <img src="https://img.shields.io/badge/Swift-6.0%2B-F05138?logo=swift&logoColor=white">
+  <img src="https://img.shields.io/badge/Swift-6.4%2B-F05138?logo=swift&logoColor=white">
   <img src="https://img.shields.io/badge/license-LGPL--3.0%20%2B%20App%20Store%20Exception-lightgrey">
   <a href="https://aetherengine.superuser404.de"><img src="https://img.shields.io/badge/docs-aetherengine.superuser404.de-4a6eff"></a>
+  <a href="https://discord.gg/P7NvpzNqnG"><img src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white"></a>
   <a href="https://ko-fi.com/superuser404"><img src="https://img.shields.io/badge/Ko--fi-Support-FF5E5B?logo=kofi&logoColor=white"></a>
 </p>
 
@@ -25,302 +26,162 @@
 
 ## What it is
 
-A player engine that gets the hard parts right (HDR, Dolby Vision, Dolby Atmos, container coverage, codec coverage) and exposes a single `AetherPlayerView` (UIKit / AppKit) or `AetherPlayerSurface` (SwiftUI) plus a handful of `async` methods. No `AVPlayerViewController`. No opinionated controls. No analytics. Bind the view, call `play()`, read the published properties for state.
+AetherEngine is a video and audio player engine for iOS, tvOS, macOS and visionOS. It plays almost any file or stream and keeps Apple's own HDR, Dolby Vision and Dolby Atmos handling intact.
 
-The view is polymorphic: under the hood the engine swaps the hosted CALayer (`AVPlayerLayer` for the native AVPlayer path, `AVSampleBufferDisplayLayer` for the SW dav1d fallback path) per session without the host having to know.
+- **FFmpeg** opens the file. **VideoToolbox** decodes in hardware. **AVPlayer** presents the picture and passes Dolby Atmos through.
+- Formats Apple cannot decode go to the engine's own software decoder (dav1d, libavcodec).
+- You get one view and a few `async` methods. You build the controls.
 
-You provide the transport bar. You provide the dropdowns. You provide the pretty.
+## Highlights
 
-## What it handles
-
-A scannable summary; the depth for each row lives in **[docs/formats.md](docs/formats.md)**.
-
-| Area | Summary |
-| --- | --- |
-| Containers | MKV, MP4, WebM, MPEG-TS, AVI, OGG, FLV |
-| Disc | DVD-Video and Blu-ray ISO (decrypted): selectable titles and chapters, demuxed through the normal path |
-| Video (HW) | H.264, HEVC, HEVC Main10 via VideoToolbox; AV1 where HW AV1 exists |
-| Video (SW) | AV1 (dav1d) without HW, VP9 / VP8, MPEG-4 Part 2 / MPEG-2 / VC-1; bwdif deinterlace |
-| HDR | HDR10, HDR10+ (per-frame ST 2094-40), Dolby Vision (P5, P7 as single-layer 8.1, P8.1, P8.4, AV1 P10.x), HLG |
-| Audio | AAC, AC3, EAC3, FLAC, ALAC stream-copy lossless; TrueHD / DTS / DTS-HD MA / MP3 / Opus bridge to EAC3 5.1 (default) or lossless FLAC |
-| Dolby Atmos | EAC3+JOC stream-copied on every route (HDMI MAT 2.0, AirPods spatial, BT downmix) |
-| Surround | 5.1 / 7.1 with correct `AudioChannelLayout` |
-| Audio-only | `LoadOptions.audioOnly`: lean pipeline, no video machinery, system Now-Playing on tvOS / iOS |
-| Background audio | Audio keeps playing when the app backgrounds on iOS: native AVPlayer stays alive, the software path drops video and keeps decoding audio (`backgroundPlaybackEnabled` / `pictureInPictureActive`); tvOS tears down (wedge-safe) |
-| Subtitles | Text (SRT / ASS / SSA / VTT / mov_text) inline, bitmap (PGS / DVB / DVD) as `CGImage`, in-band CEA-608 closed captions (`eia_608` demuxable track, field-1), external files as first-class tracks (registered, listed, selected like embedded streams), opt-in raw ASS markup + fonts; embedded-text cues harvested from the producer's own read (instant enable, no side-channel bandwidth); opt-in native WebVTT renditions (one per text track incl. load-declared external files, language-tagged) so subtitles survive PiP / AirPlay / external display (`LoadOptions.prepareNativeSubtitles`) |
-| Frames | Off-playback `FrameExtractor`: `thumbnail` (scrub preview) + `snapshot` (frame-accurate) |
-| Metadata | `MediaMetadata` (title / artist / album / albumArtist + cover) parsed on load |
-| Seek | VOD seeks into watched content are restart-free cache hits (byte-budgeted retention, 2 GiB cap); short forward scrubs ride the cached window; only never-produced targets restart the producer |
-| Streaming | One long-lived forward-streaming connection, reconnect-on-drop; CDN-stutter resilient; optional caller-bounded open-time probe budget (`LoadOptions.probesize` / `maxAnalyzeDuration`) to cut first-frame latency on sparse remote remuxes |
-| Live / DVR | Unbounded live + optional timeshift; direct HLS ingest with AES-128 clear-key and SSAI ad-pod handling |
-| Custom input | Play any byte source via the `IOReader` protocol (`load(source:)`) |
-| Network | SMB2/3 shares via the optional `AetherEngineSMB` product (NTLMv2 / guest, read-only) |
-
-## How it compares
-
-On Apple platforms the real choice is between AVPlayer, with deep OS integration but only the formats Apple ships, and a VLC- or mpv-derived engine, which plays almost anything but renders its own frames and bypasses the system's Dolby Vision, Atmos, and HDR handling. AetherEngine is built to give you both: FFmpeg's format breadth layered on top of VideoToolbox and AVPlayer, so Dolby Vision, Atmos, and Match Content keep working. KSPlayer is the closest analog, it reaches the same outcome through the same AVPlayer route, but it ships as a full player with its own UI and gates MKV, Dolby Vision, and Atmos behind a paid LGPL tier (the free build is GPL); AetherEngine is an embeddable engine you drive from your own SwiftUI, with that codec and HDR breadth in the open-source core.
-
-| | AetherEngine | KSPlayer | AVPlayer | VLCKit | libmpv |
-| --- | --- | --- | --- | --- | --- |
-| **Approach** | Embeddable engine, Apple-only | Full player with bundled UI, FFmpeg + AVPlayer, Apple-only | Apple's built-in player | libVLC wrapped for Apple | libmpv, cross-platform |
-| **Container & codec breadth** | Wide, FFmpeg demux | Wide, FFmpeg demux | Narrow, Apple's set | Wide | Wide |
-| **Hardware decode** | VideoToolbox, dav1d SW fallback | VideoToolbox, FFmpeg SW fallback | VideoToolbox | VideoToolbox plus software | VideoToolbox plus software |
-| **Dolby Vision** | P5, P7 as 8.1, P8.1, P8.4, AV1 P10.x, real display switch | P5, P8 via AVPlayer, paid LGPL tier | P5 and P8.1 only | Tone-maps, no DV display | Tone-maps, no DV display |
-| **Dolby Atmos** | EAC3+JOC stream-copied (HDMI MAT, spatial) | EAC3+JOC via AVPlayer, paid LGPL tier | EAC3+JOC passthrough | Decodes to PCM, no object passthrough | No Atmos passthrough on Apple |
-| **HDR on tvOS** | Native Match Content switch | Native Match Content on AVPlayer path, else Metal tone-map | Native Match Content | Software tone-mapping | Software tone-mapping |
-| **Rendering & UI** | OS-native, you ship SwiftUI | Own Metal renderer, bundled controls | OS-native, you ship UI | Own renderer, bundled controls | Own renderer, bundled OSC |
-| **Apple TV / App Store** | Yes, LGPL plus store exception | Free tier GPL, DV / Atmos / MKV need paid LGPL | Yes | Yes, LGPL | Not practical, GPL, no tvOS |
-
-The engine leans on the platform where the platform is best (hardware decode, Dolby Vision display, Atmos passthrough) and only falls back to its own software path (dav1d, libavcodec) for the formats VideoToolbox cannot handle.
+- **Plays nearly everything:** MKV, MP4, WebM, MPEG-TS, AVI, WMV, DVD and Blu-ray ISOs and folders, on-demand MPEG-DASH, and every codec FFmpeg knows. [Full list](docs/features.md)
+- **HDR done right:** HDR10, HDR10+, HLG, and Dolby Vision Profiles 5, 7, 8, 20 (3D) and AV1 Profile 10. On Apple TV the TV really switches into the matching HDR mode.
+- **Dolby Atmos:** E-AC-3 Atmos is passed through untouched, to HDMI receivers and to AirPods with spatial audio.
+- **Lossless height channels from TrueHD and DTS:X** (the overhead speakers of a Blu-ray Atmos or DTS:X mix), as an optional component.
+- **Audio shaping:** dialogue lift, night mode and a loudness target for quiet films, all opt-in.
+- **Upscaling:** low-resolution SDR video scaled up to the display, with a line-art scaler for animation, and Lanczos-3 (or libplacebo's EWA Lanczos) for 1080p, opt-in.
+- **Tone mapping:** HDR10 titles brighter than the display mapped down to its peak by the engine instead of the TV, opt-in.
+- **Subtitles of every kind:** text, ASS, PGS, DVB, DVD, teletext, closed captions, external files, and subtitles that survive Picture in Picture and AirPlay.
+- **Live TV:** the engine reads live HLS itself, with DVR timeshift (pause and rewind live TV), recording over the same connection, and recovery when a channel breaks.
+- **Any source:** URLs, your own byte reader (`IOReader`), and SMB shares.
+- **No UI, no analytics, no surprises.** Nothing leaves the device.
 
 ## Quick start
+
+Add the package:
+
+```swift
+.package(url: "https://github.com/superuser404notfound/AetherEngine", from: "7.82.0")
+```
+
+Play a video:
 
 ```swift
 import AetherEngine
 import SwiftUI
 
-let player = try AetherEngine()
+struct PlayerView: View {
+    // Create the engine once with `try AetherEngine()` and keep it for the app's lifetime.
+    let engine: AetherEngine
+    let url: URL
 
-// SwiftUI: drop AetherPlayerSurface anywhere in the view tree
-var body: some View { AetherPlayerSurface(engine: player) }
-
-// UIKit / AppKit: bind an AetherPlayerView directly
-let surface = AetherPlayerView()
-player.bind(view: surface)
-
-try await player.load(url: videoURL)                            // or with a resume position
-try await player.load(url: videoURL, startPosition: 347.5)
-try await player.load(url: videoURL, options: .init(
-    httpHeaders: headers,              // attached to every demux + segment fetch
-    matchContentEnabled: matchContent  // tvOS Match Content master toggle
-))
-try await player.reloadAtCurrentPosition()                      // background reopen, preserves options
-try await player.load(url: trackURL, options: .init(audioOnly: true))   // lean audio path
-
-// Transport
-player.play()
-player.pause()
-player.togglePlayPause()
-player.setRate(1.5)                    // clamped to player.maxSupportedRate (2x video, 3x audio-only)
-await player.seek(to: 120)
-player.stop()
-
-// State (Combine @Published)
-player.$state          // .idle, .loading, .playing, .paused, .seeking, .ended, .error
-                       // .ended = played to completion (any backend); .idle = pre-load / stopped
-player.$duration
-player.$videoFormat    // .sdr, .hdr10, .hdr10Plus, .dolbyVision, .hlg
-player.$isSeeking      // true until a seek physically lands (programmatic + native scrubs)
-player.$seekTarget     // in-flight seek destination (source-PTS), nil otherwise
-player.$playbackPhase  // unified: .idle/.loading/.playing/.paused/.seeking/.rebuffering/
-                       // .stalled(reconnecting:)/.ended/.error. One source of truth for a status
-                       // spinner; derived from state + isBuffering + isSeeking + source reconnect.
-                       // Prefer this over stitching the raw signals or matching EngineLog text.
-player.$currentAVPlayer // active AVPlayer, re-emitted on every reload (MPNowPlayingSession)
-
-// Time lives on player.clock, a SEPARATE ObservableObject, so the ~10 Hz
-// ticks never fire objectWillChange on the engine (track lists / state views
-// don't re-render per tick; native tvOS Menu dropdowns stay stable).
-player.clock.$currentTime      // ~10 Hz playback clock (transport / scrub / resume)
-player.clock.$sourceTime       // source PTS of the displayed frame (render subtitles against this)
-player.clock.$bufferedPosition // source-axis position buffered ahead; draw a buffer bar as bufferedPosition / duration
-
-// Tracks
-player.audioTracks                             // [TrackInfo]
-player.selectAudioTrack(index: trackID)
-player.subtitleTracks                          // [TrackInfo], text + bitmap + external, one list
-player.selectSubtitleTrack(index: streamID)
-player.clearSubtitle()
-player.$subtitleCues                           // [SubtitleCue]: .text(String) or .image(SubtitleImage)
-
-// External subtitle files are first-class tracks (#88): they appear in subtitleTracks
-// (isExternal == true, synthetic id) and select through the same call as embedded streams.
-let track = player.addExternalSubtitleTrack(
-    ExternalSubtitleTrack(url: srtURL, name: "English", language: "en"))
-player.selectSubtitleTrack(index: track.id)
-// Declared at load instead, external tracks also join the native WebVTT renditions (PiP):
-// LoadOptions(prepareNativeSubtitles: true, externalSubtitles: [ExternalSubtitleTrack(url: srtURL, language: "en")])
-
-// Native WebVTT subtitle renditions (subtitles in PiP / AirPlay / external display; opt-in
-// via LoadOptions.prepareNativeSubtitles, details in docs/formats.md)
-player.$nativeSubtitleTracks                   // [NativeSubtitleTrack]: ordinal, language, displayName
-player.setNativeSubtitleSelected(track: 2)     // engage a rendition (e.g. on PiP entry); nil deselects
-
-// Second simultaneous subtitle track (bilingual / language learning)
-player.selectSecondarySubtitleTrack(index: streamID)
-player.selectSecondarySidecarSubtitle(url: srt2URL)
-player.clearSecondarySubtitle()
-player.$secondarySubtitleCues                  // [SubtitleCue] for the secondary track
-player.$isSecondarySubtitleActive             // Bool
-
-// Disc titles + chapters (DVD-Video / Blu-ray ISO; empty for non-disc sources)
-player.$discTitles                             // [TitleInfo]: id, name, durationSeconds, chapterCount (longest first, id 0 is the main feature)
-player.$selectedDiscTitle                      // TitleInfo?
-player.selectTitle(id: titleID)                // switch title (rebuilds from the new title's head)
-player.$discChapters                           // [ChapterInfo] for the selected title
-player.selectChapter(id: chapterID)            // seek to a chapter
-
-// Info panel / Now Playing (iOS / tvOS)
-player.setExternalMetadata([ AVMetadataItem(/* title, artwork, etc. */) ])
-```
-
-Subtitle cues land in raw source PTS; render the overlay against `player.sourceTime` (see [docs/formats.md › Subtitles](docs/formats.md#subtitles)). The 1 Hz diagnostics snapshot lives on `player.diagnostics.liveTelemetry`, off-the-engine for the same render-stability reason. Frame extraction, authored-ASS styling, and the full published surface are documented in [docs/formats.md](docs/formats.md).
-
-Install via Swift Package Manager:
-
-```swift
-.package(url: "https://github.com/superuser404notfound/AetherEngine", from: "4.10.0")
-```
-
-Two complementary samples ship in `Examples/`:
-
-- [`MinimalPlayer/`](Examples/MinimalPlayer/MinimalPlayerApp.swift) — 90-line SwiftUI drop-in. Copy the file into a new tvOS / iOS / macOS app, point at a URL, run.
-- [`DemoPlayerMac/`](Examples/DemoPlayerMac/README.md) — standalone macOS app for testers. Drop a file on the window, it plays. A notarized universal `.dmg` is attached to every [GitHub Release](https://github.com/superuser404notfound/AetherEngine/releases/latest).
-
-### Custom input source
-
-```swift
-final class MyArchiveReader: IOReader {
-    func read(_ buffer: UnsafeMutablePointer<UInt8>?, size: Int32) -> Int32 { /* ... */ }
-    func seek(offset: Int64, whence: Int32) -> Int64 { /* ... */ }  // AVSEEK_SIZE (65536) returns total size
-    func close() { /* ... */ }
-
-    // Optional (both have defaults). Override to unlock extra features:
-    func cancel() { /* unblock a blocked read at teardown, do NOT invalidate the reader */ }
-    func makeIndependentReader() -> IOReader? { /* a fresh cursor over the same source, or nil */ }
+    var body: some View {
+        AetherPlayerSurface(engine: engine)
+            .task {
+                do {
+                    try await engine.load(url: url)   // starts playing on its own
+                } catch {
+                    print("Load failed: \(error)")
+                }
+            }
+    }
 }
-
-let probe = try await engine.load(source: .custom(MyArchiveReader(), formatHint: "mp4"))
-// load() returns the probe metadata it gathered (discardable). A one-shot
-// AetherEngine.probe(source:) without starting playback works too.
 ```
 
-Seekable readers support audio-track switching and background reload; embedded subtitles and scrub-preview thumbnails additionally need `makeIndependentReader()` (a second cursor). Forward-only readers support plain playback + seeking (VOD on the software path; live sessions stay native). On the native path a custom reader's bytes are re-muxed to cleartext fMP4 on the loopback cache, fine for encrypted-at-rest archives, a cleartext exposure for content-protected sources. Full contract in [docs/formats.md](docs/formats.md).
+Read the state from the published properties (`engine.$state`, `engine.clock.$currentTime`, `engine.audioTracks`, `engine.$subtitleCues`, ...). The [host guide](docs/guide.md) walks through everything a real player needs, and [`Examples/MinimalPlayer`](Examples/MinimalPlayer/MinimalPlayerApp.swift) is a complete single-file player to copy.
 
-#### SMB shares (optional `AetherEngineSMB` product)
+**On tvOS**, read [tvOS host setup](docs/guide.md#tvos-host-setup) before you ship HDR content.
 
-Playing media off an SMB2/3 share is a ready-made `IOReader`, shipped as a separate product so the SMB dependency ([SMBClient](https://github.com/kishikawakatsumi/SMBClient), MIT — pure Swift, `NWConnection`-based) only enters consumers that opt in. Add the `AetherEngineSMB` product alongside `AetherEngine`; hosts that do not need SMB link only the core. The transport is pure Swift over Network.framework rather than libsmb2, which fails with `EPERM` on tvOS/iOS.
+## Documentation
 
-```swift
-import AetherEngineSMB
+Also available as a searchable site: **[aetherengine.superuser404.de](https://aetherengine.superuser404.de)**.
 
-let smb = try await SMBConnection.connect(
-    server: URL(string: "smb://nas.local")!, share: "media",
-    path: "Movies/film.mkv", user: "alice", password: "s3cret"
-)
-try await engine.load(source: .custom(SMBIOReader(source: smb), formatHint: "matroska"))
-```
+| Document | What is in it |
+| --- | --- |
+| [Installation](docs/installation.md) | Adding the package, requirements, optional components, FFmpeg next to other players, versioning |
+| [Host guide](docs/guide.md) | Building a player: loading, state, tracks, subtitles, live TV, tvOS setup, logging |
+| [Features](docs/features.md) | What the engine plays and does, area by area |
+| [API reference](docs/api.md) | Every public API, and the contracts your app has to answer |
+| [Formats](docs/formats.md) | Codecs, containers, HDR, audio, subtitles, discs, known limits, in depth |
+| [Architecture](docs/architecture.md) | How the playback pipelines fit together |
+| [Native path](docs/architecture-native.md) | The native (AVPlayer) path in depth |
+| [Software path](docs/architecture-software.md) | The software path in depth |
+| [Source map](docs/source-map.md) | Which source file does what |
+| [Measurements](docs/measurements.md) | Measurements and the evidence behind design decisions |
+| [Dolby Vision FEL](docs/dolby-vision-fel.md) | How Profile 7 FEL is played |
+| [aetherctl](docs/cli.md) | The command-line tool that runs the real engine on a Mac |
+| [How it compares](docs/comparison.md) | AetherEngine next to AVPlayer, KSPlayer, VLCKit and libmpv, with measurements |
+| [Licensing](docs/licensing.md) | What you need to do to ship the engine and its dependencies |
+| [Changelog](CHANGELOG.md) | Every release |
 
-Read-only, NTLMv2 / guest auth (no Kerberos). On tvOS the host must declare `NSLocalNetworkUsageDescription` + the local-network entitlement to reach a LAN share. See [`aetherctl smbtest`](docs/cli.md#smbtest) to validate a share from macOS.
+## Requirements
 
-### Live TV / DVR
+iOS 17.4, tvOS 17.4, macOS 14.4 and visionOS 1, built with Xcode 27 (Swift 6.4). Toolchains, CI and older OS versions: [Installation › Requirements](docs/installation.md#requirements).
 
-```swift
-// Live-only (seek() is a no-op), or live + timeshift:
-try await player.load(url: streamURL, options: LoadOptions(isLive: true))
-try await player.load(url: streamURL, options: LoadOptions(isLive: true, dvrWindowSeconds: 1800))
+## Optional components
 
-// Drive a scrubber from the live-edge fields (they tick, so they live on player.clock):
-player.clock.$seekableLiveRange   // ClosedRange<Double>?, session-relative; nil when DVR off
-player.clock.$behindLiveSeconds   // seconds behind the edge; 0 at the edge
-player.clock.$liveEdgeTime
-await player.seekToLiveEdge()
-await player.seek(to: player.liveEdgeTime - 300)   // 5 minutes back
+Five components are only built when you turn on their package trait (a build switch you set on the package dependency):
 
-// Ingest a live HLS upstream directly, no media server in the data path:
-try await player.load(
-    source: .custom(HLSLiveIngestReader(playlistURL: upstreamM3U8), formatHint: "mpegts"),
-    options: LoadOptions(isLive: true, dvrWindowSeconds: 600)
-)
-```
+- height channels from TrueHD (`TrueHDObjectAudio`) and DTS:X (`DTSXObjectAudio`)
+- the Dolby Vision FEL curve fold (`DolbyVisionFelCurves`) and the FEL dual-layer composer (`DualLayerDolbyVision`), two ways to play Profile 7 Blu-ray sources
+- Dolby Vision stills (`DolbyVisionStillReshaping`)
 
-Direct ingest covers MPEG-TS with demuxed-audio and packed-audio renditions, in-line AES-128 clear-key decryption, and SSAI ad-pod direct play (versioned init segments, audio re-anchoring, no-cut watchdog). Unsupported encryption / fMP4 playlists surface a typed `HLSIngestError` so the host can fall back. Details in [docs/formats.md › Live ingest](docs/formats.md#live-ingest-aes-128-ssai).
+They may need third-party patent licences. How to turn them on and which FEL option to choose: [Installation › Optional components](docs/installation.md#optional-components).
 
-For an upstream AVPlayer can play natively (a standard remote `master.m3u8`, e.g. a Jellyfin live channel), `LoadOptions.nativeRemoteHLS` skips the demuxer probe and the loopback server entirely and hands the URL straight to AVPlayer, which manages the live edge and reconnect itself. Pair it with `isLive: true`.
+## How it compares
+
+AetherEngine combines the strengths of both usual choices. AVPlayer has the best OS integration but plays only Apple's formats. VLCKit and libmpv play everything but bypass Apple's Dolby Vision, Atmos and HDR handling. Feature table and power, CPU and memory measurements: [How it compares](docs/comparison.md).
+
+## Stability and versioning
+
+AetherEngine follows [Semantic Versioning](https://semver.org). Every `public` declaration in `Sources/AetherEngine/` is part of the contract: a major version breaks it, a minor version adds to it, a patch fixes bugs. Details: [Installation › Stability and versioning](docs/installation.md#stability-and-versioning).
+
+## License
+
+[LGPL-3.0 with an App Store exception](LICENSE): you can ship the engine in App Store apps, and changes to the engine itself stay LGPL. FFmpeg and the other dependencies keep their own licences. What you need to do: [Licensing](docs/licensing.md).
+
+### Plozz fork
+
+This fork links AetherEngine dynamically; embed and sign `AetherEngine.framework`
+along with FFmpeg. See [fork linkage](docs/licensing.md#linkage-in-the-plozz-fork).
+Its additional contracts include selective P7 MEL conversion, authored source
+intervals, bounded source preparation and active-picture analysis in [API](docs/api.md).
+`softwareReadAheadStatus` reports cached memory/disk metadata, not playback-clock
+coverage; `nil` means no ready packet cache, not zero usage.
+
+The target includes `PrivacyInfo.xcprivacy`: app-container metadata (`C617.1`),
+host-opened media metadata (`3B52.1`), elapsed timing (`35F9.1`) and buffering
+capacity checks (`E174.1`). Hosts and dependencies must declare their own use;
+verify manifests in the final app/archive.
 
 ## Used by
 
 <!-- used-by:start -->
-- [Sodalite](https://github.com/superuser404notfound/Sodalite): native Jellyfin client for Apple TV.
-- [AetherPlayer](https://github.com/superuser404notfound/AetherPlayer): native macOS media player.
+- [Sodalite](https://github.com/superuser404notfound/Sodalite): native Jellyfin client for Apple TV, iPhone, iPad and Mac.
+- [AetherPlayer](https://github.com/superuser404notfound/AetherPlayer): native media player for Mac, iPhone and iPad.
+- [NowSeen](https://discord.com/invite/7AFh3Hy8p4): IPTV / Manifest app for tvOS.
+- [KSKPix](https://ksktech.dev/kskpix): KSKPix is a premium IPTV player for Live TV, Movies & Series.
+- [Syravo](https://syravo.app): Xtream Codes, Jellyfin and radio client for iPhone, iPad and Apple TV.
+- [KIPTV](https://kiptv.app): Premium, cross-platform IPTV Player.
+- [Silo](https://github.com/Silo-Server/silo-apple): native iOS, tvOS and macOS client for the Silo self-hosted media server.
+- [File Box](https://apps.apple.com/app/id6765818194): File Box is a simple and practical local file manager on iPhone and iPad.
+- [Moonfin](https://github.com/Moonfin-Client/Moonfin-Core): A multi-platform third party Jellyfin client.
+- [Snappier IPTV](https://apps.apple.com/gb/app/snappier-iptv/id1579702567): IPTV App for iOS/iPadOS and tvOS.
+- [stashy](https://stashy.shelf.am/): iOS/tvOS native player for stash.
+- [Gflix](https://gflixhub.app/): A flawless media app for your media.
+- [Melon Video](https://apps.apple.com/ca/app/melon-video/id6811750997): Video Player for Vision Pro.
+- [WUW IPTV Player](https://apps.apple.com/tr/app/wuw-iptv-player-smart-m3u-tv/id6759220800): Watch U Want (WUW), an IPTV player for iPhone, iPad, Mac, Apple TV and Apple Vision Pro.
+- [GiVo Stream](https://givostreamapp.com): media player for iPhone, iPad and Apple TV with bring-your-own playlists, live timeshift, DVR and VOD.
+- [LillyPlayer](https://lillyplayer.com): The all-in-one IPTV and media player for Apple TV, iPhone and iPad (live TV, EPG, replay, Jellyfin, Plex, SMB...).
+- [Plozz](https://plozz.app): Free forever open source native app for iPhone, iPad, and Apple TV. Supports Jellyfin, Plex, Emby, Silo, IPTV, SMB, WebDAV and more.
+- [Crivid IPTV Player](https://apps.apple.com/app/id6783083716): IPTV player for M3U and Xtream on Apple TV.
+- [HipTV](https://hiptv.app): A cross-platform, synchronized IPTV player.
+- [ZeoPlayer](https://apps.apple.com/app/id6792761598): Modern media player for iPhone, iPad, Mac, Apple TV and Apple Vision Pro with HDR, Dolby Vision, spatial audio and SMB support.
+- [Theamo](https://theamo.app): IPTV player and TV guide for iPhone, iPad and Apple TV.
+- [Lume](https://github.com/bilipp/Lume/): SwiftUI native open source IPTV and media player for iOS, tvOS and macOS.
+- [Prowlogue](https://prowlogue.app/): Native Apple TV client for the Jellyfin media server.
+- [BoraMin](https://github.com/jonpurdy/boramin): A native, minimal, iCloud-syncing SMB and HTTP(S) video player for tvOS, iPhone, and Mac.
+- [Arcfin](https://git.psmattas.com/ArcFin/ArcFin): A premium native Jellyfin media client for the Apple ecosystem.
+- [Dionysus Player](https://github.com/imbenjamin/dionysus-player): Slick Jellyfin client with offline download playback for iOS and optimised playback on tvOS.
+- [vioKoni](https://viokoni.com): player for your own Xtream Codes and M3U subscriptions on Apple TV, iPhone and iPad.
 <!-- used-by:end -->
 
-Shipping something on AetherEngine? [Submit it](https://github.com/superuser404notfound/AetherEngine/issues/new?template=used-by-submission.yml) to get listed.
-
-## Host setup on tvOS
-
-For HDR / Dolby Vision sources to play reliably on tvOS 26.5+, the engine must drive `AVDisplayManager.preferredDisplayCriteria` itself (synchronously, before the AVPlayerItem assignment). Apple Tech Talk 503 has prescribed this ordering since 2017, and tvOS 26.5 now enforces it synchronously at HLS variant validation: the validator rejects variants whose `VIDEO-RANGE` the panel can't currently host with `AVFoundationErrorDomain -11868`, before fetching the `EXT-X-MAP` init segment, producing `item.status = .failed` with zero `errorLog().events`. SDR variants are unaffected.
-
-AVKit-auto criteria (`appliesPreferredDisplayCriteriaAutomatically = true`) cannot satisfy this for HLS multivariant HDR sources, because AVKit reads criteria from `AVAsset.preferredDisplayCriteria`, which is synthesized from the chosen variant's format description, which only exists after `init.mp4` is parsed, which only happens after the variant passes the validator. Chicken-and-egg. Engine-driven sole-writer is the working pattern:
-
-```swift
-// In your AVPlayerViewController subclass
-playerVC.appliesPreferredDisplayCriteriaAutomatically = false
-
-// When loading
-try await engine.load(url: url, options: LoadOptions(
-    suppressDisplayCriteria: false,      // default; engine writes criteria
-    matchContentEnabled: matchContent,   // tvOS Match Content master toggle
-    panelIsInHDRMode: panelInHDRMode     // current EDR-headroom > 1.0
-))
-```
-
-`suppressDisplayCriteria` defaults to `false`, so the engine-driven path is the default: `apply()` runs synchronously inside `load(url:)`, `waitForSwitch` blocks until the panel reaches the target mode (or 5 s timeout), then `replaceCurrentItem` runs against an already-correct panel.
-
-> **Custom chrome with a SwiftUI `Menu`?** On tvOS 26 an open `Menu`'s focused row blinks on any render transaction in the tree. Build the menu button in UIKit (`UIButton.menu` + `showsMenuAsPrimaryAction`) and guard `updateUIView` so the open dropdown never rebuilds. Pattern in [docs/architecture.md › SwiftUI Menu](docs/architecture.md#swiftui-menu-in-custom-player-chrome).
-
-## Non-goals
-
-Things AetherEngine deliberately doesn't do, so you don't have to read the source to find out:
-
-- No built-in UI: no controls, transport bar, or HUD.
-- No external analytics or session reporting. A 1 Hz `engine.diagnostics.liveTelemetry` surface is provided for host UIs that render runtime stats locally; nothing leaves the device.
-- No playlist / queue management. Call `load(url:)` for the next one.
-- No subtitle overlay. The engine emits `SubtitleCue` (text or `CGImage`); your UI paints them.
-- No Metal shaders. Everything renders through Apple's native display stack.
-- No third-party networking. `URLSession` handles bytes; TLS / HTTP-3 / proxies / MDM rules ride for free.
-
-## Documentation
-
-Browse all of this as a searchable site at **[aetherengine.superuser404.de](https://aetherengine.superuser404.de)**, or read the source Markdown here:
-
-- **[docs/architecture.md](docs/architecture.md)** — the three playback pipelines, the source-file map, dependencies, the SwiftUI `Menu` pattern.
-- **[docs/formats.md](docs/formats.md)** — codec / container coverage, HDR routing, audio bridging, subtitles, frame extraction, disc playback, live ingest, and known limitations.
-- **[docs/cli.md](docs/cli.md)** — the `aetherctl` repro CLI (eighteen subcommands).
-- **[CHANGELOG.md](CHANGELOG.md)** — per-release index.
-
-## Stability and versioning
-
-AetherEngine uses [Semantic Versioning](https://semver.org). The public API surface — every `public` declaration in `Sources/AetherEngine/` — is the stability contract. **Major** removes / renames public symbols or breaks adopters; **Minor** adds public API or codec / format support; **Patch** fixes bugs with no public API change. `internal` types are not part of the contract.
-
-```swift
-.package(url: "https://github.com/superuser404notfound/AetherEngine", from: "4.10.0")
-```
-
-Pin to `.upToNextMinor(from: "4.10.0")` for stricter teams that prefer to opt into minor bumps explicitly.
-
-## Requirements
-
-| | Min |
-| --- | --- |
-| iOS | 16.0 |
-| tvOS | 16.0 |
-| macOS | 14.0 |
-| Swift | 6.0 |
-| Xcode | 16.0 |
+Shipping something on AetherEngine? [Submit it](https://github.com/superuser404notfound/AetherEngine/issues/new?template=used-by-submission.yml) to get listed here and on [aetherengine.superuser404.de](https://aetherengine.superuser404.de).
 
 ## Support
 
-If the engine is useful to you and you'd like to support its development, there's a [Ko-fi](https://ko-fi.com/superuser404).
+If the engine is useful to you, you can support its development on [Ko-fi](https://ko-fi.com/superuser404). Questions and chat: [Discord](https://discord.gg/P7NvpzNqnG).
 
 ## Built with
 
-AetherEngine is vibe-coded, designed and shipped by [Vincent Herbst](https://github.com/superuser404notfound) in close pair-programming with **Claude** (Anthropic). The commit log is the receipt: nearly every commit carries a `Co-Authored-By: Claude` trailer.
-
-## Testing and feedback
-
-Big thanks to [@DrHurt](https://github.com/DrHurt) for the relentless on-device DV / HDR matrix testing in [#4](https://github.com/superuser404notfound/AetherEngine/issues/4), which exposed the timing race in `DisplayCriteriaController.waitForSwitch` that the two-stage poll now fixes. Thanks to [@ohjey](https://github.com/ohjey) for the SwiftUI render-storm investigation in [#29](https://github.com/superuser404notfound/AetherEngine/issues/29) that drove the `engine.clock` split and the UIKit menu-button pattern.
-
-## License
-
-[LGPL-3.0 with Apple Store / DRM Exception](LICENSE). The exception clause grants explicit permission to distribute through application stores (Apple App Store, TestFlight, etc.) whose terms otherwise conflict with LGPL §4–6. Modifications to the engine itself still have to be released under LGPL.
+AetherEngine is vibe-coded, designed and shipped by [Vincent Herbst](https://github.com/superuser404notfound) in close pair-programming with **Claude** (Anthropic). Nearly every commit carries a `Co-Authored-By: Claude` trailer.

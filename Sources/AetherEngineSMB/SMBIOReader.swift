@@ -13,6 +13,7 @@ private final class ReadOutcome: @unchecked Sendable {
 public final class SMBIOReader: IOReader, @unchecked Sendable {
     private let source: ByteRangeSource
     private let ownsSource: Bool
+    public let discImageProbeEnabled: Bool
     // `position` and `didClose` are only accessed on the demux/teardown thread
     // per the IOReader contract; no lock needed.
     private var position: Int64 = 0
@@ -37,9 +38,17 @@ public final class SMBIOReader: IOReader, @unchecked Sendable {
     /// `AVSEEK_SIZE` from FFmpeg: return total size, do not move.
     private let avseekSize: Int32 = 65536
 
-    public init(source: ByteRangeSource, ownsSource: Bool = true) {
+    /// - Parameter discImageProbeEnabled: Keep enabled for an SMB path that is a raw ISO/UDF disc
+    ///   image. Set to `false` for an ordinary media file to avoid sparse signature reads before
+    ///   container probing.
+    public init(
+        source: ByteRangeSource,
+        ownsSource: Bool = true,
+        discImageProbeEnabled: Bool = true
+    ) {
         self.source = source
         self.ownsSource = ownsSource
+        self.discImageProbeEnabled = discImageProbeEnabled
     }
 
     public func read(_ buffer: UnsafeMutablePointer<UInt8>?, size: Int32) -> Int32 {
@@ -74,11 +83,18 @@ public final class SMBIOReader: IOReader, @unchecked Sendable {
                            category: .demux, level: .verbose)
             return -1
         case .success(let data):
-            if data.isEmpty { return 0 } // EOF
-            let n = min(data.count, want)
-            data.copyBytes(to: buffer, count: n)
-            position += Int64(n)
-            return Int32(n)
+            // #243 (same family as the file and HTTP disc readers): this runs on FFmpeg's read
+            // callback, i.e. on a demux pump thread that never returns from its dispatch block and
+            // so never drains its autorelease pool. The SMB body arrives as a dispatch_data-backed
+            // `Data`, and anything the copy bridges out on this thread would be stranded for the
+            // whole session, at the source's read rate.
+            return autoreleasepool { () -> Int32 in
+                if data.isEmpty { return 0 } // EOF
+                let n = min(data.count, want)
+                data.copyBytes(to: buffer, count: n)
+                position += Int64(n)
+                return Int32(n)
+            }
         }
     }
 
@@ -107,7 +123,11 @@ public final class SMBIOReader: IOReader, @unchecked Sendable {
     public func makeIndependentReader() -> IOReader? {
         // Range reads are serialised per connection by SMBClient, so the
         // independent reader shares the connection but never owns its teardown.
-        SMBIOReader(source: source, ownsSource: false)
+        SMBIOReader(
+            source: source,
+            ownsSource: false,
+            discImageProbeEnabled: discImageProbeEnabled
+        )
     }
 
     public func close() {

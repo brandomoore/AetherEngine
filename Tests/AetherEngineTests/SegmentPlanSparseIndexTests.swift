@@ -1,15 +1,16 @@
 // Sparse / clustered keyframe-index detection for the VOD segment plan (#64).
 //
-// MPEG-TS / M2TS have no upfront keyframe table (unlike MKV Cues / MP4 stss). The libavformat index
-// holds only what avformat_find_stream_info plus the mid-file cue-prewarm seek happened to scan, so it
-// comes back sparse and clustered (one entry near the start, a handful near the seek point). Trusting
+// MPEG-TS / M2TS have no upfront keyframe table (unlike MKV Cues / MP4 stss). When #64 was
+// reported, the libavformat index held only what avformat_find_stream_info plus the old mid-file
+// cue-prewarm seek happened to scan, so it came back sparse and clustered (one entry near the start,
+// a handful near the seek point). Trusting
 // that as a complete plan yields a single multi-thousand-second first segment; the frag_custom muxer
 // then buffers that whole span in libavformat's interleaver before its first flush, which on a 110 min
 // Blu-ray grew to ~13 GB of RAM and swapped until the device disk filled. keyframeIndexIsTrustworthy
 // is the guard that routes such an index to the uniform-stride fallback instead.
 import Foundation
 import Testing
-import Libavutil
+import AetherLibavutil
 @testable import AetherEngine
 
 @Suite("HLSVideoEngine sparse keyframe-index detection (#64)")
@@ -88,14 +89,17 @@ struct SegmentPlanSparseIndexTests {
     @Test("The minimum-coverage threshold is one targetSegmentDuration (boundary)")
     func minimumCoverageBoundary() {
         // Span exactly one segment is trustworthy (seg 0 can be cut); span just under is not (seg 0
-        // degenerates to the whole file). Both have a single sub-cap inter-keyframe gap, so only the
-        // coverage check decides. Pins the threshold to targetSegmentDuration (4.0 s).
+        // degenerates to the whole file). Both have a single sub-cap inter-keyframe gap and the tail
+        // witness is lifted, so only the coverage check decides. Pins the threshold to
+        // targetSegmentDuration (4.0 s).
         let exactlyOneSegment: [Int64] = [0, 4_000]   // ms: 4.000 s span
         let justUnderOneSegment: [Int64] = [0, 3_999] // ms: 3.999 s span
         #expect(HLSVideoEngine.keyframeIndexIsTrustworthy(
-            keyframes: exactlyOneSegment, videoTimeBase: mkvMs, sourceDurationSeconds: 6843.872) == true)
+            keyframes: exactlyOneSegment, videoTimeBase: mkvMs, sourceDurationSeconds: 6843.872,
+            maxTrailingGapSeconds: .infinity) == true)
         #expect(HLSVideoEngine.keyframeIndexIsTrustworthy(
-            keyframes: justUnderOneSegment, videoTimeBase: mkvMs, sourceDurationSeconds: 6843.872) == false)
+            keyframes: justUnderOneSegment, videoTimeBase: mkvMs, sourceDurationSeconds: 6843.872,
+            maxTrailingGapSeconds: .infinity) == false)
     }
 
     @Test("A dense 4 s-GOP index across the whole title is trustworthy")
@@ -114,26 +118,54 @@ struct SegmentPlanSparseIndexTests {
     @Test("The trusted-gap cap is pinned at 30 s (boundary)")
     func gapCapBoundary() {
         // 30.000 s gap is trusted, 30.001 s is not. Pins the cap so a future targetSegmentDuration
-        // change becomes a visible test break.
+        // change becomes a visible test break. The tail witness is lifted so only the gap decides.
         let exactly30: [Int64] = [0, Int64(30.0 * 90_000)]
         let justOver30: [Int64] = [0, Int64(30.001 * 90_000)]
         #expect(HLSVideoEngine.keyframeIndexIsTrustworthy(
-            keyframes: exactly30, videoTimeBase: ts90k, sourceDurationSeconds: 6599) == true)
+            keyframes: exactly30, videoTimeBase: ts90k, sourceDurationSeconds: 6599,
+            maxTrailingGapSeconds: .infinity) == true)
         #expect(HLSVideoEngine.keyframeIndexIsTrustworthy(
-            keyframes: justOver30, videoTimeBase: ts90k, sourceDurationSeconds: 6599) == false)
+            keyframes: justOver30, videoTimeBase: ts90k, sourceDurationSeconds: 6599,
+            maxTrailingGapSeconds: .infinity) == false)
     }
 
-    @Test("A trailing gap from the last keyframe to EOF is not counted")
-    func tailGapNotCounted() {
-        // Keyframes spaced 4 s up to 60% of the duration, then nothing. The last-keyframe-to-EOF span
-        // is not an inter-keyframe gap and must not demote an otherwise-dense index.
+    /// A dense 4 s index from 0 up to `lastIndexedSeconds`, then nothing.
+    private func denseIndex(upTo lastIndexedSeconds: Double) -> [Int64] {
         let stride: Int64 = 4 * 90_000
         var kfs: [Int64] = []
         var t: Int64 = 0
-        let lastIndexed = Int64(0.6 * 6599 * 90_000)
-        while t <= lastIndexed { kfs.append(t); t += stride }
+        while t <= Int64(lastIndexedSeconds * 90_000) { kfs.append(t); t += stride }
+        return kfs
+    }
+
+    @Test("A dense index that stops minutes before EOF is a partial scan, not trustworthy (PR #703)")
+    func partialScanRejected() {
+        // Keyframes spaced 4 s up to 60% of the duration, then nothing: what a capped prewarm leaves
+        // on an MKV whose Cues are missing or point past EOF. Every inter-keyframe gap is fine; the
+        // index still cannot plan the last 40% of the title.
         #expect(HLSVideoEngine.keyframeIndexIsTrustworthy(
-            keyframes: kfs, videoTimeBase: ts90k, sourceDurationSeconds: 6599) == true)
+            keyframes: denseIndex(upTo: 0.6 * 6599), videoTimeBase: ts90k,
+            sourceDurationSeconds: 6599) == false)
+    }
+
+    @Test("Trusting the partial scan would have produced a final segment reaching to EOF (PR #703)")
+    func partialScanProducesGiantFinalSegment() {
+        // The device report: the last planned segment ran from the final scanned keyframe at 205 s to
+        // the end of the title at 5933 s, a segment the producer can never finish.
+        let plan = HLSVideoEngine.buildKeyframeSegmentPlan(
+            keyframes: denseIndex(upTo: 205), videoTimeBase: ts90k, sourceDurationSeconds: 5933)
+        #expect((plan.last?.durationSeconds ?? 0) > 5700)
+    }
+
+    @Test("The trailing-gap tolerance is pinned at 60 s (boundary)")
+    func trailingGapBoundary() {
+        // Coverage 0 to 1200 s: a duration 60 s past it is trusted (a long final GOP, a padded audio
+        // or subtitle tail), 60.5 s past it is not.
+        let kfs = denseIndex(upTo: 1200)
+        #expect(HLSVideoEngine.keyframeIndexIsTrustworthy(
+            keyframes: kfs, videoTimeBase: ts90k, sourceDurationSeconds: 1260) == true)
+        #expect(HLSVideoEngine.keyframeIndexIsTrustworthy(
+            keyframes: kfs, videoTimeBase: ts90k, sourceDurationSeconds: 1260.5) == false)
     }
 
     @Test("Degenerate inputs are never trustworthy")
@@ -173,6 +205,50 @@ struct SegmentPlanSparseIndexTests {
             #expect(plan[i].startSeconds >= plan[i - 1].startSeconds)
         }
         #expect((plan.last?.startSeconds ?? 0) < 6599)
+    }
+
+    @Test("The uniform stride is never finer than the measured IRAP spacing (#358)")
+    func uniformStrideRespectsMeasuredSpacing() {
+        // A 4 s grid over a 10 s GOP is the reported case: the keyframe-gated cutter opens a segment
+        // only at the IRAP that reaches a boundary, so two boundaries in three get no segment while
+        // the playlist keeps offering them, and AVPlayer stalls on the first of those forever.
+        #expect(HLSVideoEngine.uniformStrideSeconds(spacing: .measured(10)) == 10)
+        // A GOP at or under the target keeps the target: those boundaries all have an IRAP.
+        #expect(HLSVideoEngine.uniformStrideSeconds(spacing: .measured(2)) == 4)
+        #expect(HLSVideoEngine.uniformStrideSeconds(spacing: .measured(4)) == 4)
+        // Budget spent holding one IRAP: the spacing is at least the budget, so the stride is too.
+        #expect(HLSVideoEngine.uniformStrideSeconds(spacing: .exceedsBudget(30)) == 30)
+        // Scanned to the end of the source holding one IRAP: same stride, different statement.
+        #expect(HLSVideoEngine.uniformStrideSeconds(spacing: .singleKeyframeInSource(30)) == 30)
+        // No witness at all leaves the previous behaviour rather than inventing a coarse grid.
+        #expect(HLSVideoEngine.uniformStrideSeconds(spacing: .unknown) == 4)
+        // Degenerate measurements are not strides.
+        #expect(HLSVideoEngine.uniformStrideSeconds(spacing: .measured(0)) == 4)
+        #expect(HLSVideoEngine.uniformStrideSeconds(spacing: .measured(-3)) == 4)
+        #expect(HLSVideoEngine.uniformStrideSeconds(spacing: .measured(.infinity)) == 4)
+    }
+
+    @Test("A stride at the measured spacing puts an IRAP in every segment window (#358)")
+    func uniformPlanAtMeasuredStrideHasNoUnopenableBoundary() {
+        // The witness that matters is not the segment count but that every boundary is reachable by a
+        // keyframe: with IRAPs every 10 s and boundaries every 10 s, each window holds exactly one.
+        let gop = 10.0
+        let firstKf: Int64 = Int64(1.4 * 90_000)
+        let plan = HLSVideoEngine.buildUniformSegmentPlan(
+            videoTimeBase: ts90k, sourceDurationSeconds: 120, startPts0: firstKf,
+            strideSeconds: HLSVideoEngine.uniformStrideSeconds(spacing: .measured(gop)))
+        var irap = firstKf
+        let step = Int64(gop * 90_000)
+        for segment in plan {
+            // The IRAP that opens this segment sits at or after its boundary and before the next one.
+            #expect(irap >= segment.startPts)
+            #expect(Double(irap - segment.startPts) * (1.0 / 90_000) < gop)
+            irap += step
+        }
+        // The old 4 s grid over the same source is the defect: boundary 1 has no IRAP at all.
+        let fineGrid = HLSVideoEngine.buildUniformSegmentPlan(
+            videoTimeBase: ts90k, sourceDurationSeconds: 120, startPts0: firstKf)
+        #expect(fineGrid[1].startPts < firstKf + step)   // boundary before the next IRAP: unopenable
     }
 
     @Test("The uniform fallback anchors segment 0 at the content start, not source PTS 0")

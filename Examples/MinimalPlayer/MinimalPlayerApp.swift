@@ -3,8 +3,11 @@
 // Smallest viable AetherEngine integration. Drop this file into a new
 // SwiftUI tvOS / iOS / macOS app, add the AetherEngine Swift Package as
 // a dependency, set the file's @main App as the app entry point, and
-// run. About 90 lines of host code — everything else (HDR routing,
+// run. This file is the whole host, everything else (HDR routing,
 // Atmos passthrough, codec dispatch, subtitle decoding) is the engine.
+//
+// Live TV needs four more contracts on top of this; they are in
+// Examples/LiveHost/LiveChannelHost.swift.
 //
 // See Examples/README.md for the click-by-click setup.
 
@@ -20,7 +23,11 @@ struct MinimalPlayerApp: App {
     /// the audio session + display-criteria controller per playback.
     let engine: AetherEngine = {
         do {
-            return try AetherEngine()
+            let engine = try AetherEngine()
+            // No AVPlayerViewController here, so the engine activates the audio session itself,
+            // after the TV's mode switch and right before play() (AE#1110).
+            engine.nativeAudioSessionActivationEnabled = true
+            return engine
         } catch {
             fatalError("AetherEngine init failed: \(error)")
         }
@@ -36,7 +43,7 @@ struct MinimalPlayerApp: App {
 struct ContentView: View {
     let engine: AetherEngine
 
-    /// Replace with a real source URL — file://, http://, or https://.
+    /// Replace with a real source URL, file://, http://, or https://.
     /// AetherEngine probes the container, picks the right pipeline,
     /// and starts segment production automatically once `load` returns.
     @State private var sourceURL = URL(string: "https://example.com/your-video.mkv")!
@@ -76,7 +83,7 @@ struct ContentView: View {
 
             // State readout. videoFormat tells you what dynamic range
             // the panel is currently presenting (already clamped to
-            // panel capability — a DV source on a non-DV TV reads as
+            // panel capability, a DV source on a non-DV TV reads as
             // .hdr10, not .dolbyVision).
             VStack(alignment: .leading, spacing: 4) {
                 Text("State: \(String(describing: playerState))")

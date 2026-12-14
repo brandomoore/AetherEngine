@@ -5,7 +5,7 @@ import AetherEngine
 // (content, ad, content, ...) as a sliding live HLS window WITHOUT any
 // timestamp rewriting (unlike LiveFixture), marks the content↔ad seams
 // with EXT-X-DISCONTINUITY, then drives the actual HLSLiveIngestReader →
-// engine.load(source: .custom, isLive) path — exactly Sodalite's direct
+// engine.load(source: .custom, isLive) path, exactly Sodalite's direct
 // live path. Prints the engine's segment-finalize activity so a wedged
 // cutter (SSAI PID switch) is visible as "no new seg-N for a while".
 //
@@ -23,8 +23,12 @@ func runHLSLiveRepro(args: [String]) -> Int32 {
         return 64
     }
     let paths = segList.split(separator: ",").map(String.init)
-    let seconds = takeIntFlag("--seconds", from: &rest) ?? 40
-    let segSeconds = takeIntFlag("--segment-seconds", from: &rest) ?? 5
+    guard !paths.isEmpty else {
+        print("ERROR: hlslive requires at least one segment in --segments")
+        return 64
+    }
+    let seconds = takeIntFlag("--seconds", in: 0...Int(maxRunSeconds), from: &rest) ?? 40
+    let segSeconds = takeIntFlag("--segment-seconds", in: 1...3600, from: &rest) ?? 5
     let discFlag = takeStringFlag("--disc", from: &rest)
 
     var slices: [[UInt8]] = []

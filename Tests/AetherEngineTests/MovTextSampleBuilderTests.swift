@@ -2,30 +2,34 @@ import XCTest
 @testable import AetherEngine
 
 final class MovTextSampleBuilderTests: XCTestCase {
-    func test_sample_hasBigEndianLengthPrefixThenUTF8() {
-        let data = MovTextSampleBuilder.sample(text: "Hi")
-        XCTAssertEqual([UInt8](data), [0x00, 0x02, 0x48, 0x69]) // len=2, "Hi"
-    }
-
-    func test_emptySample_isTwoZeroBytes() {
-        XCTAssertEqual([UInt8](MovTextSampleBuilder.emptySample()), [0x00, 0x00])
-    }
-
-    func test_sample_stripsASSOverrideTagsAndConvertsBreaks() {
-        let data = MovTextSampleBuilder.sample(text: "{\\an8}{\\b1}Top{\\b0}\\Nline")
-        let expectedText = "Top\nline"
-        let bytes = [UInt8](data)
-        let len = Int(bytes[0]) << 8 | Int(bytes[1])
-        XCTAssertEqual(len, expectedText.utf8.count)
-        XCTAssertEqual(String(bytes: bytes[2...], encoding: .utf8), expectedText)
-    }
-
-    func test_sample_multibyteLengthIsByteCountNotCharCount() {
-        let data = MovTextSampleBuilder.sample(text: "ä") // 2 UTF-8 bytes
-        XCTAssertEqual([UInt8](data)[0...1], [0x00, 0x02])
-    }
-
     func test_sanitize_plainPassesThrough() {
         XCTAssertEqual(MovTextSampleBuilder.sanitize("plain"), "plain")
+    }
+
+    func test_sanitize_stripsASSOverrideTagsAndConvertsBreaks() {
+        XCTAssertEqual(MovTextSampleBuilder.sanitize("{\\an8}{\\b1}Top{\\b0}\\Nline"), "Top\nline")
+    }
+
+    func test_sanitize_convertsLowercaseBreakAndHardSpace() {
+        XCTAssertEqual(MovTextSampleBuilder.sanitize("a\\nb\\hc"), "a\nb c")
+    }
+
+    func test_sanitize_trimsSurroundingWhitespace() {
+        XCTAssertEqual(MovTextSampleBuilder.sanitize("  hello  "), "hello")
+    }
+
+    func test_sanitize_keepsAnUnclosedBraceAndWhatFollows() {
+        XCTAssertEqual(MovTextSampleBuilder.sanitize("{\\b1}bold{unclosed tail"), "bold{unclosed tail")
+        XCTAssertEqual(MovTextSampleBuilder.sanitize("{a{b}c}"), "c}")
+    }
+
+    /// Audit SUB-1: stripping this cue block by block took 525 s on an M-series Mac; one pass, 0.15 s.
+    func test_sanitize_isLinearOnAHostileCueOfManySmallBlocks() {
+        let hostile = String(repeating: "{\\1c&H00FF00&}x", count: 200_000)
+        let started = Date()
+        let clean = MovTextSampleBuilder.sanitize(hostile)
+        XCTAssertEqual(clean.count, 200_000)
+        XCTAssertTrue(clean.allSatisfy { $0 == "x" })
+        XCTAssertLessThan(Date().timeIntervalSince(started), 2.0)
     }
 }

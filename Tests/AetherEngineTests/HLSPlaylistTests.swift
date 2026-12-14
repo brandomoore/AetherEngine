@@ -204,6 +204,98 @@ final class HLSPlaylistTests: XCTestCase {
         XCTAssertThrowsError(try HLSPlaylistParser.parse("#EXTM3U\n#EXT-X-TARGETDURATION:6\n"))
     }
 
+    // audit NET-2 / NAT-3: "\r\n" is one Character in Swift, so `split(separator: "\n")` read a
+    // whole CRLF playlist (Windows-hosted IPTV panels, some packagers) as a single line.
+    func testParsesCRLFMediaPlaylist() throws {
+        let text = "#EXTM3U\r\n#EXT-X-TARGETDURATION:6\r\n#EXT-X-MEDIA-SEQUENCE:147\r\n"
+        + "#EXTINF:6.000,\r\nseg147.ts\r\n"
+        guard case .media(let media) = try HLSPlaylistParser.parse(text) else {
+            return XCTFail("expected media playlist")
+        }
+        XCTAssertEqual(media.targetDuration, 6.0)
+        XCTAssertEqual(media.mediaSequence, 147)
+        XCTAssertEqual(media.segments.map(\.uri), ["seg147.ts"])
+    }
+
+    func testParsesCRLFMasterPlaylist() throws {
+        let text = "#EXTM3U\r\n#EXT-X-STREAM-INF:BANDWIDTH=1000\r\nv.m3u8\r\n"
+        guard case .master(let master) = try HLSPlaylistParser.parse(text) else {
+            return XCTFail("expected master playlist")
+        }
+        XCTAssertEqual(master.variants.map(\.uri), ["v.m3u8"])
+    }
+
+    // audit NET-3: a hostile or MITM MEDIA-SEQUENCE near Int.max used to reach
+    // `mediaSequence + segments.count` unchecked in HLSPlaylistTracker and trap.
+    func testRejectsMediaSequenceNearIntMax() {
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:9223372036854775807\n"
+        + "#EXTINF:6.000,\nseg.ts\n"
+        XCTAssertThrowsError(try HLSPlaylistParser.parse(text)) { error in
+            guard case HLSIngestError.playlistInvalid = error else {
+                return XCTFail("expected playlistInvalid, got \(error)")
+            }
+        }
+    }
+
+    func testRejectsNegativeMediaSequence() {
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:-1\n#EXTINF:6.000,\nseg.ts\n"
+        XCTAssertThrowsError(try HLSPlaylistParser.parse(text)) { error in
+            guard case HLSIngestError.playlistInvalid = error else {
+                return XCTFail("expected playlistInvalid, got \(error)")
+            }
+        }
+    }
+
+    // AE#359: the master's SUBTITLES group was parsed away, so a live channel that offers WebVTT
+    // renditions (every public German broadcaster does) had no subtitle track to select. Fixture is
+    // MDR Sachsen's real master, trimmed to one variant and its rendition line.
+    func testParsesSubtitleRenditionsAndTheVariantGroup() throws {
+        let text = """
+        #EXTM3U
+        #EXT-X-VERSION:4
+        #EXT-X-MEDIA:TYPE=SUBTITLES,NAME="Untertitel",DEFAULT=YES,AUTOSELECT=YES,FORCED=NO,LANGUAGE="de",GROUP-ID="subs",URI="master-subs-1200.m3u8"
+        #EXT-X-STREAM-INF:BANDWIDTH=8500800,CODECS="avc1.64002a,mp4a.40.2",AUDIO="program_audio",SUBTITLES="subs"
+        master-1080p-5000.m3u8
+        """
+        guard case .master(let master) = try HLSPlaylistParser.parse(text) else {
+            return XCTFail("expected master playlist")
+        }
+        XCTAssertEqual(master.variants.first?.subtitleGroupID, "subs")
+        XCTAssertEqual(master.subtitleRenditions, [
+            HLSSubtitleRendition(groupID: "subs", uri: "master-subs-1200.m3u8",
+                                 name: "Untertitel", language: "de",
+                                 isDefault: true, isForced: false)
+        ])
+    }
+
+    func testMasterWithoutSubtitlesParsesUnchanged() throws {
+        let text = """
+        #EXTM3U
+        #EXT-X-STREAM-INF:BANDWIDTH=1000
+        v.m3u8
+        """
+        guard case .master(let master) = try HLSPlaylistParser.parse(text) else {
+            return XCTFail("expected master playlist")
+        }
+        XCTAssertTrue(master.subtitleRenditions.isEmpty)
+        XCTAssertNil(master.variants.first?.subtitleGroupID)
+    }
+
+    // An EXT-X-MEDIA line without a URI describes something muxed into the variant, not a fetchable
+    // rendition; taking it would publish a track whose playlist does not exist.
+    func testSubtitleRenditionWithoutURIIsIgnored() throws {
+        let text = """
+        #EXTM3U
+        #EXT-X-MEDIA:TYPE=SUBTITLES,NAME="CC",GROUP-ID="subs",LANGUAGE="en"
+        #EXT-X-STREAM-INF:BANDWIDTH=1000,SUBTITLES="subs"
+        v.m3u8
+        """
+        guard case .master(let master) = try HLSPlaylistParser.parse(text) else {
+            return XCTFail("expected master playlist")
+        }
+        XCTAssertTrue(master.subtitleRenditions.isEmpty)
+    }
+
     func testResolvesRelativeAndAbsoluteURIs() {
         let base = URL(string: "https://cdn.example.com/live/ch1/index.m3u8")!
         XCTAssertEqual(
@@ -218,5 +310,29 @@ final class HLSPlaylistTests: XCTestCase {
             HLSPlaylistParser.resolve(uri: "https://other.example.com/s.ts", against: base)?.absoluteString,
             "https://other.example.com/s.ts"
         )
+    }
+
+    // AE#1249: a growing recording is only taken when it says EVENT.
+    private func mediaType(_ line: String?) throws -> HLSPlaylistType? {
+        let tag = line.map { "\($0)\n" } ?? ""
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n\(tag)#EXTINF:6,\na.ts\n"
+        guard case .media(let media) = try HLSPlaylistParser.parse(text) else {
+            XCTFail("expected media playlist")
+            return nil
+        }
+        return media.playlistType
+    }
+
+    func testPlaylistTypeEventIsParsed() throws {
+        XCTAssertEqual(try mediaType("#EXT-X-PLAYLIST-TYPE:EVENT"), .event)
+    }
+
+    func testPlaylistTypeVODIsParsed() throws {
+        XCTAssertEqual(try mediaType("#EXT-X-PLAYLIST-TYPE:VOD"), .vod)
+    }
+
+    func testPlaylistTypeAbsentOrUnknownIsNil() throws {
+        XCTAssertNil(try mediaType(nil))
+        XCTAssertNil(try mediaType("#EXT-X-PLAYLIST-TYPE:BOGUS"))
     }
 }

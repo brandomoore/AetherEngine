@@ -116,6 +116,60 @@ struct DetourBlockCacheTests {
         #expect(Array(dst[0..<4]) == [100, 101, 102, 103])   // newest value served
     }
 
+    /// A clock a test moves by hand.
+    private final class ManualClock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var seconds: TimeInterval = 1000
+        var now: TimeInterval { lock.lock(); defer { lock.unlock() }; return seconds }
+        func advance(_ by: TimeInterval) { lock.lock(); seconds += by; lock.unlock() }
+    }
+
+    // audit PERF-108: only close() emptied the cache, so the blocks of a backward scrub stayed
+    // resident (up to 32 MB per reader) for the rest of the session.
+    @Test("a block idle past the threshold is evicted and a recently hit one survives")
+    func idleEviction() {
+        let clock = ManualClock()
+        let cache = DetourBlockCache(blockSize: 16, maxBlocks: 8, now: { clock.now })
+        cache.insert(0, patternBlock(base: 0))
+        cache.insert(1, patternBlock(base: 16))
+        cache.insert(2, patternBlock(base: 32))
+
+        clock.advance(20)
+        _ = cache.block(1)
+        var dst = [UInt8](repeating: 0, count: 16)
+        #expect(dst.withUnsafeMutableBufferPointer { cache.serveCached(into: $0.baseAddress!, maxLen: 4, at: 32) } == 4)
+        clock.advance(20)
+
+        // Block 0 has been idle 40 s; blocks 1 and 2 were hit 20 s ago.
+        #expect(cache.evictIdle(olderThan: 30) == 1)
+        #expect(cache.residentCount == 2)
+        #expect(cache.block(0) == nil)
+        #expect(cache.block(1) != nil)
+        #expect(cache.block(2) != nil)
+
+        clock.advance(31)
+        #expect(cache.evictIdle(olderThan: 30) == 2)
+        #expect(cache.residentCount == 0)
+        #expect(cache.evictIdle(olderThan: 30) == 0)
+    }
+
+    @Test("a block that was evicted for age leaves the LRU order, so a later insert does not trip on it")
+    func evictedBlockLeavesTheOrder() {
+        let clock = ManualClock()
+        let cache = DetourBlockCache(blockSize: 16, maxBlocks: 2, now: { clock.now })
+        cache.insert(0, patternBlock(base: 0))
+        clock.advance(60)
+        cache.insert(1, patternBlock(base: 16))
+        #expect(cache.evictIdle(olderThan: 30) == 1)
+
+        cache.insert(2, patternBlock(base: 32))
+        cache.insert(3, patternBlock(base: 48))
+        #expect(cache.residentCount == 2)
+        #expect(cache.block(1) == nil, "the oldest surviving block is the one the size cap evicts")
+        #expect(cache.block(2) != nil)
+        #expect(cache.block(3) != nil)
+    }
+
     @Test("clear empties the cache")
     func clearEmpties() {
         let cache = DetourBlockCache(blockSize: 16, maxBlocks: 3)
@@ -124,6 +178,134 @@ struct DetourBlockCacheTests {
         cache.clear()
         #expect(cache.residentCount == 0)
         #expect(cache.block(0) == nil)
+    }
+
+    /// Walks `cycle` blocks round-robin the way the detour path does (look up, insert on a miss) and
+    /// returns how many lookups missed in each pass.
+    private func missesPerPass(_ cache: DetourBlockCache, cycle: Int, passes: Int) -> [Int] {
+        (0..<passes).map { _ in
+            var misses = 0
+            for i in 0..<cycle where cache.block(Int64(i)) == nil {
+                misses += 1
+                cache.insert(Int64(i), patternBlock(base: i * 16))
+            }
+            return misses
+        }
+    }
+
+    // #909: 14 subtitle tracks, each in its own byte range, against 8 blocks missed on every lookup.
+    @Test("a cyclic working set larger than the resting size grows the cache until every lookup hits")
+    func cyclicWorkingSetGrows() {
+        let cache = DetourBlockCache(blockSize: 16, maxBlocks: 8, ceilingBlocks: 24)
+        let misses = missesPerPass(cache, cycle: 14, passes: 4)
+        #expect(misses[0] == 14)
+        #expect(misses.last == 0)
+        #expect(cache.capacity == 14)
+        #expect(cache.residentCount == 14)
+    }
+
+    @Test("the same cycle without a ceiling keeps missing every lookup")
+    func cyclicWorkingSetWithoutCeilingThrashes() {
+        let cache = DetourBlockCache(blockSize: 16, maxBlocks: 8)
+        #expect(missesPerPass(cache, cycle: 14, passes: 4) == [14, 14, 14, 14])
+        #expect(cache.capacity == 8)
+    }
+
+    @Test("a cycle exactly the ceiling's size grows the cache to the ceiling")
+    func cycleAtTheCeilingGrowsToIt() {
+        let cache = DetourBlockCache(blockSize: 16, maxBlocks: 4, ceilingBlocks: 6)
+        #expect(missesPerPass(cache, cycle: 6, passes: 3).last == 0)
+        #expect(cache.capacity == 6)
+    }
+
+    // Nine blocks in turn miss on every lookup under any capacity below nine, so growing to five would
+    // only hold more memory for the same fetches.
+    @Test("a cycle the ceiling could not hold either does not grow the cache")
+    func cycleBeyondTheCeilingStaysAtRestingSize() {
+        let cache = DetourBlockCache(blockSize: 16, maxBlocks: 3, ceilingBlocks: 5)
+        #expect(missesPerPass(cache, cycle: 9, passes: 4) == [9, 9, 9, 9])
+        #expect(cache.capacity == 3)
+    }
+
+    @Test("a forward scan that never returns to a block does not grow the cache")
+    func forwardScanStaysAtRestingSize() {
+        let cache = DetourBlockCache(blockSize: 16, maxBlocks: 8, ceilingBlocks: 24)
+        for i in 0..<100 { cache.insert(Int64(i), patternBlock(base: i * 16)) }
+        #expect(cache.capacity == 8)
+        #expect(cache.residentCount == 8)
+    }
+
+    @Test("the idle sweep shrinks a grown cache back, and clear resets it")
+    func idleSweepAndClearShrink() {
+        let clock = ManualClock()
+        let cache = DetourBlockCache(blockSize: 16, maxBlocks: 8, ceilingBlocks: 24, now: { clock.now })
+        _ = missesPerPass(cache, cycle: 14, passes: 3)
+        #expect(cache.capacity == 14)
+
+        clock.advance(60)
+        for i in 0..<3 { _ = cache.block(Int64(i)) }
+        #expect(cache.evictIdle(olderThan: 30) == 11)
+        #expect(cache.capacity == 8, "never below the resting size")
+
+        _ = missesPerPass(cache, cycle: 14, passes: 3)
+        #expect(cache.capacity == 14)
+        cache.clear()
+        #expect(cache.capacity == 8)
+    }
+}
+
+/// AE#909, through the reader: a demuxer reading twelve regions behind the streaming window, the way a
+/// flat MP4 with one region per subtitle track is read during playback. Contributed by @oxyc in #911.
+@Suite("Detour cache grows to the reader's working set", .offCooperativePool)
+struct DetourCacheWorkingSetReaderTests {
+
+    private static let chunk = 256 * 1024
+    private static let block: Int64 = 4 * 1024 * 1024
+
+    @Test("a third pass over twelve regions behind the window fetches nothing", .timeLimit(.minutes(3)))
+    func repeatedPassesStopFetching() throws {
+        let server = try #require(ThrottledOriginServer(totalSize: 128 * 1024 * 1024, throttleUs: 1000, patternedBody: true))
+        defer { server.stop() }
+        // The detour fetch's interactive budget is a wall clock; see Issue782RestartReanchorTests. So is
+        // idle release: on a loaded runner a pass can outlast its 30 s, and the release would shrink the
+        // cache between passes. What is measured here is growth, not release.
+        let reader = AVIOReader(url: URL(string: "http://127.0.0.1:\(server.port)/movie.bin")!,
+                                detourIdleSeconds: 3600, detourFetchBudget: 30)
+        defer { reader.markClosed(); reader.close() }
+        try reader.open()
+        reader.markOpenPhaseFinished()
+
+        let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: Self.chunk)
+        defer { buf.deallocate() }
+        var read = 0
+        while read < 80 * 1024 * 1024 {
+            let n = Int(reader.read(into: buf, size: Int32(Self.chunk)))
+            #expect(n > 0, "forward read failed at \(read)")
+            if n <= 0 { return }
+            read += n
+        }
+
+        func blockFetches() -> Int {
+            server.requestedRanges.filter { range in
+                guard let end = range.end else { return false }
+                return end - range.start + 1 == Self.block
+            }.count
+        }
+        var perPass: [Int] = []
+        for _ in 0..<3 {
+            let before = blockFetches()
+            for region in 0..<12 {
+                let offset = Int64(region) * Self.block + 4321
+                #expect(reader.seek(offset: offset, whence: Int32(SEEK_SET)) == offset)
+                let n = Int(reader.read(into: buf, size: Int32(Self.chunk)))
+                #expect(n > 0)
+                #expect((0..<n).allSatisfy { buf[$0] == ThrottledOriginServer.patternByte(at: offset + Int64($0)) },
+                        "region \(region) served the wrong bytes")
+            }
+            perPass.append(blockFetches() - before)
+        }
+        #expect(perPass.first == 12, "the first pass did not fetch each region as a detour block: \(perPass)")
+        #expect(perPass.last == 0, "passes fetched \(perPass)")
     }
 }
 

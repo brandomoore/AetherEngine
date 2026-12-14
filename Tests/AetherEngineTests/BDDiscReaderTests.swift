@@ -2,31 +2,15 @@ import XCTest
 @testable import AetherEngine
 
 final class BDDiscReaderTests: XCTestCase {
-    private func bdImage() -> Data {
-        func be16(_ v: Int) -> [UInt8] { [UInt8((v>>8)&0xff), UInt8(v&0xff)] }
-        func be32(_ v: Int) -> [UInt8] { [UInt8((v>>24)&0xff),UInt8((v>>16)&0xff),UInt8((v>>8)&0xff),UInt8(v&0xff)] }
-        // Build with incremental += (not one long + chain) so the Swift type
-        // checker stays fast; the chained form trips "unable to type-check in
-        // reasonable time" on CI.
-        var pi: [UInt8] = []
-        pi += Array("00001".utf8); pi += Array("M2TS".utf8); pi += be16(0); pi.append(0)
-        pi += be32(0); pi += be32(90000); pi += [UInt8](repeating: 0, count: 8)
-        var playlist: [UInt8] = []
-        playlist += be32(0); playlist += be16(0); playlist += be16(1); playlist += be16(0)
-        playlist += be16(pi.count); playlist += pi
-        var mpls: [UInt8] = []
-        mpls += Array("MPLS".utf8); mpls += Array("0200".utf8); mpls += be32(40); mpls += be32(0)
-        mpls += [UInt8](repeating: 0, count: 40 - mpls.count); mpls += playlist
-        var m2ts: [UInt8] = []
-        for _ in 0..<400 { m2ts += [0x00, 0x00, 0x00, 0x00, 0x47]; m2ts += [UInt8](repeating: 0x10, count: 187) }
-        return UDFFixture.make(mplsBytes: mpls, m2tsBytes: m2ts)
-    }
+    private func bdImage() -> Data { UDFFixture.blurayImage() }
 
     func test_wrapReturnsMpegtsConcatForBD() throws {
         let info = try XCTUnwrap(try DiscReader.wrap(DataIOReader(data: bdImage())))
         XCTAssertEqual(info.formatHint, "mpegts")
         XCTAssertEqual(info.titles.count, 1)  // single-playlist fixture -> one title
         XCTAssertEqual(info.selectedTitleIndex, 0)
+        XCTAssertEqual(info.titles.first?.titleInfo().playlist, "00000.mpls")  // #1034: the name in the UDF directory
+        XCTAssertTrue(info.clipTimeline.isEmpty)  // AE#105: single-clip title needs no normalization (no-op)
         var buf = [UInt8](repeating: 0, count: 5)
         _ = buf.withUnsafeMutableBufferPointer { info.reader.read($0.baseAddress, size: 5) }
         XCTAssertEqual(buf, [0x00,0x00,0x00,0x00,0x47])

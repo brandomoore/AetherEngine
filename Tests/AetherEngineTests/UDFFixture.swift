@@ -84,14 +84,24 @@ enum UDFFixture {
     /// the physical partition AFTER the metadata region.
     /// `m2tsViaAED`: place the m2ts EFE's second extent behind a type-3 allocation-extent
     /// continuation (an AED at vblock 13) instead of inline, to exercise AED chaining.
-    static func make(mplsBytes: [UInt8], m2tsBytes: [UInt8], m2tsViaAED: Bool = false) -> Data {
+    /// `clpiBytes`: add `BDMV/CLIPINF/00001.clpi` (vblocks 14-17, one sector of data). A CLPI fixture
+    /// carries a real stream whose EP map points into it, so the m2ts is then written whole rather than
+    /// a sector per extent. Larger streams move the second extent beyond the first, retaining a gap.
+    static func make(mplsBytes: [UInt8], m2tsBytes: [UInt8], m2tsViaAED: Bool = false,
+                     clpiBytes: [UInt8]? = nil) -> Data {
         let partStart = 270
         // metadata partition extent = physical blocks 2.. of partition 0.
         // virtual block V -> physical sector partStart + 2 + V.
         func phys(_ vblock: Int) -> Int { partStart + 2 + vblock }
 
+        let half = m2tsBytes.count / 2
+        let frag1Block = 40
+        let frag2Block = clpiBytes == nil ? 50 : max(50, frag1Block + (half + ss - 1) / ss + 1)
+        let streamEnd = frag2Block + (m2tsBytes.count - half + ss - 1) / ss
+        let partitionBlocks = clpiBytes == nil ? 64 : max(64, streamEnd + 1)
+
         // --- helpers to place a sector ---
-        var image = [UInt8](repeating: 0, count: (partStart + 64) * ss)
+        var image = [UInt8](repeating: 0, count: (partStart + partitionBlocks) * ss)
         func put(_ bytes: [UInt8], atSector s: Int) {
             precondition((s+1)*ss <= image.count || bytes.count <= ss)
             for (i, v) in bytes.enumerated() where i < ss { image[s*ss + i] = v }
@@ -99,13 +109,16 @@ enum UDFFixture {
         // UDF: metadata-partition tags record the virtual block number in TagLocation.
         func putV(_ bytes: [UInt8], vblock: Int) { put(bytes, atSector: phys(vblock)) }
 
-        // m2ts: two physical extents past the metadata region (partition-relative blocks 40 and 50).
-        let frag1Block = 40, frag2Block = 50   // physical partition (ref 0) blocks
-        let half = m2tsBytes.count / 2
+        // m2ts: two physical extents past the metadata region (partition ref 0).
         let m2tsExt1 = Array(m2tsBytes[0..<half])
         let m2tsExt2 = Array(m2tsBytes[half...])
-        put(padTo(m2tsExt1, ss * 4), atSector: partStart + frag1Block)
-        put(padTo(m2tsExt2, ss * 4), atSector: partStart + frag2Block)
+        if clpiBytes != nil {
+            for (i, v) in m2tsExt1.enumerated() { image[(partStart + frag1Block) * ss + i] = v }
+            for (i, v) in m2tsExt2.enumerated() { image[(partStart + frag2Block) * ss + i] = v }
+        } else {
+            put(padTo(m2tsExt1, ss * 4), atSector: partStart + frag1Block)
+            put(padTo(m2tsExt2, ss * 4), atSector: partStart + frag2Block)
+        }
 
         // mpls data (virtual block 11)
         putV(padTo(mplsBytes, ss), vblock: 11)
@@ -145,10 +158,25 @@ enum UDFFixture {
         putV(efe(location: 6, fileType: 4, partRefOfSelf: 1, adType: 1, infoLen: plData.count,
                  ads: longAD(lenBytes: ss, block: 7, partRef: 1)), vblock: 6)
 
-        // BDMV dir data (vblock 5): FIDs PLAYLIST (vblock 6) and STREAM (vblock 8)
-        let bdmvData = fid(location: 5, name: "", isDir: true, childBlock: 2, childPartRef: 1)
+        // CLIPINF dir (vblocks 14-15) and its one clpi (EFE 16, data 17), when asked for.
+        if let clpiBytes {
+            putV(padTo(clpiBytes, ss), vblock: 17)
+            putV(efe(location: 16, fileType: 5, partRefOfSelf: 1, adType: 1, infoLen: clpiBytes.count,
+                     ads: longAD(lenBytes: clpiBytes.count, block: 17, partRef: 1)), vblock: 16)
+            let clipInfoData = fid(location: 15, name: "", isDir: true, childBlock: 4, childPartRef: 1)
+                             + fid(location: 15, name: "00001.clpi", isDir: false, childBlock: 16, childPartRef: 1)
+            putV(padTo(clipInfoData, ss), vblock: 15)
+            putV(efe(location: 14, fileType: 4, partRefOfSelf: 1, adType: 1, infoLen: clipInfoData.count,
+                     ads: longAD(lenBytes: ss, block: 15, partRef: 1)), vblock: 14)
+        }
+
+        // BDMV dir data (vblock 5): FIDs PLAYLIST (vblock 6) and STREAM (vblock 8), and CLIPINF (14)
+        var bdmvData = fid(location: 5, name: "", isDir: true, childBlock: 2, childPartRef: 1)
                      + fid(location: 5, name: "PLAYLIST", isDir: true, childBlock: 6, childPartRef: 1)
                      + fid(location: 5, name: "STREAM", isDir: true, childBlock: 8, childPartRef: 1)
+        if clpiBytes != nil {
+            bdmvData += fid(location: 5, name: "CLIPINF", isDir: true, childBlock: 14, childPartRef: 1)
+        }
         putV(padTo(bdmvData, ss), vblock: 5)
         putV(efe(location: 4, fileType: 4, partRefOfSelf: 1, adType: 1, infoLen: bdmvData.count,
                  ads: longAD(lenBytes: ss, block: 5, partRef: 1)), vblock: 4)
@@ -166,6 +194,101 @@ enum UDFFixture {
         fsd[400..<416] = ArraySlice(longAD(lenBytes: ss, block: 2, partRef: 1))
         putV(fsd, vblock: 1)
 
+        writeVolume(into: &image, partStart: partStart)
+
+        return Data(image)
+    }
+
+    /// A Blu-ray image with one playlist (`00000.mpls`) over one 400-packet clip.
+    static func blurayImage() -> Data {
+        func be16(_ v: Int) -> [UInt8] { [UInt8((v>>8)&0xff), UInt8(v&0xff)] }
+        func be32(_ v: Int) -> [UInt8] { [UInt8((v>>24)&0xff),UInt8((v>>16)&0xff),UInt8((v>>8)&0xff),UInt8(v&0xff)] }
+        // Build with incremental += (not one long + chain) so the Swift type
+        // checker stays fast; the chained form trips "unable to type-check in
+        // reasonable time" on CI.
+        var pi: [UInt8] = []
+        pi += Array("00001".utf8); pi += Array("M2TS".utf8); pi += be16(0); pi.append(0)
+        pi += be32(0); pi += be32(90000); pi += [UInt8](repeating: 0, count: 8)
+        var playlist: [UInt8] = []
+        playlist += be32(0); playlist += be16(0); playlist += be16(1); playlist += be16(0)
+        playlist += be16(pi.count); playlist += pi
+        var mpls: [UInt8] = []
+        mpls += Array("MPLS".utf8); mpls += Array("0200".utf8); mpls += be32(40); mpls += be32(0)
+        mpls += [UInt8](repeating: 0, count: 40 - mpls.count); mpls += playlist
+        var m2ts: [UInt8] = []
+        for _ in 0..<400 { m2ts += [0x00, 0x00, 0x00, 0x00, 0x47]; m2ts += [UInt8](repeating: 0x10, count: 187) }
+        return UDFFixture.make(mplsBytes: mpls, m2tsBytes: m2ts)
+    }
+
+    /// A DVD-Video image with no ISO9660 bridge: UDF only, `VIDEO_TS` holding `files` in order. Directories
+    /// live in the metadata partition as in `make`; each file's data is one run in the physical partition
+    /// from block 40, unless it is named in `fragmented`, whose two halves are recorded as runs that do not
+    /// continue each other.
+    /// metadata vblock layout: 1=FSD, 2=root EFE, 3=root data, 4=VIDEO_TS EFE, 5=VIDEO_TS data, 6+i=file EFE.
+    static func makeDVD(files: [(name: String, bytes: [UInt8])], fragmented: Set<String> = []) -> Data {
+        let partStart = 270
+        func phys(_ vblock: Int) -> Int { partStart + 2 + vblock }
+        var block = 40
+        var placed: [(name: String, ads: [UInt8], length: Int)] = []
+        var data: [(block: Int, bytes: [UInt8])] = []
+        for file in files {
+            let sectors = { (count: Int) in max(1, (count + ss - 1) / ss) }
+            if fragmented.contains(file.name) {
+                let half = (file.bytes.count / 2 / ss) * ss
+                let first = Array(file.bytes[0..<half]), second = Array(file.bytes[half...])
+                data.append((block, first))
+                let gap = block + sectors(first.count) + 1  // one block of nothing between the runs
+                data.append((gap, second))
+                placed.append((file.name, longAD(lenBytes: first.count, block: block, partRef: 0)
+                                          + longAD(lenBytes: second.count, block: gap, partRef: 0), file.bytes.count))
+                block = gap + sectors(second.count)
+            } else {
+                data.append((block, file.bytes))
+                placed.append((file.name, longAD(lenBytes: file.bytes.count, block: block, partRef: 0), file.bytes.count))
+                block += sectors(file.bytes.count)
+            }
+        }
+        var image = [UInt8](repeating: 0, count: (partStart + max(64, block + 1)) * ss)
+        func put(_ bytes: [UInt8], atSector s: Int) {
+            for (i, v) in bytes.enumerated() where i < ss { image[s*ss + i] = v }
+        }
+        func putV(_ bytes: [UInt8], vblock: Int) { put(bytes, atSector: phys(vblock)) }
+        for run in data {
+            for (i, v) in run.bytes.enumerated() { image[(partStart + run.block) * ss + i] = v }
+        }
+
+        var dirData = fid(location: 5, name: "", isDir: true, childBlock: 2, childPartRef: 1)
+        for (i, file) in placed.enumerated() {
+            putV(efe(location: 6 + i, fileType: 5, partRefOfSelf: 1, adType: 1, infoLen: file.length, ads: file.ads),
+                 vblock: 6 + i)
+            dirData += fid(location: 5, name: file.name, isDir: false, childBlock: 6 + i, childPartRef: 1)
+        }
+        precondition(dirData.count <= ss, "VIDEO_TS listing must fit one sector")
+        putV(padTo(dirData, ss), vblock: 5)
+        putV(efe(location: 4, fileType: 4, partRefOfSelf: 1, adType: 1, infoLen: dirData.count,
+                 ads: longAD(lenBytes: ss, block: 5, partRef: 1)), vblock: 4)
+
+        let rootData = fid(location: 3, name: "", isDir: true, childBlock: 2, childPartRef: 1)
+                     + fid(location: 3, name: "VIDEO_TS", isDir: true, childBlock: 4, childPartRef: 1)
+        putV(padTo(rootData, ss), vblock: 3)
+        putV(efe(location: 2, fileType: 4, partRefOfSelf: 1, adType: 1, infoLen: rootData.count,
+                 ads: longAD(lenBytes: ss, block: 3, partRef: 1)), vblock: 2)
+
+        var fsd = [UInt8](repeating: 0, count: ss)
+        tag(256, location: 1, into: &fsd)
+        fsd[400..<416] = ArraySlice(longAD(lenBytes: ss, block: 2, partRef: 1))
+        putV(fsd, vblock: 1)
+
+        writeVolume(into: &image, partStart: partStart)
+        return Data(image)
+    }
+
+    /// The volume around the metadata partition: its Metadata File, the LVD, the Partition Descriptor and
+    /// the AVDP. Shared by every image here; the metadata partition is physical blocks 2..33.
+    private static func writeVolume(into image: inout [UInt8], partStart: Int) {
+        func put(_ bytes: [UInt8], atSector s: Int) {
+            for (i, v) in bytes.enumerated() where i < ss { image[s*ss + i] = v }
+        }
         // --- Metadata File (E)FE at physical block 0 of partition 0 (sector partStart) ---
         // one extent: metadata partition = physical blocks 2.. (short_ad, partition-relative)
         let metaExtentBlocks = 32
@@ -203,7 +326,7 @@ enum UDFFixture {
         tag(5, location: 257, into: &pd)
         pd[22..<24] = ArraySlice(le16(0))                     // PartitionNumber 0
         pd[188..<192] = ArraySlice(le32(partStart))           // PartitionStartingLocation
-        pd[192..<196] = ArraySlice(le32(128))                 // PartitionLength (sectors, ample)
+        pd[192..<196] = ArraySlice(le32(max(128, image.count / ss - partStart))) // PartitionLength
         put(pd, atSector: 257)
 
         // --- AVDP (sector 256) -> VDS at sector 257, length 2 sectors ---
@@ -211,8 +334,6 @@ enum UDFFixture {
         tag(2, location: 256, into: &avdp)
         avdp[16..<24] = ArraySlice(extentAD(lenBytes: 2*ss, location: 257)) // MainVDS extent
         put(avdp, atSector: 256)
-
-        return Data(image)
     }
 
     static func padTo(_ b: [UInt8], _ n: Int) -> [UInt8] {

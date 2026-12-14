@@ -3,7 +3,12 @@ import AetherEngine
 
 // MARK: - serve
 
-func runServe(url: URL, dvModeAvailable: Bool, nativeSubsIndex: Int? = nil) -> Never {
+func runServe(url: URL, dvModeAvailable: Bool, forceDVWithoutDisplay: Bool = false,
+              dolbyVisionHandling: DolbyVisionHandling = .automatic,
+              nativeSubsIndex: Int? = nil, startPosition: Double? = nil,
+              audioDelayMs: Int = 0, iFrames: Bool = false,
+              objectAudioRendering: ObjectAudioRendering = .off, audioStreamIndex: Int32? = nil,
+              stereo: StereoPresentation? = nil, untaggedColor: UntaggedVideoColor = .standard) -> Never {
     EngineLog.handler = { line in
         let timestamp = ISO8601DateFormatter.string(
             from: Date(),
@@ -14,17 +19,51 @@ func runServe(url: URL, dvModeAvailable: Bool, nativeSubsIndex: Int? = nil) -> N
     }
 
     var flagSuffix = dvModeAvailable ? "" : " [--no-dv]"
+    if forceDVWithoutDisplay { flagSuffix += " [--force-dv]" }
+    if dolbyVisionHandling == .baseLayerOnly { flagSuffix += " [--dv-base-layer]" }
     if let idx = nativeSubsIndex { flagSuffix += " [--native-subs \(idx)]" }
-    print("aetherctl serve: \(url.absoluteString)\(flagSuffix)")
+    if let pos = startPosition { flagSuffix += " [--start-position \(pos)]" }
+    if audioDelayMs != 0 { flagSuffix += " [--audio-delay \(audioDelayMs)]" }
+    if iFrames { flagSuffix += " [--iframes]" }
+    switch objectAudioRendering {
+    case .apac(let layout): flagSuffix += " [--atmos-bed \(layout.rawValue)]"
+    case .lpcm(let layout): flagSuffix += " [--atmos-bed \(layout.rawValue) --bed-format lpcm]"
+    case .render(let layout): flagSuffix += " [--atmos-bed \(layout.rawValue) --bed-format auto]"
+    case .off: break
+    }
+    if let audioStreamIndex { flagSuffix += " [--audio-index \(audioStreamIndex)]" }
+    if let stereo { flagSuffix += " [--stereo \(stereo)]" }
+    if untaggedColor != .standard { flagSuffix += " [--untagged-color \(untaggedColor)]" }
+    print(EngineLog.redacted("aetherctl serve: \(url.absoluteString)\(flagSuffix)"))
     print("")
 
     let engine = HLSVideoEngine(
         url: url,
-        dvModeAvailable: dvModeAvailable
+        dvModeAvailable: dvModeAvailable,
+        forceDolbyVisionOnNonDVDisplay: forceDVWithoutDisplay,
+        dolbyVisionHandling: dolbyVisionHandling,
+        // AE#532: a session gates this on its own probe; the harness has none, so it asks the audit
+        // for the whole verdict. A source with nothing to correct never gets past the gate inside.
+        dolbyVisionRPUProfile: DolbyVisionRecordAudit.rpuCorrection(url: url),
+        audioSourceStreamIndexOverride: audioStreamIndex,
+        objectAudioRendering: objectAudioRendering,
+        // nil (no flag) is the session as this system gets it; a flag resolves it as visionOS would.
+        stereoPresentation: stereo ?? .automatic,
+        stereoOnAnySystem: stereo != nil,
+        untaggedVideoColor: untaggedColor
     )
-    // Request native mov_text track before start() so the muxer's init moov declares it (#55). Must precede start().
+    // Resume anchor exactly like AetherEngine.loadNative's load(startPosition:) (#99 repro).
+    engine.initialStartSeconds = startPosition
+    // AE#464: every muxer this session builds writes its audio timestamps with this offset. Set
+    // before start(), like the resume anchor above, because the first producer is built inside it.
+    engine.audioDelaySeconds = Double(audioDelayMs) / 1000.0
+    // Enable native WebVTT subtitle renditions before start() so the master declares the SUBTITLES group (#55). Must precede start().
     if nativeSubsIndex != nil {
         engine.requestNativeSubtitleTrack()
+    }
+    // AE#682: the LoadOptions.serveIFramePlaylist path. Must precede start().
+    if iFrames {
+        engine.requestIFramePlaylist()
     }
     let playbackURL: URL
     do {
@@ -36,7 +75,7 @@ func runServe(url: URL, dvModeAvailable: Bool, nativeSubsIndex: Int? = nil) -> N
     // Attach cue stores for all declared text tracks after start (#55 all-tracks). Legacy --native-subs N kept for CLI compat; ALL non-bitmap tracks are now declared.
     if nativeSubsIndex != nil {
         let languages = engine.attachAllNativeSubtitleStores()
-        print("[native-subs] \(languages.count) mov_text track(s) declared in init moov, cue stores attached")
+        print("[native-subs] \(languages.count) WebVTT SUBTITLES rendition(s) declared in the master, cue stores attached")
         print("[native-subs] languages: \(languages.map { $0 ?? "und" })")
         print("[native-subs] use a full AetherEngine session to feed cues via the native multi-decode reader")
     }
@@ -66,7 +105,8 @@ func runServe(url: URL, dvModeAvailable: Bool, nativeSubsIndex: Int? = nil) -> N
 
 // MARK: - validate
 
-func runValidate(url: URL, dvModeAvailable: Bool) -> Int32 {
+func runValidate(url: URL, dvModeAvailable: Bool, forceDVWithoutDisplay: Bool = false,
+                 dolbyVisionHandling: DolbyVisionHandling = .automatic) -> Int32 {
     EngineLog.handler = { line in
         let timestamp = ISO8601DateFormatter.string(
             from: Date(),
@@ -76,13 +116,18 @@ func runValidate(url: URL, dvModeAvailable: Bool) -> Int32 {
         print("[\(timestamp)] \(line)")
     }
 
-    let flagSuffix = dvModeAvailable ? "" : " [--no-dv]"
-    print("aetherctl validate: \(url.absoluteString)\(flagSuffix)")
+    var flagSuffix = dvModeAvailable ? "" : " [--no-dv]"
+    if forceDVWithoutDisplay { flagSuffix += " [--force-dv]" }
+    if dolbyVisionHandling == .baseLayerOnly { flagSuffix += " [--dv-base-layer]" }
+    print(EngineLog.redacted("aetherctl validate: \(url.absoluteString)\(flagSuffix)"))
     print("")
 
     let engine = HLSVideoEngine(
         url: url,
-        dvModeAvailable: dvModeAvailable
+        dvModeAvailable: dvModeAvailable,
+        forceDolbyVisionOnNonDVDisplay: forceDVWithoutDisplay,
+        dolbyVisionHandling: dolbyVisionHandling,
+        dolbyVisionRPUProfile: DolbyVisionRecordAudit.rpuCorrection(url: url)
     )
     let playbackURL: URL
     do {

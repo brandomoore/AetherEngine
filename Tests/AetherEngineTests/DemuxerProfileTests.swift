@@ -2,6 +2,59 @@ import Testing
 @testable import AetherEngine
 
 struct DemuxerProfileTests {
+    @Test("Packet preparation prohibits decoder opens without changing playback or metadata probes")
+    func preparationDoesNotDecode() {
+        let limits = ProbeLimits(maxInputBytes: 12345)
+        let profile = AetherEngine.preparationOpenProfile(limits: limits)
+        #expect(!profile.allowsProbeDecoding)
+        #expect(!profile.auditsRecordlessDolbyVision)
+        #expect(profile.probesize == limits.maxInputBytes)
+        #expect(profile.skipsDurationEstimate(hasDeclaredDiscTitle: false))
+        #expect(!profile.skipStreamInfo)
+        #expect(!DemuxerOpenProfile.labelsWithoutCompositionRepair.contains(profile.readerLabel))
+        #expect(DemuxerOpenProfile.playback.allowsProbeDecoding)
+        #expect(!DemuxerOpenProfile.playback.skipsDurationEstimate(hasDeclaredDiscTitle: false))
+        #expect(AetherEngine.probeOpenProfile(limits: limits).allowsProbeDecoding)
+    }
+
+    @Test("A larger preparation allowance funds packet reads, not full playback stream analysis")
+    func preparationKeepsOpeningShallow() {
+        let limits = ProbeLimits(maxInputBytes: 28 * 1024 * 1024, maxPackets: 4096, timeBudget: 20)
+        let profile = AetherEngine.preparationOpenProfile(limits: limits)
+        #expect(profile.probesize == DemuxerOpenProfile.stillExtraction.probesize)
+        #expect(profile.maxAnalyzeDuration == DemuxerOpenProfile.stillExtraction.maxAnalyzeDuration)
+        #expect(profile.probesize < limits.maxInputBytes)
+        #expect(profile.maxAnalyzeDuration < DemuxerOpenProfile.playback.maxAnalyzeDuration)
+        #expect(profile.skipsDurationEstimate(hasDeclaredDiscTitle: false))
+        let metadataProfile = AetherEngine.probeOpenProfile(limits: limits)
+        #expect(profile.avioChunkSize == metadataProfile.avioChunkSize)
+        #expect(profile.avioPrefetch == metadataProfile.avioPrefetch)
+        #expect(profile.avioRequestTimeout == metadataProfile.avioRequestTimeout)
+        #expect(profile.avioMaxRetries == metadataProfile.avioMaxRetries)
+        #expect(!metadataProfile.skipsDurationEstimate(hasDeclaredDiscTitle: false))
+        #expect(!DemuxerOpenProfile.restartReopen.skipsDurationEstimate(hasDeclaredDiscTitle: false))
+    }
+
+    @Test("Preparation warms duration tails only for recognized titles, never sequential sources",
+          arguments: [false, true])
+    func preparationDurationEstimatePolicy(hasDeclaredDiscTitle: Bool) {
+        let limits = ProbeLimits()
+        let preparation = AetherEngine.preparationOpenProfile(limits: limits)
+        #expect(preparation.skipsDurationEstimate(hasDeclaredDiscTitle: hasDeclaredDiscTitle)
+                == !hasDeclaredDiscTitle)
+        #expect(!preparation.allowsProbeDecoding)
+        #expect(preparation.probesize == 2 * 1024 * 1024)
+        #expect(preparation.maxAnalyzeDuration == 2 * 1_000_000)
+        #expect(preparation.withSequentialOrigin(true, declaredDuration: 600)
+            .skipsDurationEstimate(hasDeclaredDiscTitle: hasDeclaredDiscTitle))
+        #expect(!DemuxerOpenProfile.playback.skipsDurationEstimate(hasDeclaredDiscTitle: hasDeclaredDiscTitle))
+        #expect(DemuxerOpenProfile.playback.withSequentialOrigin(true, declaredDuration: 600)
+            .skipsDurationEstimate(hasDeclaredDiscTitle: hasDeclaredDiscTitle))
+        #expect(!AetherEngine.probeOpenProfile(limits: limits)
+            .skipsDurationEstimate(hasDeclaredDiscTitle: hasDeclaredDiscTitle))
+        #expect(!DemuxerOpenProfile.restartReopen.skipsDurationEstimate(hasDeclaredDiscTitle: hasDeclaredDiscTitle))
+    }
+
     @Test("playback profile keeps the large probe budget + prefetch")
     func playbackDefaults() {
         let p = DemuxerOpenProfile.playback
@@ -168,5 +221,33 @@ extension DemuxerProfileTests {
         #expect(p.avioChunkSize == DemuxerOpenProfile.playback.avioChunkSize)
         #expect(p.avioRequestTimeout == DemuxerOpenProfile.playback.avioRequestTimeout)
         #expect(p.avioMaxRetries == DemuxerOpenProfile.playback.avioMaxRetries)
+    }
+
+    /// #93 residual latency: the reopen open reads only the header + the bounded find_stream_info
+    /// probe, then the producer seeks to the target and streams from there on its own connection, so
+    /// the open-ended `bytes=0-` GET (which an origin can serve as a slow dribble: device trace, one
+    /// offset=0 read spending stallWaits=14/20.5 s while a bounded sibling range answered ~300 ms) is
+    /// pure cost. The reopen therefore bounds the open connection to comfortably above the probe
+    /// budget so the header + probe still fit inside one fast finite range.
+    @Test("restartReopen bounds the open connection above its probe budget")
+    func restartReopenBoundsOpenConnection() {
+        let p = DemuxerOpenProfile.restartReopen
+        #expect(p.boundedInitialFetch != nil)
+        // Must cover the header + the full find_stream_info probe (plus AVIO-buffer straddle margin).
+        #expect((p.boundedInitialFetch ?? 0) > p.probesize)
+    }
+
+    /// The bound is scoped to the reopen alone. Playback must keep streaming from byte 0 open-ended
+    /// (it plays forward from the start), and neither the still-extraction nor the subtitle side
+    /// demuxer opens should acquire a finite open range.
+    @Test("every non-reopen profile keeps the open-ended `bytes=0-` open")
+    func nonReopenProfilesStayOpenEnded() {
+        #expect(DemuxerOpenProfile.playback.boundedInitialFetch == nil)
+        #expect(DemuxerOpenProfile.stillExtraction.boundedInitialFetch == nil)
+        #expect(DemuxerOpenProfile.subtitleSideDemuxer(
+            callerProbesize: nil, callerMaxAnalyzeDuration: nil).boundedInitialFetch == nil)
+        // withProbeBudget must not fabricate a bound when the receiver had none.
+        #expect(DemuxerOpenProfile.playback.withProbeBudget(
+            probesize: 1, maxAnalyzeDuration: nil).boundedInitialFetch == nil)
     }
 }

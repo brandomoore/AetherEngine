@@ -8,6 +8,7 @@ import Foundation
 /// stale index against the coalescer's newer target, and a re-request for the index a restart
 /// JUST targeted must wait for the fresh producer instead of tearing it down (device: three
 /// back-to-back restarts at the same index, one dropped frame each).
+@Suite(.offCooperativePool)
 struct SegmentFetchWaitTests {
 
     private final class Recorder: @unchecked Sendable {
@@ -120,6 +121,28 @@ struct SegmentFetchWaitTests {
         #expect(elapsed >= 0.3)
     }
 
+    @Test("a fetch riding a restart that outlives close() returns instead of spinning")
+    func rideStopsWhenCacheCloses() {
+        let cache = SegmentCache(forwardWindow: 10, backwardWindow: 10)
+        storeAbove(cache, range: 45...50)
+        cache.close()
+        let recorder = Recorder()
+        let polls = PollCounter()
+        let provider = VideoSegmentProvider(
+            cache: cache, segments: segments(60), codecsString: "hvc1", supplementalCodecs: nil,
+            resolution: (1920, 1080), videoRange: .sdr, frameRate: 24.0, hdcpLevel: nil,
+            sourceBitrate: 8_000_000,
+            restartHandler: { idx in recorder.record(idx) },
+            restartActivity: { _ = polls.increment(); return true },
+            initialRestartIndex: 0,
+            repositionWaitSlice: 0.05,
+            repositionRideCapSeconds: 30.0
+        )
+        let served = provider.mediaSegment(at: 40)
+        #expect(served == nil)
+        #expect(polls.increment() <= 3)
+    }
+
     @Test("resume-anchored provider cold-waits at the anchor instead of restarting the producer")
     func resumeAnchorColdStart() {
         let cache = SegmentCache(forwardWindow: 10, backwardWindow: 10)
@@ -129,10 +152,50 @@ struct SegmentFetchWaitTests {
         // initialRestartIndex the cold-start heuristic (abs(index - 0) > 2) restarted it immediately.
         let provider = makeProvider(cache: cache, recorder: recorder, activity: .never(),
                                     initialRestartIndex: 40)
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) {
+        // The anchored cold path polls no hooks, so the mid-wait delivery needs a timer. A
+        // dedicated thread, NOT DispatchQueue.asyncAfter: on an oversubscribed CI runner the
+        // GCD timer was delayed past the entire 30 s cold-wait budget and this test failed
+        // three runs in a row (2026-07-16) while kernel-scheduled threads kept running.
+        Thread.detachNewThread {
+            Thread.sleep(forTimeInterval: 0.25)
             cache.store(index: 40, data: Data(repeating: 0x11, count: 8))
         }
         let served = provider.mediaSegment(at: 40)
+        #expect(served != nil)
+        #expect(recorder.all.isEmpty)
+    }
+
+    /// An audio switch near the end of a film reopened the session at 54.90 s, so its producer was
+    /// anchored at seg8, and AVPlayer then asked for seg6 first. The empty-cache branch read any index
+    /// within two of the anchor as a cold start and waited for the producer, which never writes below
+    /// its anchor: `seg6: cache miss after 30005ms`, 30 s of black, then the restart.
+    @Test("an empty-cache fetch below the producer's anchor restarts at once")
+    func belowAnchorColdFetchRestarts() {
+        let cache = SegmentCache(forwardWindow: 10, backwardWindow: 10)
+        defer { cache.close() }
+        let recorder = Recorder()
+        let provider = makeProvider(cache: cache, recorder: recorder, activity: .never(),
+                                    initialRestartIndex: 8, storeOnRestart: true)
+        let start = DispatchTime.now()
+        let served = provider.mediaSegment(at: 6)
+        let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e9
+        #expect(served != nil)
+        #expect(recorder.all == [6])
+        #expect(elapsed < 5)
+    }
+
+    @Test("an empty-cache fetch just above the producer's anchor still waits for it")
+    func aboveAnchorColdFetchWaits() {
+        let cache = SegmentCache(forwardWindow: 10, backwardWindow: 10)
+        defer { cache.close() }
+        let recorder = Recorder()
+        let provider = makeProvider(cache: cache, recorder: recorder, activity: .never(),
+                                    initialRestartIndex: 8)
+        Thread.detachNewThread {
+            Thread.sleep(forTimeInterval: 0.25)
+            cache.store(index: 10, data: Data(repeating: 0x22, count: 8))
+        }
+        let served = provider.mediaSegment(at: 10)
         #expect(served != nil)
         #expect(recorder.all.isEmpty)
     }
@@ -265,15 +328,23 @@ extension SegmentFetchWaitTests {
 /// #93 residual: an index the ACTIVE producer covers must never be fired or backstopped away.
 extension SegmentFetchWaitTests {
     private func makeCoverageProvider(cache: SegmentCache, recorder: Recorder,
-                                      producerBase: Int?) -> VideoSegmentProvider {
+                                      producerBase: Int?,
+                                      sparseHoleWaitSlice: TimeInterval = 2.0,
+                                      storeOnRestart: Bool = false) -> VideoSegmentProvider {
         VideoSegmentProvider(
             cache: cache, segments: segments(60), codecsString: "hvc1", supplementalCodecs: nil,
             resolution: (1920, 1080), videoRange: .sdr, frameRate: 24.0, hdcpLevel: nil,
             sourceBitrate: 8_000_000,
-            restartHandler: { idx in recorder.record(idx) },
+            restartHandler: { [weak cache] idx in
+                recorder.record(idx)
+                if storeOnRestart {
+                    cache?.store(index: idx, data: Data(repeating: 0x55, count: 8))
+                }
+            },
             restartActivity: { false },
             activeProducerBase: { producerBase },
             repositionWaitSlice: 0.05,
+            sparseHoleWaitSlice: sparseHoleWaitSlice,
             repositionRideCapSeconds: 5.0
         )
     }
@@ -329,6 +400,52 @@ extension SegmentFetchWaitTests {
         storeAbove(cache, range: 55...58)
         _ = provider.mediaSegment(at: 40)
         #expect(recorder.all == [40])
+    }
+
+    @Test("an interior sparse-cache hole restarts immediately when the producer cannot reach it")
+    func sparseHoleOutsideCoverageRestartsImmediately() {
+        let cache = SegmentCache(forwardWindow: 60, backwardWindow: 60)
+        defer { cache.close() }
+        let recorder = Recorder()
+        cache.store(index: 0, data: Data(repeating: 0x10, count: 8))
+        cache.store(index: 50, data: Data(repeating: 0x50, count: 8))
+        let provider = makeCoverageProvider(
+            cache: cache, recorder: recorder, producerBase: 55,
+            sparseHoleWaitSlice: 30.0, storeOnRestart: true)
+
+        let start = DispatchTime.now()
+        let served = provider.mediaSegment(at: 40)
+        let elapsed = Double(
+            DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e9
+
+        #expect(served != nil)
+        #expect(recorder.all == [40])
+        // A waiting fetch would sit out the whole 30 s slice; 10 s leaves a loaded runner room.
+        #expect(elapsed < 10)
+    }
+
+    @Test("an interior sparse-cache hole waits when the active producer covers it")
+    func sparseHoleInsideCoverageWaits() {
+        let cache = SegmentCache(forwardWindow: 60, backwardWindow: 60)
+        defer { cache.close() }
+        let recorder = Recorder()
+        cache.store(index: 0, data: Data(repeating: 0x10, count: 8))
+        cache.store(index: 50, data: Data(repeating: 0x50, count: 8))
+        // Use a kernel-scheduled thread rather than a GCD timer: the macOS CI runner
+        // can starve global-queue timers past a short wait slice when the Swift Testing
+        // suites run concurrently. The slice returns as soon as the segment lands.
+        Thread.detachNewThread {
+            Thread.sleep(forTimeInterval: 0.05)
+            cache.store(index: 40, data: Data(repeating: 0x40, count: 8))
+        }
+        let provider = makeCoverageProvider(
+            cache: cache, recorder: recorder, producerBase: 38,
+            sparseHoleWaitSlice: 30.0)
+
+        let served = provider.mediaSegment(at: 40)
+
+        #expect(served != nil)
+        #expect(recorder.all.isEmpty)
     }
 }
 

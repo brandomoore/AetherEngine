@@ -1,245 +1,603 @@
 # Architecture
 
-How AetherEngine is put together: the three playback pipelines, the source-file map, and the dependency surface. For the public API and integration, see the [README](../README.md); for format and codec depth, [docs/formats.md](formats.md).
+AetherEngine is a video and audio playback engine for Apple platforms. A host app gives it a URL or a byte source. The engine opens it with libavformat (FFmpeg's container library), picks a playback pipeline, and publishes one set of observable state, whichever pipeline runs. That state lives in `@Published` properties on the `@MainActor` `AetherEngine` facade.
+
+This page is the overview for a new contributor: the pipelines in one picture, how a load picks one, the state a host sees, and which thread owns what. Depth lives in two companion pages and a file map:
+
+- [architecture-native.md](architecture-native.md): the native AVPlayer route (segment plan, restarts, seeks, remote HLS, ingest, DASH, trick play, backgrounding, Now Playing, source connections, live sources).
+- [architecture-software.md](architecture-software.md): the software host (decoders, clock, upscaling, Dolby Vision FEL, audio tap, the compressed packet cache).
+- [source-map.md](source-map.md): which file owns what.
+
+For using the engine, see [guide.md](guide.md) and [api.md](api.md). For format and codec details, see [formats.md](formats.md).
+
+## Plozz fork ownership
+
+The dynamic engine keeps Rust implementation symbols private while retaining its
+Swift and decoder C interfaces. This lets ordinary dead stripping remove unreachable
+process-launch wrappers; hosts must still audit the final embedded binaries.
+
+Media-selection getters use `NativeMediaSelectionReader` off the UI actor, with
+two process-wide reader slots and a 0.5-second waiter deadline. Timeout is not an
+empty selection and does not free a still-running reader. Consumers recheck item,
+cancellation and selection ownership after awaiting a snapshot.
+
+Resume preroll below a VOD mount is not a native scrub: it keeps coalesced restart
+ownership without starting a backward-landing watch. Genuine scrubs after transport
+starts retain that watch. Authored source intervals use renderer-owned endpoints.
+
+`AetherEngine+SourcePreparation.swift` performs bounded, demux-only custom-source
+preparation on the presentation axis, retaining no demuxer. `AACSampleTimeline`
+detects accumulated MP4 audio-clock drift; the bridge resamples against timestamps,
+resets at seeks and drains at EOF. Active-picture analysis stays opt-in and
+generation-scoped; see [API](api.md) for availability and ownership.
+
+**Words this page uses.**
+
+- **Host app**: the app that embeds the engine.
+- **Playback host** (or just "host" in a type name such as `NativeAVPlayerHost`): the engine object that runs one pipeline for one session. Each session has exactly one.
+- **Demuxer**: the code that opens a container (MKV, MP4, MPEG-TS) and splits it into audio, video and subtitle packets. Here that is `Demuxer`, built on libavformat.
+- **Route**: the pipeline a session runs on, named by `videoRoute`.
+
+Contents:
+
+- [The engine in one picture](#the-engine-in-one-picture)
+- [Playback pipelines](#playback-pipelines)
+  - [How a load picks a route](#how-a-load-picks-a-route)
+  - [Audio-only pipeline](#audio-only-pipeline-music-podcasts-audiobooks)
+- [Published state](#published-state)
+  - [Playback status](#playback-status-playbackphase)
+  - [Effective video route](#effective-video-route-videoroute)
+- [Threads and owners](#threads-and-owners)
+  - [Byte-reader callback scheduling](#byte-reader-callback-scheduling)
+  - [Blocking work and the cooperative pool](#blocking-work-and-the-cooperative-pool)
+  - [Subtitle recognition scheduling](#subtitle-recognition-scheduling)
+- [Dependencies](#dependencies)
+- [Where to read next](#where-to-read-next)
+
+## The engine in one picture
+
+```
+                               Host app (SwiftUI / UIKit / AVKit)
+                                   │  load / play / seek     ▲  @Published state, clock,
+                                   ▼                         │  seekEvents, subtitle cues
+                    ┌──────────────────────────────────────────────────────────┐
+                    │  AetherEngine  (@MainActor facade, one per player)       │
+                    │  routing at load · published state · Now Playing         │
+                    └──────────────────────────────────────────────────────────┘
+                         │ one host per session (TransportControllable)
+       ┌─────────────────┼───────────────────────────┬───────────────────────────┐
+       ▼                 ▼                           ▼                           ▼
+ NativeAVPlayerHost   NativeAVPlayerHost      SoftwarePlaybackHost        AudioAVPlayerHost
+ .loopback            .remoteBypass           .software                   AudioPlaybackHost
+       │                 │                           │                    .audio
+       ▼                 ▼                           ▼                           │
+ Demuxer (AVIOReader)  AVPlayer on the        Demuxer (AVIOReader)        AVPlayer on the URL,
+       │               origin's playlist             │                    or Demuxer + AudioDecoder
+       ▼                                     ┌───────┴────────┐           into a sample-buffer
+ HLSVideoEngine:                             ▼                ▼           audio renderer
+ HLSSegmentProducer                    video decoders    audio producer
+ → SegmentCache                        (dav1d, libavcodec, (PCM, E-AC-3 JOC,
+ → VideoSegmentProvider                 VideoToolbox,      object-audio bed)
+ → HLSLocalServer (loopback HTTP)       dual-layer FEL)         │
+       │                                     ▼                  ▼
+       ▼                               SampleBufferRenderer · AudioOutput
+    AVPlayer                           (synchronizer = master clock)
+
+ Subtitles: the demuxer's subtitle packets (and sidecar files) become cues the
+ engine publishes for the host to draw; on .remoteBypass AVPlayer draws them.
+```
+
+Every route reads the source through the same `Demuxer`, except the two that hand a URL straight to AVPlayer (`.remoteBypass` and the AVPlayer audio host). Network sources reach the demuxer through `AVIOReader`, the engine's own HTTP byte reader. A local path is opened by libavformat itself. The rules for source connections are in [architecture-native.md, Source connections](architecture-native.md#source-connections).
+
+Two more terms from the picture:
+
+- **Loopback server** (`HLSLocalServer`): a small HTTP server inside the app, on the device's loopback address. AVPlayer only plays HLS from a URL, so the engine serves its own HLS to AVPlayer this way.
+- **Producer** (`HLSSegmentProducer`): the thread that reads packets from the demuxer, cuts them into HLS segments and stores them in the segment cache for the loopback server to hand out.
 
 ## Playback pipelines
 
-AetherEngine has three playback pipelines, picked once at `load(url:)`: the audio-only path when `LoadOptions.audioOnly` is set, otherwise the native or software video path based on the source's video codec.
+A session runs one pipeline at a time. `videoRoute` names it, so the docs, the code and the published state share one vocabulary:
 
-### Native AVPlayer pipeline (default)
+| `videoRoute` | Host | What runs | In depth |
+| --- | --- | --- | --- |
+| `.loopback` | `NativeAVPlayerHost` + `HLSVideoEngine` | The engine demuxes the source, remuxes it into HLS-fMP4 (HLS with fragmented MP4 segments), serves it from a local HTTP server, and `AVPlayer` decodes. The default for video. | [Native AVPlayer pipeline](architecture-native.md#native-avplayer-pipeline-default) |
+| `.remoteBypass` | `NativeAVPlayerHost` | `AVPlayer` plays a remote HLS playlist directly. No demuxer, no local media server. | [Native route variants](architecture-native.md#native-route-variants) |
+| `.software` | `SoftwarePlaybackHost` | The engine decodes video and audio itself and presents through `AVSampleBufferDisplayLayer` and `AVSampleBufferAudioRenderer`. | [Software decoder pipeline](architecture-software.md#software-decoder-pipeline) |
+| `.audio` | `AudioAVPlayerHost` or `AudioPlaybackHost` | Audio only: a bare `AVPlayer`, or libavcodec into a sample-buffer audio renderer. | [Audio-only pipeline](#audio-only-pipeline-music-podcasts-audiobooks) |
+| `.none` | none | No session. | |
 
-Demux the source with libavformat, re-mux the elementary streams on the fly into HLS-fMP4, serve them from a local HTTP server on `127.0.0.1:<port>`, point `AVPlayer` at the playlist. Apple's stack does all decode, all HDR / Dolby Vision signaling over HDMI, all audio routing. This is the path for HEVC and H.264, which is what AVPlayer's HLS-fMP4 pipeline reliably accepts. Atmos passthrough, DV HDMI handshake, HDR10 / HDR10+ system-side tone-mapping all live on this path.
+Host apps see the same `@Published` state on every route.
 
-```
-Source URL ──► Demuxer ──► HLSSegmentProducer ──► SegmentCache ──► HLSLocalServer
-                                                                         │
-                                                                         ▼
-                                                                     AVPlayer
-                                                                         │
-                                                                         ├─► VideoToolbox (HW decode)
-                                                                         └─► AVR / speakers (Atmos via MAT 2.0)
-```
+### How a load picks a route
 
-Why HLS-fMP4 for the native path instead of feeding `AVPlayer` the source URL directly: AVPlayer's progressive-download path won't accept arbitrary MKV containers, and even for MP4 sources it's brittle around Dolby Vision sample-description quirks and EAC3 `dec3` box variants. The HLS-fMP4 wrapper is the most permissive surface AVPlayer exposes; libavformat's `hls` muxer produces bytes byte-identical to `ffmpeg -f hls -hls_segment_type fmp4`, which is what Apple's HLS spec is defined against.
+The engine picks at load (`load(url:)` / `load(source:)`), in this order:
 
-The playlist's segment boundaries come from a keyframe-aligned plan that mirrors the `hls` muxer's cut algorithm (segment N ends at the first IRAP at-or-after `(N+1) * targetSegmentDuration`), built in `HLSVideoEngine+SegmentPlanning.swift`. It needs the source's keyframe positions, which for MKV / MP4 come from a brief cue prewarm (a bounded seek that loads the Cues / `stss` index) and for MPEG-TS / M2TS come only from whatever `avformat_find_stream_info` plus that seek happened to scan. `keyframeIndexIsTrustworthy` gates the plan on two witnesses before trusting that index, falling back to a uniform-stride plan otherwise: the largest **gap** between consecutive keyframes must stay under a cap (a clustered TS index gaps by thousands of seconds; trusting it builds a multi-thousand-second first segment the `frag_custom` muxer buffers whole in RAM, #64), and the **coverage** from first to last indexed keyframe must span at least one `targetSegmentDuration`. The coverage check catches a remote MKV whose Cues tail read fails: the prewarm loads nothing, only the open-time keyframes survive bunched in the first few seconds, their gaps are tiny so the gap check passes, yet no keyframe reaches the first segment boundary, so the keyframe planner would degenerate to a single whole-file segment AVPlayer loads zero tracks from (`kFigAssetError_TrackNotFound`, #91). The uniform fallback anchors segment 0 at the content start so a late-starting title doesn't advertise empty leading segments.
+1. **Audio-only**, when `LoadOptions.audioOnly` is set.
+2. Otherwise **by the video codec** (`VideoRoutingPolicy`).
+   - The native side is an allowlist of what AVPlayer's HLS-fMP4 pipeline reliably accepts: HEVC, progressive H.264 and, on devices with a hardware AV1 decoder, AV1 (not on tvOS, AE#1144).
+   - Everything else goes to the software host: AV1 without hardware decode or on tvOS, VP9, VP8, MPEG-4 Part 2, MPEG-2, VC-1, interlaced H.264 (for deinterlacing, except while an AirPlay receiver that shows video holds the route, AE#1070), profiles VideoToolbox cannot decode, and every other codec.
+   - The full per-codec table, with the reason for each row, is in [formats.md, Software decode](formats.md#software-decode) and [Hardware decode](formats.md#hardware-decode).
+3. **How the source reaches AVPlayer.** Remote HLS can go to AVPlayer directly. HLS the engine reads itself feeds the loopback. MPEG-DASH becomes a virtual MP4 file. See [Native route variants](architecture-native.md#native-route-variants).
+4. **Optional stages**, all opt-in: low-resolution upscaling, picture processing (the HDR10 tone map) and Dolby Vision FEL composition (all three can move a session onto the software path), the FEL curve fold, rendered object audio, the I-frame rendition and live recording. See [Optional video stages](architecture-software.md#optional-video-stages), [Audio routes and object audio](architecture-native.md#audio-routes-and-object-audio), [Trick play and scrub stills](architecture-native.md#trick-play-and-scrub-stills) and [Live recording](architecture-native.md#live-recording).
 
-At runtime the producer honors those boundaries with a keyframe-gated, decode-order cut (`VODSegmentCutter`): a segment opens only at the IRAP whose PTS reaches the next boundary, so the IRAP is the segment's first sample and its open-GOP leading pictures stay with it, matching the live path and the `hls` muxer. The earlier routing keyed each packet to a segment by its DTS against the PTS-valued boundaries, so under B-frame reorder a keyframe whose DTS trailed its PTS fell into the previous segment and the next one started mid-GOP, decode-dependent on its predecessor; a fresh decode at that boundary (rebuffer recovery) surfaced it as transient blocky corruption (#92).
+A few recoveries move a running session to another pipeline:
 
-Seeks are demand-driven: `AVPlayer` just fetches segments at the new position, and `VideoSegmentProvider` only tears the producer down and re-anchors it at the requested index (`restartHandler`, burst-coalesced by `RestartCoalescer`) when the request cannot be served from `SegmentCache`. A restart is the expensive path (it re-seeks the demuxer, slow on remote sources, #93), so for VOD the cache retains already-produced segments beyond its hard `[target - backwardWindow, target + forwardWindow]` window under a byte budget (2 GiB, clamped to a quarter of the tmp volume's free capacity), evicting farthest-from-target first once it fills. A seek back into the retained span, and the forward march that follows it, is then a pure cache hit with zero producer restarts; only a seek into never-produced content restarts. Live sessions keep window-only pruning, since the sliding playlist has already dropped everything behind the window. Restarts on a slow link are further contained (#93 residual): a fetch that is waiting for an in-flight restart rides its progress instead of burning a fixed retry budget into a 503 (and never re-fires a restart at its own stale index), the wedged-restart fresh reopen skips `find_stream_info` (the session already holds saved codec configs and the segment plan), lazy native subtitle readers defer while a restart executes, and the FIRST producer of a resumed session anchors directly at the resume segment instead of producing seg0 into an immediate teardown.
+- **Software escalation** (`SoftwarePathEscalation`): CoreMedia refuses the media mid-session, so the engine rebuilds the session on the software host.
+- **Remote HLS carriage fallback** (`RemoteHLSIngestFallback`): AVPlayer cannot play a remote HLS stream directly, so the engine reads it itself and serves it through the loopback.
+- **Return from the upscale or picture processing route**: the stage gives up and the session goes back to native.
 
-When a restart does run, it must reproduce segments on the SAME media timeline the continuous run gave them: the loopback's contract with AVPlayer is "static VOD server", and AVPlayer anchors fMP4 segments by their `tfdt`. Each restart allocates a fresh mp4 muxer, and movenc zero-bases a new instance's timeline by default, so a restart-produced segment used to carry `tfdt=0` while the playlist placed it at its plan offset: an implicit timeline discontinuity on every restart, papered over for plain playback but fatal to ancillary consumers (AVKit's legible renderer detaches mid-PiP, Sodalite#32; playhead/loaded-range decoupling, #93). The muxer therefore sets `movflags +frag_discont` with `avoid_negative_ts=disabled` so `tfdt` carries the producer's absolute output timestamps, the restart audio gate inherits the session shift (video shift rescaled) instead of snapping audio onto the video seam, and leading head-of-stream audio that would map below 0 is dropped (the muxer no longer absorbs negative timestamps). A restarted segment is byte-identical to its continuous twin modulo the per-muxer `mfhd` sequence number (pinned by `RestartTimelineContinuityTests` on a committed A/V fixture); on matroska sources, per-sample DTS synthesis after a demuxer seek scatters the DTS decomposition and boundary-frame membership by a frame or two, but presentation timestamps and `tfdt` anchoring stay epoch-invariant.
-
-### Software decoder pipeline (AV1 + VP9 + VP8 + legacy fallback)
-
-Demux the source, run video packets through libavcodec (dav1d for AV1, FFmpeg's native decoder for VP9 / VP8 / MPEG-4 Part 2 / MPEG-2 / VC-1) into `CVPixelBuffer`s, run audio through libavcodec into `CMSampleBuffer`s, render via `AVSampleBufferDisplayLayer` + `AVSampleBufferAudioRenderer` with `AVSampleBufferRenderSynchronizer` as the master clock. Used for codecs AVPlayer's HLS-fMP4 pipeline doesn't accept: AV1 (no Apple TV currently ships an AV1 hardware decoder, and Apple bundles dav1d only on iOS / macOS, so AV1 always routes here today; the engine still registers the supplemental VideoToolbox AV1 decoder and gates on `VTIsHardwareDecodeSupported` (`VTCapabilityProbe`), so a future Apple TV chip with HW AV1 is picked up automatically), VP9 / VP8 (AVPlayer parses the HLS manifest, sees `vp09` / `vp08` in the CODECS attribute, then silently stops fetching — `item.status` never leaves `.unknown`. VideoToolbox HW-decodes VP9 fine, but only outside the HLS pipeline), and legacy MPEG-4 Part 2 (XVID / DIVX / SP / ASP), MPEG-2 video, and VC-1 (none of `mp4v.20.X` / `mp2v` / `vc-1` are in Apple's HLS Authoring Spec CODECS list).
-
-```
-Source URL ──► Demuxer ──┬─► SoftwareVideoDecoder (dav1d) ──► SampleBufferRenderer
-                          │                                            │
-                          │                                            ▼
-                          │                            AVSampleBufferDisplayLayer
-                          │                                            ▲
-                          └─► AudioDecoder ──► AudioOutput ────────────┘
-                                                  │             (synchronizer drives the layer's
-                                                  ▼              control timebase → A/V sync)
-                                              AVR / speakers
-```
-
-A seek holds the last frame on screen rather than blanking it. `SampleBufferRenderer.flush()` takes a `removingDisplayedImage` flag (`DisplayFlushOp` is the pure decision split out for testing): stop/teardown clears the visible frame (the default), but `SoftwarePlaybackHost.seek()` passes `false`, so the previous frame stays up until the post-seek keyframe decodes instead of flashing black on slow sources like MPEG-2. This matches the native/AVPlayer path, which holds the frame through a seek (#90).
-
-`AudioDecoder` stamps each `CMSampleBuffer` from a running sample count anchored to the first frame (`AudioClockAnchor`), not from the container-quantized per-packet PTS. Container timebases are coarse (1 ms in MKV), so when a frame's duration is not an integer number of ticks (a 1536-sample AC-3 frame is 34.83 ms at 44.1 kHz but exactly 32 ms at 48 kHz) the quantized PTS leave a sub-millisecond gap or overlap at every buffer boundary, and `AVSampleBufferAudioRenderer` reconciles a discontinuity at each one (~29 clicks/sec, a continuous crackle). Anchoring to the sample clock makes consecutive buffers abut exactly; a real source discontinuity (> 100 ms off the predicted clock, i.e. a seek or edit) re-anchors so genuine gaps are not papered over, and `flush()` drops the anchor. The clock advances only on a successfully emitted buffer, so a dropped buffer injects no phantom samples.
-
-AV1+DV (Profile 10.0 / 10.1 / 10.4) routes through the native path on hardware-AV1 hosts via the `dav1` / `av01` track type plus the source's `dvvC` box. AV1+Atmos is genuinely rare in the wild (mastering still runs in HEVC overwhelmingly), so the SW pipeline's lack of Atmos passthrough is a theoretical limitation rather than a real one. The dispatch happens once at load time; hosts see a unified `@Published` state surface either way.
-
-**Background audio (iOS).** When the app backgrounds while playing, the engine keeps audio going rather than tearing the pipeline down. The decision is a pure, unit-tested policy, `backgroundAction(isAudioBackend:hasSoftwareHost:keepVideoAlive:state:)`, driven from the `UIApplication` lifecycle observers; `keepVideoAlive` comes from `shouldKeepVideoAlive(enabled:pipActive:state:)` and is gated to iOS (tvOS always tears down, wedge-safe: a frozen decode session crossing a multi-hour suspension wedged `mediaserverd`). On the native path "keep audio alive" is just declining to tear down: `AVPlayer` under the `.playback` session keeps decoding. The software path has no `AVPlayer`, and its combined demux loop normally paces the whole loop (audio and video) on the video renderer's `isReadyForMoreMediaData`; once `AVSampleBufferDisplayLayer` stops draining in the background that gate never reopens and audio would starve. So the host enters `backgroundAudioOnly`: the loop drops video packets and paces on the audio renderer (`AudioOutput.isReadyForMoreMediaData`) instead, keeping `AVSampleBufferAudioRenderer` fed and the synchronizer advancing. On foreground return the flag clears, the video decoder and renderer flush, and video resyncs at the next keyframe with audio uninterrupted. Scope is the combined VOD loop (and live-without-DVR, which shares it); the DVR feeder loop is unchanged. Exercise it headless with `aetherctl bgaudio` (see [cli.md](cli.md)).
+`videoRoute` always reports the route actually running. The transitions are listed under [Effective video route](#effective-video-route-videoroute).
 
 ### Audio-only pipeline (music, podcasts, audiobooks)
 
-When the host sets `LoadOptions.audioOnly`, the engine skips the video machinery entirely: no HLS loopback server, no segment producer, no display layer. Decode is native-first. Codecs on the `avPlayerCanDecodeAudio` whitelist hand the source URL straight to a bare `AVPlayer` (`AudioAVPlayerHost`); everything else demuxes through libavformat and decodes through libavcodec into an `AVSampleBufferAudioRenderer` (`AudioPlaybackHost`). Transport (`play` / `pause` / `seek`) routes to the active host, and `stopInternal` tears it down for a clean handoff back to the video path on the next load.
+When the host app sets `LoadOptions.audioOnly`, the engine skips the video machinery: no HLS loopback server, no segment producer, no display layer. Decoding is native first:
+
+- Codecs on the `avPlayerCanDecodeAudio` whitelist hand the source URL straight to a bare `AVPlayer` (`AudioAVPlayerHost`).
+- Everything else is demuxed by libavformat and decoded by libavcodec into an `AVSampleBufferAudioRenderer` (`AudioPlaybackHost`).
+
+These cases take the libavcodec route even when the codec is on the whitelist:
+
+| Case | Reason |
+| --- | --- |
+| A custom `IOReader` | AVPlayer needs a URL. |
+| A container AVFoundation does not open (Matroska, Ogg, MPEG-TS, ASF, ...) | AVPlayer answers "Cannot Open" and the clock stays at 0. Only QuickTime/MP4/M4A, raw MP3/MP2, ADTS AAC, raw AC-3 / E-AC-3, raw FLAC, WAV, AIFF and CAF go to AVPlayer (`avPlayerReadsAudioContainer`). |
+| A FLAC whose blocks are under CoreMedia's floor | AE#764. |
+| An AAC whose layout sits in a PCE (`channelConfiguration` 0) | AVPlayer opens it and ends at 0 s with no duration (AE#1047). |
+| A FLAC whose first frame is smaller than its `STREAMINFO` `max_blocksize` | AVPlayer times each frame by the declared size and runs its clock past the end. Read from a peeked first packet (AE#946). |
+| Any FLAC in the raw `flac` container | CoreMedia ignores the `SEEKTABLE`, places a seek by an estimated byte rate, and stamps the requested time on the frame it reached, seconds early on real music (AE#946). FLAC in MP4 seeks exactly. |
+| `LoadOptions.preferredDecodePath = .software` | The host app asked for it. |
+
+`audioOnlyUsesAVPlayer` holds the whole decision. Transport calls (`play` / `pause` / `seek`) go to the active host. `stopInternal` tears it down, so the next load can hand over cleanly to the video path.
 
 ```
 audioOnly == true
-   ├─ whitelisted codec ──► AVPlayer (AudioAVPlayerHost) ──► AVR / speakers
-   └─ otherwise          ──► Demuxer ──► AudioDecoder ──► AVSampleBufferAudioRenderer ──► AVR / speakers
+   ├─ whitelisted codec and container, URL source, not .software ──► AVPlayer (AudioAVPlayerHost) ──► AVR / speakers
+   └─ otherwise ──► Demuxer ──► AudioDecoder ──► AVSampleBufferAudioRenderer ──► AVR / speakers
 ```
 
-On tvOS and iOS the AVPlayer audio host owns a persistent per-player `MPNowPlayingSession` (exposed via `audioNowPlayingSession`) so the system Now-Playing overlay stays bound to the app across a background pause, auto-publishes now-playing info from the player, and carries `externalMetadata`. The host survives across tracks and does not pause when the app backgrounds. All of this is gated `#if os(tvOS) || os(iOS)`; on macOS the path compiles and plays without the system session (a macOS host drives Now-Playing through the shared centers itself).
+(AVR: the AV receiver.) The AVPlayer audio host survives across tracks and does not pause when the app goes to the background. Now Playing for both audio hosts is under [Now Playing routes](architecture-native.md#now-playing-routes).
+
+## Published state
+
+Two published values summarise a session for the host app. Both are derived, never stored: each is a pure function of other state, recomputed whenever an input changes. The host contract for each is in [api.md, `playbackPhase`](api.md#playbackphase) and [api.md, Route and output](api.md#route-and-output). This section explains how they are derived.
 
 ### Playback status (`playbackPhase`)
 
-`AetherEngine.playbackPhase` is the single observable for what playback is doing right now, across all three pipelines. It is *derived*, not a parallel state machine: a pure fold of `state`, `isBuffering`, `isSeeking`, and a typed source-reconnect axis, recomputed on every input change so it can never desync from them. Each input's `didSet` triggers an idempotent recompute that re-emits only on an actual change.
+`AetherEngine.playbackPhase` is the one value that says what playback is doing right now, on every route.
 
-Precedence (highest first): `error > ended > idle > loading > seeking > stalled > rebuffering > playing/paused`.
+It is not a separate state machine. It is computed from `state`, `isBuffering`, `isSeeking` and a typed source-reconnect signal (the "reader axis", below). Each input's `didSet` triggers an idempotent recompute that re-emits only on an actual change, so the phase cannot get out of sync.
 
-- `.rebuffering` is a healthy-connection buffer underrun (AVPlayer waiting to play); `state` stays `.playing` across it.
-- `.stalled(reconnecting:)` is a source-connection problem (drop / 429 / 503 backoff) where the `AVIOReader` is retrying. It is promoted from log text to a typed signal: the reader pushes a `flowing` / `reconnecting` phase through `Demuxer.onNetworkPhaseChanged`, the owning host (`HLSVideoEngine` on the native path, the software / audio hosts directly) forwards it, and the engine hops it to the main actor. The flag is `true` whenever the reader is reconnecting; the `false` case is reserved for a future "stalled, retries paused" distinction. The subtitle side-demuxer is deliberately left unwired so its stalls never move `playbackPhase`.
-- The direct AVPlayer-HLS live path (`nativeRemoteHLS`) and the whitelisted-codec audio host (`AudioAVPlayerHost`) have no demuxer / `AVIOReader`, so they cannot report `.stalled`; a reconnect there reads as `.rebuffering`.
+Precedence (highest first): `error > ended > idle > loading > stalled > seeking > rebuffering > playing/paused`.
 
-Hosts should observe `$playbackPhase` instead of combining `state == .loading`, `$isBuffering`, and `$isSeeking`, and instead of regex-matching `EngineLog` for stall / reconnect, which is no longer needed.
+**The reader axis outranks `isSeeking`.** The reader axis is the state of the source connection: `flowing` (bytes arrive) or reconnecting. A seek cannot land on a source that stopped delivering, so a seek stays up as long as the outage lasts. And that seek is not always the host app's: while it recovers, the producer's restart coalescer (the logic that merges restart requests into one) issues its own `nativeScrub` seeks. With `.seeking` on top, the engine's own recovery would hide the outage it is recovering from (#410, [measured](measurements.md#reader-stall-hidden-behind-seeking)).
 
-## SwiftUI `Menu` in custom player chrome
+A seek stays visible through `isSeeking` and `seekEvents`. The reader axis is visible nowhere else. On a source that delivers, nothing changes: the reader is `flowing` and a seek reads `.seeking`.
 
-On tvOS 26, the focused row of an open SwiftUI `Menu` blinks whenever any SwiftUI render transaction runs in the hosting tree, even one fully contained in an unrelated leaf view (a `TimelineView(.periodic)` wall clock, a playbar observing `engine.clock`, a subtitle overlay). Minimal repro: a `Menu` next to a `TimelineView(.periodic(from: .now, by: 1))`, open the menu, the focused item blinks once per second. This is a SwiftUI issue, not an engine one; reported to Apple by an AetherEngine adopter (see [AetherEngine#29](https://github.com/superuser404notfound/AetherEngine/issues/29)).
+**`.rebuffering`** is a buffer underrun on a healthy connection. Either AVPlayer is waiting to play, or a software pump (a read and feed loop on the software host) has paused its synchronizer (the clock that drives audio and video, see [architecture-software.md](architecture-software.md#software-decoder-pipeline)) to refill. The live feeder pauses at a dry ring, live without a DVR window at a dry source (AE#1121), the on-demand loop when its audio lead is used up. `state` stays `.playing` throughout.
 
-The engine keeps its own surfaces out of the blast radius by splitting every continuously ticking value off the engine's `ObservableObject` (`engine.clock` at ~10 Hz, `engine.diagnostics` at 1 Hz). But a player UI always has something ticking, so if your custom chrome needs a dropdown while playback runs, build the menu button in UIKit and let SwiftUI host it. `UIButton` with `button.menu` + `showsMenuAsPrimaryAction` renders the same system menu as SwiftUI's `Menu` (public API since tvOS 17), and a `UIViewRepresentable` wrapper can guarantee the open dropdown is never rebuilt:
+- The software host publishes its pumps' hold as `isRebuffering`. That is folded into `isBuffering` the same way the audio host's wait is, so the phase turns `.rebuffering` the moment the clock stops. A live source that merely pauses therefore reads `.rebuffering`, not `.playing` over a still picture ([history](measurements.md#live-pause-read-as-playing)).
+- When the software on-demand loop pauses, and how it resumes: [architecture-software.md, Rebuffering on the on-demand loop](architecture-software.md#rebuffering-on-the-on-demand-loop).
+- `rebufferProgress` reports how far a rebuffer is from resuming (AE#1168). The software pumps publish their own resume condition (`AudioLookaheadPolicy.rebufferProgress`). On the AVPlayer paths the engine reads AVPlayer's loaded ranges ahead of the on-screen frame, and has a target only when `liveRebufferResumeSeconds` lets `NativeAVPlayerHost` end the hold itself with `playImmediately`. The value follows the phase, not `isBuffering`, because the raw flag is also up during a live join's hold.
 
-```swift
-struct TrackMenuButton: UIViewRepresentable {
-    let items: [TrackMenuItem]
+**`.stalled(reconnecting:)`** is a problem with the source connection (a drop, or a 429 / 503 backoff) while the `AVIOReader` retries.
 
-    func makeUIView(context: Context) -> UIButton { /* configure once */ }
+- It is a typed signal, not log text. The reader pushes a `flowing` / `reconnecting` phase through `Demuxer.onNetworkPhaseChanged`. The owning host forwards it (`HLSVideoEngine` on the native path, the software and audio hosts directly), and the engine hops it to the main actor.
+- The flag is `true` while the reader retries. It is `false` once the reader has used up its retry ladder (its fixed series of retries with growing waits, #410). At that point the reader is out of the read, the producer's reopen owns the recovery, and the source is still down. The dying reader does not report `flowing` on its way out, so the reopen window never looks like a healthy source.
 
-    func updateUIView(_ button: UIButton, context: Context) {
-        // Same-value reassignment tears down an open dropdown. Only
-        // replace the UIMenu when the items actually changed.
-        if context.coordinator.currentItems != items {
-            context.coordinator.currentItems = items
-            button.menu = buildMenu(from: items)
-        }
-    }
-}
-```
+**Only bytes that crossed the network move the axis back to `flowing`.** This is the same line the reconnect ladders draw (#380, #410).
 
-SwiftUI diffing can re-run `updateUIView` as often as it likes; the guard means an open menu only rebuilds on a real item change. Credit to [@ohjey](https://github.com/ohjey) for isolating the mechanism and the pattern (AetherEngine#29).
+- Some reads are served from bytes the reader already holds: its resident window (the read-ahead in memory), the retained head and tail spans of the file (#281), or a resident detour block (a 4 MB range fetched earlier on its own request, outside the main connection). The origin paid for those bytes before it died. If such a serve reported delivery, the stall would vanish on the next read.
+- A metered detour fetch (429 / 503 / 509 on the side connection that serves a throttling origin, #69/#71) reports `reconnecting`. Its give-up reports `exhausted`.
+- One deliberate exception: the faulted-runway refill (#307/#309). It replaces a dead read-ahead connection while megabytes are still buffered, and stays silent, because playback continues meanwhile. If playback really starves, the empty-window ladder (the retries that run once the buffer is empty) reports it.
+- The native text subtitle readers (WebVTT rendition prefetch) are deliberately not wired up, so their stalls never move `playbackPhase`. The subtitle overlay is fed from the main read through the subtitle packet tap and has no connection of its own.
 
-## Source map
+**Paths that cannot report `.stalled`.** The direct AVPlayer-HLS live path (`nativeRemoteHLS`) and the whitelisted-codec audio host (`AudioAVPlayerHost`) have no demuxer or `AVIOReader`. A starved connection there reads as `.rebuffering`.
 
-```
-Sources/AetherEngine/
-├── AetherEngine.swift                       Engine core: stored state, load dispatch, transport, stop/seek, track selection
-├── AetherEngine+Probe.swift                 Static probe machinery: probe(url:/source:), swDecodeProbe, format / frame-rate / codec-label detection
-├── AetherEngine+Loading.swift               The per-backend loaders (remote-HLS, native, software, audio, audio-native) + reload
-├── AetherEngine+Subtitles.swift             Embedded + external subtitle pipeline (side demuxer task, cue apply / prune, external track registry + unified selection routing, #88)
-├── AetherEngine+ClosedCaptions.swift        In-band CEA-608 closed captions: ClosedCaptionTap (read-only producer observer) + cue mirroring (#77)
-├── AetherEngine+Live.swift                  Live window publishing, edge snap, resume clamp, scrub thumbnails
-├── AetherEngine+Diagnostics.swift           Memory probe + live-telemetry bridge
-├── PlaybackClock.swift                      engine.clock: the ~10 Hz ticking values (currentTime, sourceTime, bufferedPosition, progress, live-edge fields) as a separate ObservableObject
-├── PlayerState.swift                        PlaybackState, PlaybackPhase, VideoFormat, PlaybackBackend, LoadOptions, SourceProbe, TrackInfo, FontAttachment, MediaMetadata, SubtitleCue, SubtitleImage
-├── LiveReloadPolicy.swift                   Pure decision functions for live reloads: rejoin at the live edge (no stale resume position), skip the pre-readiness zero seek
-├── TransportControllable.swift              Common transport surface of the four playback hosts (single active-host dispatch)
-├── FFmpegErrorConstants.swift               AVERROR sentinels Swift can't import from the C macros
-├── Audio/
-│   ├── AudioAVPlayerHost.swift              Audio-only path: bare AVPlayer host for whitelisted codecs, owns the persistent per-player MPNowPlayingSession (tvOS / iOS)
-│   ├── AudioBridge.swift                    Native path: decode + re-encode per `AudioBridgeMode` (EAC3 5.1 default or lossless FLAC opt-in) for source codecs that can't stream-copy into fMP4
-│   ├── AudioDecoder.swift                   SW path: libavcodec → PCM → CMSampleBuffer with channel-layout tagging
-│   ├── AudioOutput.swift                    SW path: AVSampleBufferAudioRenderer + Synchronizer (master clock)
-│   └── AudioPlaybackHost.swift              Audio-only path: FFmpeg demux + decode into AVSampleBufferAudioRenderer for codecs off the whitelist
-├── Decoder/
-│   ├── CCDataParser.swift                   Parses the bare cc_data triplet stream from a demuxable CEA-608 caption track (#77)
-│   ├── CEA608Decoder.swift                  In-house CEA-608 line-21 decoder (field-1 / CC1), validated against FFmpeg ccaption_dec.c (#77)
-│   ├── DeinterlaceFilter.swift              SW path: persistent bwdif / yadif libavfilter graph, engages on the first interlaced frame
-│   ├── EmbeddedSubtitleDecoder.swift        Inline subtitle decode from demuxed packets
-│   ├── HardwareVideoDecoder.swift           SW path: VideoToolbox HW HEVC / AV1 decoder for sources routed away from AVPlayer
-│   ├── SoftwareVideoDecoder.swift           SW path: libavcodec/dav1d → CVPixelBuffer (NV12 / P010), HDR10+ side data
-│   ├── SubtitleDecoder.swift                Sidecar URL one-shot decode (text only)
-│   └── VideoDecoderTypes.swift              DecodedFrameHandler typealias + VideoDecoderError
-├── Demuxer/
-│   ├── AVIOProvider.swift                   Internal seam over a custom-AVIO byte source; AVIOReader and CustomIOReaderBridge both plug into the Demuxer through it
-│   ├── AVIOReader.swift                     URLSession-backed avio_alloc_context, three modes: persistent forward-streaming connection with reconnect-on-drop (playback, incl. live), discrete Range chunks (still extraction), single sequential GET with backpressure (non-live sources without Content-Length). Optional read deadline bounds a degenerate matroska Cues seek
-│   ├── CustomIOReaderBridge.swift           Bridges a host-supplied IOReader into avio_alloc_context read / seek callbacks
-│   └── Demuxer.swift                        libavformat wrapper; seek + bounded seek (deadline-capped); per-open `DemuxerOpenProfile` budgets `find_stream_info` (probesize / max_analyze_duration), caller-overridable on the main playback open via `LoadOptions.probesize` / `maxAnalyzeDuration`. The subtitle side demuxer sets `skipStreamInfo` to drop the `find_stream_info` pass entirely (codec_id / codec_type come from the container header / PMT at open), so a PGS / bitmap track no longer chases the probe cap as a flat ~5 s startup stall on a remote URL source; the reader runs a bounded `resolveStreamInfo()` on demand only if its target stream's codec is genuinely unresolved at open (#87)
-├── Diagnostics/
-│   ├── EngineDiagnostics.swift              engine.diagnostics: timer-sampled values (liveTelemetry) as a separate ObservableObject
-│   ├── EngineLog.swift                      Gated OSLog emission with severity levels (.verbose suppressed from default + host handler)
-│   ├── FFmpegLogBridge.swift                av_log_set_callback funnel: FFmpeg's internal warnings surface through EngineLog
-│   ├── LiveTelemetry.swift                  Value type emitted at 1 Hz: instant / avg bitrate, buffer, network, dropped frames, observed FPS, A/V sync gap, plus subsystem byte counters
-│   ├── FourCC.swift                         Printable FourCC rendering for codec-tag diagnostics
-│   ├── LiveTelemetrySampler.swift           @MainActor 1 Hz sampler that reads existing subsystem counters and assembles LiveTelemetry snapshots
-│   └── PacketBalanceTracker.swift           Process-wide AVPacket alloc/free balance counter for leak diagnostics
-├── Disc/
-│   ├── DiscReader.swift                     Disc detection + routing: local `.iso` URLs and custom ISO readers into the demux path; enumerates titles and threads the selected one (DVD vs Blu-ray)
-│   ├── DiscMetadata.swift                   Public `TitleInfo` / `ChapterInfo` plus the internal disc title + chapter model (45 kHz ticks, extent keys)
-│   ├── ISO9660Reader.swift                  Read-only ISO9660 bridge-filesystem reader (DVD-Video images)
-│   ├── DVDIFOParser.swift                   DVD VMGI TT_SRPT title list + each VTS IFO program chain (per-title duration + chapters)
-│   ├── DVDTitleSelector.swift               Groups DVD title sets' content VOBs into selectable titles (whole-VTS, largest first)
-│   ├── ConcatIOReader.swift                 Synthetic seekable IOReader concatenating byte extents (DVD VOBs / Blu-ray M2TS clips) into one source
-│   ├── UDFReader.swift                      Read-only UDF 2.50 reader (Blu-ray BDMV, including the metadata partition and fragmented-file allocation descriptors)
-│   ├── MPLSParser.swift                     Blu-ray `.mpls` playlist parser (clips, duration, PlayListMark chapters)
-│   ├── BDTitleSelector.swift               Enumerates Blu-ray playlists as selectable titles (longest first; short menu / decoy playlists filtered)
-│   ├── DiscRecognitionCache.swift           Memoises `DiscReader.wrap` per URL + title index so disc recognition does not re-run on every subtitle / track switch (load-bearing for remote-ISO track switches, #76)
-│   └── DiscInspector.swift                  Diagnostic mirror of `DiscReader.wrap` for `aetherctl disc-inspect` (titles, chapters, recognition stages)
-├── Display/
-│   ├── DisplayCriteriaController.swift      AVDisplayManager content-rate / dynamic-range hints (native path)
-│   └── FrameRateSnap.swift                  Snap to standard rates (23.976, 24, 25, 29.97, 30, 50, 59.94, 60)
-├── FrameExtractor/
-│   ├── AetherEngine+FrameExtractor.swift    makeFrameExtractor() convenience for the currently loaded URL
-│   ├── FrameExtractor.swift                 Off-playback still extraction actor: serial decode queue, cancel-supersede, idle-close
-│   ├── FrameDecodeContext.swift             Isolated FFmpeg demux + decode + sws_scale → CGImage (thumbnail / snapshot)
-│   ├── FrameCache.swift                     Bounded LRU: mode-isolated stores, second-bucketed thumbnails
-│   ├── FrameTypes.swift                     FrameMode (.thumbnail / .snapshot)
-│   └── HDRToneMapper.swift                  zscale + tonemap libavfilter graph: HDR (PQ / HLG, BT.2020) stills → SDR BT.709
-├── IO/
-│   ├── IOReader.swift                       Public custom byte-source protocol + MediaSource (load(source:) input)
-│   ├── DataIOReader.swift                   Ready-made in-memory IOReader over an immutable Data buffer
-│   ├── FileIOReader.swift                   Seekable IOReader over a local file via FileHandle (multi-GB ISO images)
-│   ├── HTTPDiscIOReader.swift               Seekable IOReader over a remote HTTP(S) disc image with adaptive read-ahead (the network-ISO counterpart to FileIOReader)
-│   └── HLSIngest/
-│       ├── HLSLiveIngestReader.swift        Public forward-only IOReader ingesting a live HLS upstream (resolver, playlist poller, segment fetcher, companion audio-rendition reader)
-│       ├── HLSPlaylist.swift                Line-oriented RFC 8216 subset parser (master / media playlists)
-│       ├── HLSPlaylistTracker.swift         Pure segment cursor: duration-capped edge join, window-slide rejoin, stall budget
-│       ├── HLSSegmentDecryptor.swift        AES-128-CBC clear-key segment decryption (key fetch + memoise, PKCS7)
-│       ├── PackedAudioSegments.swift        Packed-audio rendition support: LiveSegmentFormat classification + ID3 PRIV timestamp parser (raw ADTS segments)
-│       ├── ByteFIFO.swift                   Bounded blocking byte queue between the fetch loop and the demux thread
-│       ├── HLSIngestError.swift             Typed terminal errors (encrypted, fMP4, unreachable, invalid, stalled)
-│       └── LiveIngestSourceInfo.swift       Internal seam: upstream segment cadence (shapes TARGETDURATION + blocking-reload eligibility) and DualSourceMergeOrder for the dual-source DTS merge
-├── Native/
-│   ├── NativeAVPlayerHost.swift             Native path: AVPlayer host bound to the loopback HLS-fMP4 URL; awaits real seek landing, suppresses stale clock during in-flight seek
-│   └── SoftwarePlaybackHost.swift           SW path: demux loop + decoders + renderer + synchronizer orchestration
-├── Network/
-│   └── HLSLocalServer.swift                 Native path: local HTTP server (127.0.0.1) serving playlist + segments
-├── Renderer/
-│   └── SampleBufferRenderer.swift           SW path: AVSampleBufferDisplayLayer + B-frame reorder, HDR10+ attachments; `flush(removingDisplayedImage:)` holds the last frame through a seek (`DisplayFlushOp`, #90)
-├── Subtitles/
-│   ├── ASSScriptBuilder.swift               Reassembles raw ASS event cues + TrackInfo.assHeader into a complete script for whole-file renderers
-│   ├── ExternalSubtitleTrack.swift          Host-facing descriptor for external subtitle files registered as first-class tracks (synthetic TrackInfo ids, #88)
-│   ├── MovTextSampleBuilder.swift           Stateless tx3g (mov_text) sample builder for the native legible-subtitle injection path (LoadOptions.prepareNativeSubtitles, #55)
-│   ├── NativeSubtitleCueStore.swift         Owns the decoded-cue array behind a native WebVTT subtitle rendition + the overlay tap feed; deduped, filled by the pump tap (embedded) or one whole-file decode (load-declared external, #88) (#55, Sodalite#32)
-│   └── SubtitleRectText.swift               Plain-text + raw ASS event-line extraction from subtitle rects, shared by the inline and sidecar decoders
-├── Video/
-│   ├── HLSVideoEngine.swift                 Native path: session orchestrator (start/stop, producer construction + restart, shift handling)
-│   ├── HLSVideoEngine+AudioRoute.swift      Native path: stream-copy -> FLAC-bridge -> video-only audio cascade
-│   ├── HLSVideoEngine+SegmentPlanning.swift Native path: keyframe / uniform segment plans, extradata + AAC fixups
-│   ├── HLSVideoEngine+LiveReopen.swift      Native path: live source-loss recovery (capped-backoff reopen on the same timeline)
-│   ├── CodecRoutePolicy.swift               Native path: DV / HDR / codec routing decisions (track types, CODECS strings, VIDEO-RANGE)
-│   ├── DoviRpuConverter.swift               Native path: per-packet DV Profile 7 → 8.1 RPU conversion via libdovi (NAL surgery: convert type-62 RPU, drop type-63 EL)
-│   ├── DoviRpuConverter+Probe.swift         Diagnostic DV-conversion probe (`doviConvertProbe` / `DoviConvertProbeResult`), backs `aetherctl dovitest`
-│   ├── Issue65LivelockBreakers.swift        Pure backpressure-wedge detection (`BackpressureWedgeDetector`) breaking the VOD HLS scrub-burst livelock (#65)
-│   ├── VideoSegmentProvider.swift           Native path: playlist-facing segment provider (live sliding window, restart heuristics)
-│   ├── HLSSegmentProducer.swift             Native path: pump loop reading from Demuxer, feeding MP4SegmentMuxer, cutting fragments keyframe-gated in decode order so the IRAP opens its segment (#92); SSAI program-switch detection + no-cut watchdog
-│   ├── VODSegmentCutter.swift               Native path: decode-order, keyframe-gated VOD segment cutter (the IRAP opens its segment, #92)
-│   ├── H264SPS.swift                        Hand-rolled H.264 SPS parser (SSAI ad-creative coded dimensions / codec config)
-│   ├── OutputTimestampSanitizer.swift       Final-stage DTS/PTS monotonicity guard before the fMP4 mux (SSAI splices, program restarts)
-│   ├── RestartCoalescer.swift               Coalesces a burst of producer-restart requests into one in-flight + one settled target (rapid-seek, AetherEngine#35)
-│   ├── LiveWindow.swift                     Live path: session-relative DVR timeline (seconds since first frame), shared by the native and SW live paths
-│   ├── MP4SegmentMuxer.swift                Native path: session-long fragmented-MP4 muxer (+empty_moov+default_base_moof+frag_custom+delay_moov)
-│   ├── FragmentSplitter.swift               Native path: routes mp4 muxer's avio output stream into init.mp4 (ftyp+moov) vs per-segment moof+mdat files
-│   ├── PacketRingBuffer.swift               Live path: keyframe-indexed, disk-spooled packet ring backing the SW-path DVR rewind
-│   ├── SegmentCache.swift                   Native path: producer/consumer segment store with backpressure, scrub-aware eviction + byte-budgeted VOD backward retention (restart-free back-seeks)
-│   └── VTCapabilityProbe.swift              AV1 system-decode probe (gates codec routing; VP9 / VP8 / MPEG-4 Part 2 / MPEG-2 / VC-1 always route SW)
-└── View/
-    └── AetherPlayerView.swift               Polymorphic surface: hosts either AVPlayerLayer (native) or AVSampleBufferDisplayLayer (SW)
-```
+- On the audio host that flag comes from AVPlayer's own signals, `timeControlStatus == .waitingToPlayAtSpecifiedRate` and `AVPlayerItemPlaybackStalled`, and only once the item has played. The pre-roll wait of a fresh track is startup, not a rebuffer. A paused player is never rebuffering.
+- So a dead progressive stream (an internet-radio origin dropping the connection) reads `.rebuffering` instead of `.playing` with a frozen clock ([history](measurements.md#audio-host-buffering-axis)).
 
-The `AetherEngineSMB` product is a separate, opt-in target so its AMSMB2 (LGPL-2.1) dependency never enters the core engine binary. Hosts that need LAN-share playback link it and hand the engine an `smb://` source via the standard `IOReader` seam:
+**For host apps:** observe `$playbackPhase`. Do not combine `state == .loading`, `$isBuffering` and `$isSeeking` yourself, and do not regex-match `EngineLog` for stall or reconnect.
 
-```
-Sources/AetherEngineSMB/
-├── AetherEngineSMB.swift                    Product entry point: opt-in SMB2/3 byte source, depends on AMSMB2 (libsmb2); never linked by the core engine
-├── SMBURL.swift                             Parses smb://[user[:password]@]host[:port]/share/path URLs (missing credentials default to guest)
-├── SMBConnection.swift                      Read-only SMB2/3 byte source over one share + path via AMSMB2 (per-read open/seek/close, no persistent handle)
-├── ByteRangeSource.swift                    Random-access read-only byte-source protocol, isolates the network backend from cursor / seek logic for testability
-└── SMBIOReader.swift                        Bridges a ByteRangeSource into the engine's IOReader (blocking read via a happens-before semaphore edge)
-```
+### Effective video route (`videoRoute`)
 
-The `aetherctl` CLI target (`Sources/aetherctl/`) is documented separately in [docs/cli.md](cli.md).
+`LoadOptions.nativeRemoteHLS` records what the host app asked for, not what ends up serving the session. The engine reroutes based on what it finds. `playbackBackend` cannot tell the two native pipelines apart, because both are `.native`.
+
+`AetherEngine.videoRoute` publishes the pipeline actually running. It is derived like `playbackPhase`: a pure function of `playbackBackend` and the session's effective options, recomputed from each one's `didSet`, re-emitted only on a real change. So it can never disagree with the session.
+
+| Route | Meaning |
+| --- | --- |
+| `.remoteBypass` | AVPlayer on the origin URL. No demuxer, no local server. AVFoundation owns media selection, buffering and subtitle drawing. |
+| `.loopback` | The demuxer plus the local HLS-fMP4 server, the default video route. The engine owns the source connection and the subtitle pipeline. |
+| `.software`, `.audio`, `.none` | Mirror the matching backends. |
+
+Routes the host app did not ask for:
+
+| Transition | Trigger |
+| --- | --- |
+| `.remoteBypass` -> `.loopback` | The carriage watchdog (#168): readyToPlay, but no video track and no decoded picture for a master that advertises video (HEVC in MPEG-TS). Mid-session. |
+| `.remoteBypass` -> `.loopback` | #199: the same master's verdict is remembered once the ingest opened, so the next load skips the doomed mount entirely. At load time. |
+| (stays `.remoteBypass`) | AE#1221: the watchdog's last reroute opened a stream the ingest could not play (a demuxed audio rendition without audio). For 30 minutes, loads of that master stay native with the watchdog off. At load time. |
+| `.remoteBypass` -> `.loopback` | AE#268: the playlist plus the first segment's PMT identify a finite HEVC-in-MPEG-TS VOD. At load time. |
+| `.remoteBypass` -> `.software` | AE#990 and AE#1249: a finite or growing `EVENT` MPEG-TS playlist with `preferredDecodePath = .software`, at load time, or one AVPlayer refused on its media, through the AE#561 rebuild. |
+| `.loopback` -> `.remoteBypass` | AE#154 / AE#246: an HLS playlist reached the loopback path, which cannot demux it. At load time. |
+
+Branch on `videoRoute` where host app behaviour differs per pipeline:
+
+- Who draws subtitles: AVPlayer on the bypass, the host app's renderer on loopback and software.
+- Whether a composited PiP overlay makes sense at all.
+
+Observing it also turns a mid-session reroute into an event instead of a log line.
+
+## Threads and owners
+
+`AetherEngine` is `@MainActor`: transport calls, routing and every published value live on the main actor. Work that blocks or runs continuously lives on threads and queues the engine owns. The rules for host apps (what to call from where, which callbacks arrive off the main actor) are in [api.md, Isolation, and what runs off the main actor](api.md#isolation-and-what-runs-off-the-main-actor).
+
+| Owner | Runs on | What it does |
+| --- | --- | --- |
+| `AetherEngine` facade, `player.clock`, `diagnostics` | Main actor | Load and routing, transport, published state, Now Playing. |
+| `HLSSegmentProducer` (native) | Its own thread, `AetherEngine.HLSSegmentProducer.pump` | Demux loop: reads packets, cuts and muxes segments into the cache. |
+| `HLSLocalServer` (native) | An accept thread plus one thread per connection | Serves the playlists and segments to AVPlayer. |
+| `SoftwarePlaybackHost` (software) | Serial queues `engine.sw.demux` (read loop), `engine.sw.feed` (live DVR feeder), `engine.sw.seek` (demuxer repositioning) | Reads, decodes and feeds the renderers. |
+| `SoftwarePacketReadAhead` (software VOD) | Its own thread, with a priority that changes inside the loop | Fills the compressed packet cache (compressed packets read ahead of the decoder). See [Producer thread priority](architecture-software.md#producer-thread-priority). |
+| `AudioPlaybackHost` (audio-only) | Serial queue `engine.audio.demux` | Demux and decode loop. |
+| `AVIOReader`, held connections, prewarm | Their own serial URLSession delegate queues | Deliver source bytes. See [Byte-reader callback scheduling](#byte-reader-callback-scheduling). |
+| Blocking engine tasks | `BlockingExecutor` on GCD's global queues | Demuxer opens, FIFO writes, joins. See [Blocking work and the cooperative pool](#blocking-work-and-the-cooperative-pool). |
+| Bitmap subtitle OCR, AVFoundation diagnostic reads, audio tap reader | Dedicated threads | See [Subtitle recognition scheduling](#subtitle-recognition-scheduling), [Item diagnostics](architecture-native.md#item-diagnostics), [Audio tap](architecture-software.md#audio-tap). |
+| `LiveRecordingWriter` | Its own utility queue | Writes the recording file. See [Live recording](architecture-native.md#live-recording). |
+
+### Byte-reader callback scheduling
+
+Three components fetch source bytes over URLSession:
+
+- the AVIO reader (`AVIOReader`),
+- the held HTTP transport (connections the engine keeps open across requests),
+- the prewarm fetcher (which fetches the opening bytes of the next source before it is loaded).
+
+Each uses its own serial URLSession delegate queue at user-initiated QoS. Held transport work also runs at user-initiated QoS.
+
+**Why the queues are explicit.** These callbacks deliver playback bytes. They also release the origin-request tickets (the engine's per-origin request slots) that foreground demux threads wait for. A thread blocked on a semaphore cannot pass its priority to an implicit utility-QoS callback queue, so that queue would run late.
+
+**Ticket release.**
+
+- Finite AVIO requests release their ticket in the completion callback, before the waiting caller resumes to process the result.
+- A lock-guarded lease makes that release idempotent against cancellation, early return and deallocation.
+- Refusal responses are charged to the origin before its slot goes to another reader.
+- Persistent and prewarm callbacks already return their tickets at completion.
+
+What stays the same: per-origin caps, FIFO ordering, pacing, cancellation drains, and the timeout and overcommit policy. Each session keeps its own serial callback ordering.
+
+**QoS is not a deadline.** A VOD segment already in the cache can still cross the slow-serve threshold while its serving thread is delayed. Its early chunked header (the response header sent before the body is ready) is still valid: the response carries the same cached bytes, and the notification alone does not restart the producer.
+
+### Blocking work and the cooperative pool
+
+**Rule:** engine code that blocks its thread never runs on the Swift cooperative pool. Examples: a demuxer open or packet read, a FIFO write under backpressure, a `close()` that joins a pump, a `waitForFinish`.
+
+**Why.** The pool has one thread per core and does not grow. Each blocked job takes one core's worth of async work away from the whole process, including the host app.
+
+**How.** Create a detached engine task with `BlockingWork.detached` (`BlockingWork.swift`), never `Task.detached`.
+
+- The task prefers `BlockingExecutor`, which runs its jobs on GCD's global queues. GCD adds a thread when one blocks.
+- Otherwise the task behaves like any detached task: it awaits, hops to the main actor, and can be cancelled.
+- **Below iOS / tvOS 18 and macOS 15 there is no task executor.** The task runs on the pool like a plain `Task.detached`, as every engine task did before this rule.
+- **Its priority is fixed when it is enqueued.** The job lands on the global queue of that QoS, and a caller that awaits it later does not raise it, unlike a plain `Task.detached`. So work a caller waits for gets the caller's priority. The software host's load waited 11.7 s on a `.utility` packet cache setup in a busy test run, and 4.4 s at `.userInitiated`.
+- `BlockingWorkTests` pins both halves, and a test fails the build if a `Task.detached` comes back into `Sources/AetherEngine`.
+
+**Testing it.** `LIBDISPATCH_COOPERATIVE_POOL_STRICT=1` narrows the pool to one thread and reproduces pool exhaustion on any Mac. The full suite has to pass under it. How CI found the problem: [measurements.md, Cooperative pool exhaustion on CI](measurements.md#cooperative-pool-exhaustion-on-ci).
+
+**HTTP/1.1 body reads.** Persistent HTTP/1.1 body reads inherit the caller's isolation through the isolated parameter of `PersistentHTTP1Connection.readChunk`. The reason: the framing can own a mutable chunked-body decoder, and only one consumer may use it. So a read from a cancellation handler must not send that state to another executor. Cancellation still abandons the body through its existing drain-or-close path.
+
+### Subtitle recognition scheduling
+
+Bitmap subtitles (subtitles stored as images) are turned into text by OCR. Each image's recognition is awaited on a dedicated utility thread.
+
+- `VNImageRequestHandler.perform` blocks while Vision works. Called directly from a Swift task, even `Task.detached`, it can exhaust the cooperative executor. So the embedded and sidecar OCR workers suspend during recognition instead of holding that executor.
+- One process-wide admission slot stays taken until the native call actually returns, including after cancellation. Cancelled callers still waiting in the queue leave without starting another thread.
+- The overlay's text reader (`recognizesBitmapSubtitleText`, AE#1114) goes through the same slot, so it never runs Vision next to the native worker.
+- Completed cues stay in the store. An embedded worker cancelled mid-batch invalidates that batch's advanced cursor (its read position), so selecting the track again collects the batch again instead of skipping unfinished cues.
 
 ## Dependencies
 
 | Package | License | Purpose |
 | --- | --- | --- |
-| [FFmpegBuild](https://github.com/superuser404notfound/FFmpegBuild) | LGPL-3.0 | Slim FFmpeg 8.1 (avcodec / avformat / avutil / swresample / swscale / avfilter + zimg) for demux + HLS-fMP4 mux + AudioBridge FLAC encode + SW-path dav1d decode + sws_scale YUV → NV12 / P010. avfilter ships a trimmed filter set: zscale + tonemap + colorspace (HDR → SDR still extraction), bwdif + yadif (SW-path deinterlacing) |
-| [LibDovi](https://github.com/superuser404notfound/LibDovi) | MIT / Apache-2.0 | libdovi (the `dolby_vision` crate's C API) for live Dolby Vision Profile 7 to single-layer 8.1 RPU conversion (`dovi_convert_rpu_with_mode`, mode 2), so the Apple TV engages real DV on dual-layer UHD-BD remuxes instead of plain HDR10. Prebuilt xcframework, no Rust at the consumer's build time |
-| VideoToolbox | System | Native path video decode (HW where available, Apple's bundled SW dav1d on iOS / macOS) |
-| AVFoundation | System | AVPlayer + AVDisplayManager (native path); AVSampleBufferDisplayLayer + AVSampleBufferRenderSynchronizer (SW path) |
-| CoreMedia | System | Sample descriptions, format-description tagging, CMTimebase |
+| [FFmpegBuild](https://github.com/superuser404notfound/FFmpegBuild) | LGPL-2.1-or-later | Slim FFmpeg 9.1 (avcodec / avformat / avutil / swresample / swscale / avfilter + zimg) for demux, HLS-fMP4 mux, AudioBridge E-AC-3 / FLAC encode, software-path dav1d decode, and sws_scale YUV → NV12 / P010. avfilter ships a trimmed filter set: zscale + tonemap + colorspace (HDR → SDR still extraction), bwdif + yadif + bwdif_videotoolbox + yadif_videotoolbox + hwupload (software and GPU deinterlacing), bwdecomb_videotoolbox (the `deinterlaceDecomb` opt-in, since FFmpegBuild 4.1.0), and the audio shaping graph (abuffer, abuffersink, aformat, aresample, pan, dialoguenhance, acompressor, alimiter; #923). The dca decoder's `x_heights` option decodes DTS:X height channels (#798). Bundles libzvbi for the DVB teletext decoder (#107). Shipped as dynamically linked frameworks, no GPL components. |
+| [LibDovi](https://github.com/superuser404notfound/LibDovi) | MIT / Apache-2.0 | libdovi (the `dolby_vision` crate's C API) for live Dolby Vision Profile 7 to single-layer 8.1 RPU conversion (`dovi_convert_rpu_with_mode`, mode 2), so the Apple TV engages real DV on dual-layer UHD-BD remuxes instead of plain HDR10. The software FEL path uses the same library to read the reshaping and NLQ parameters for the Metal composer and to produce the per-frame 8.1 RPU it attaches as display metadata. The native FEL curve fold writes its polynomial mapping back with `dovi_rpu_set_polynomial_mapping`. Prebuilt xcframework, no Rust at the consumer's build time. |
+| [SMBClient](https://github.com/kishikawakatsumi/SMBClient) | MIT | Pure-Swift SMB2 client over `NWConnection`, used only by the opt-in `AetherEngineSMB` product (never linked by the core engine). NTLMv2 / guest, SMB 2.0.2 / 2.1. Replaced AMSMB2/libsmb2, which `EPERM`s on tvOS / iOS. |
+| [dav1d](https://code.videolan.org/videolan/dav1d) film grain synthesis, ported | BSD-2-Clause | `AV1FilmGrain.swift` (`AV1FilmGrainTables`) and `AV1FilmGrainShaderSource.swift` port dav1d's grain synthesis (`filmgrain_tmpl.c`, `fg_apply_tmpl.c`) to the CPU tables and the Metal pass of `GPUFrameConverter`, so the GPU route's picture matches dav1d's sample for sample. dav1d's notice is kept in both files. |
+| [LibTrueHD](https://github.com/superuser404notfound/LibTrueHD) | MIT, plus Apache-2.0 parts | TrueHD decode for the object-audio bed (`objectAudioRendering`). Static library, linked only with the `TrueHDObjectAudio` trait. See [licensing.md](licensing.md#libtruehd). |
+| [Anime4K](https://github.com/bloc97/Anime4K) Upscale CNN x2 (S), ported | MIT | The line-art scaler's kernels, compiled in as Metal source (`LineArtShaderSource`), whether or not a host app uses `upscaleScaler = .lineArt`. bloc97's notice is kept in the file. See [licensing.md](licensing.md#anime4k). |
+| VideoToolbox | System | Native path video decode (hardware where available, Apple's bundled software dav1d on iOS / macOS). |
+| AVFoundation | System | AVPlayer + AVDisplayManager (native path); AVSampleBufferDisplayLayer + AVSampleBufferRenderSynchronizer (software path). |
+| CoreMedia | System | Sample descriptions, format-description tagging, CMTimebase. |
+
+## Where to read next
+
+- [architecture-native.md](architecture-native.md): the native AVPlayer route in depth, its variants, backgrounding, Now Playing, source connections and live sources.
+- [architecture-software.md](architecture-software.md): the software host in depth, the optional video stages, the audio tap and the packet cache.
+- [source-map.md](source-map.md): which file owns what, folder by folder.
+- [formats.md](formats.md): which formats play on which route, HDR and Dolby Vision signaling, audio bridging, subtitles.
+- [dolby-vision-fel.md](dolby-vision-fel.md): the Dolby Vision Profile 7 FEL stages.
+- [api.md](api.md): the host contract for everything on this page.
+
+## Moved sections
+
+These sections now live on other pages. The headings stay here so existing links keep working.
+
+### Native AVPlayer pipeline (default)
+Moved to [architecture-native.md, Native AVPlayer pipeline (default)](architecture-native.md#native-avplayer-pipeline-default).
+
+### 2:3 pulldown timing on 24p film
+Moved to [architecture-native.md, 2:3 pulldown timing on 24p film](architecture-native.md#23-pulldown-timing-on-24p-film).
+
+### Native route variants
+Moved to [architecture-native.md, Native route variants](architecture-native.md#native-route-variants).
+
+### Trick play and scrub stills
+Moved to [architecture-native.md, Trick play and scrub stills](architecture-native.md#trick-play-and-scrub-stills).
+
+### Software decoder pipeline
+Moved to [architecture-software.md, Software decoder pipeline](architecture-software.md#software-decoder-pipeline).
+
+### Optional video stages
+Moved to [architecture-software.md, Optional video stages](architecture-software.md#optional-video-stages).
+
+### Audio routes and object audio
+Moved to [architecture-native.md, Audio routes and object audio](architecture-native.md#audio-routes-and-object-audio).
+
+### App backgrounding
+Moved to [architecture-native.md, App backgrounding](architecture-native.md#app-backgrounding).
+
+### Now Playing routes
+Moved to [architecture-native.md, Now Playing routes](architecture-native.md#now-playing-routes).
+
+### Audio tap (#95)
+Moved to [architecture-software.md, Audio tap (#95)](architecture-software.md#audio-tap).
+
+### Source connections
+Moved to [architecture-native.md, Source connections](architecture-native.md#source-connections).
+
+### Shared outputs and the display switch
+Moved to [architecture-native.md, Shared outputs and the display switch](architecture-native.md#shared-outputs-and-the-display-switch).
+
+### Live sources
+Moved to [architecture-native.md, Live sources](architecture-native.md#live-sources).
+
+### Exact overlap after a live source reconnect
+Moved to [architecture-native.md, Exact overlap after a live source reconnect](architecture-native.md#exact-overlap-after-a-live-source-reconnect).
+
+### Live replay boundary
+Moved to [architecture-native.md, Live replay boundary](architecture-native.md#live-replay-boundary).
+
+### Native video output diagnostics
+Moved to [architecture-native.md, Native video output diagnostics](architecture-native.md#native-video-output-diagnostics).
+
+### Software live replay admission and recovery
+Moved to [architecture-software.md, Software live replay admission and recovery](architecture-software.md#software-live-replay-admission-and-recovery).
+
+### Software Live without DVR
+Moved to [architecture-software.md, Software Live without DVR](architecture-software.md#software-live-without-dvr).
+
+### Live playlist renewal after a longer GOP
+Moved to [architecture-native.md, Live playlist renewal after a longer GOP](architecture-native.md#live-playlist-renewal-after-a-longer-gop).
+
+### Live recording
+Moved to [architecture-native.md, Live recording](architecture-native.md#live-recording).
+
+### Software VOD compressed packet cache
+Moved to [architecture-software.md, Software VOD compressed packet cache](architecture-software.md#software-vod-compressed-packet-cache).
+
+### Storage
+Moved to [architecture-software.md, Storage](architecture-software.md#storage).
+
+### Limits
+Moved to [architecture-software.md, Limits](architecture-software.md#limits).
+
+### Coverage frontier
+Moved to [architecture-software.md, Coverage frontier](architecture-software.md#coverage-frontier).
+
+### Seeks
+Moved to [architecture-software.md, Seeks](architecture-software.md#seeks).
+
+### What hosts see
+Moved to [architecture-software.md, What hosts see](architecture-software.md#what-hosts-see).
+
+### Producer thread priority
+Moved to [architecture-software.md, Producer thread priority](architecture-software.md#producer-thread-priority).
+
+### Tests
+Moved to [architecture-software.md, Tests](architecture-software.md#tests).
+
+### SwiftUI `Menu` in custom player chrome
+Moved to [guide.md, SwiftUI `Menu` in custom player controls](guide.md#swiftui-menu-in-custom-player-controls).
+
+### Source map
+Moved to [source-map.md, Source map](source-map.md).
+
+### Top level
+Moved to [source-map.md, Top level](source-map.md#top-level).
+
+### `Audio/`
+Moved to [source-map.md, `Audio/`](source-map.md#audio).
+
+### `Decoder/`
+Moved to [source-map.md, `Decoder/`](source-map.md#decoder).
+
+### `Demuxer/`
+Moved to [source-map.md, `Demuxer/`](source-map.md#demuxer).
+
+### `Diagnostics/`
+Moved to [source-map.md, `Diagnostics/`](source-map.md#diagnostics).
+
+### `Disc/`
+Moved to [source-map.md, `Disc/`](source-map.md#disc).
+
+### `Display/`
+Moved to [source-map.md, `Display/`](source-map.md#display).
+
+### `FrameExtractor/`
+Moved to [source-map.md, `FrameExtractor/`](source-map.md#frameextractor).
+
+### `IO/`
+Moved to [source-map.md, `IO/`](source-map.md#io).
+
+### `Native/`
+Moved to [source-map.md, `Native/`](source-map.md#native).
+
+### `Network/`
+Moved to [source-map.md, `Network/`](source-map.md#network).
+
+### `Recording/`
+Moved to [source-map.md, `Recording/`](source-map.md#recording).
+
+### `Renderer/`
+Moved to [source-map.md, `Renderer/`](source-map.md#renderer).
+
+### `Subtitles/`
+Moved to [source-map.md, `Subtitles/`](source-map.md#subtitles).
+
+### `Video/`
+Moved to [source-map.md, `Video/`](source-map.md#video).
+
+### `View/`
+Moved to [source-map.md, `View/`](source-map.md#view).
+
+### `Sources/AetherEngineSMB/`
+Moved to [source-map.md, `Sources/AetherEngineSMB/`](source-map.md#sourcesaetherenginesmb).
+
+### `Sources/aetherctl/`
+Moved to [source-map.md, `Sources/aetherctl/`](source-map.md#sourcesaetherctl).
+
+### Segment plan
+
+Moved to [Segment plan](architecture-native.md#segment-plan).
+
+### Cutting segments at runtime
+
+Moved to [Cutting segments at runtime](architecture-native.md#cutting-segments-at-runtime).
+
+### AVC configuration changes
+
+Moved to [AVC configuration changes](architecture-native.md#avc-configuration-changes).
+
+### Restarts keep the same timeline
+
+Moved to [Restarts keep the same timeline](architecture-native.md#restarts-keep-the-same-timeline).
+
+### Constant-rate frame grid
+
+Moved to [Constant-rate frame grid](architecture-native.md#constant-rate-frame-grid).
+
+### Seeks and the segment cache
+
+Moved to [Seeks and the segment cache](architecture-native.md#seeks-and-the-segment-cache).
+
+### Seek deadline and recovery
+
+Moved to [Seek deadline and recovery](architecture-native.md#seek-deadline-and-recovery).
+
+### Seek events
+
+Moved to [Seek events](architecture-native.md#seek-events).
+
+### Restart latency diagnostics
+
+Moved to [Restart latency diagnostics](architecture-native.md#restart-latency-diagnostics).
+
+### Keeping AVPlayer from timing out (#93 round 3)
+
+Moved to [Keeping AVPlayer from timing out](architecture-native.md#keeping-avplayer-from-timing-out).
+
+### End-of-item recovery
+
+Moved to [End-of-item recovery](architecture-native.md#end-of-item-recovery).
+
+### Item diagnostics
+
+Moved to [Item diagnostics](architecture-native.md#item-diagnostics).
+
+### VP9 hardware decode
+
+Moved to [VP9 hardware decode](architecture-software.md#vp9-hardware-decode).
+
+### VideoToolbox output metadata
+
+Moved to [VideoToolbox output metadata](architecture-software.md#videotoolbox-output-metadata).
+
+### Clock and transport
+
+Moved to [Clock and transport](architecture-software.md#clock-and-transport).
+
+### Audio channel layout and timestamps
+
+Moved to [Audio channel layout and timestamps](architecture-software.md#audio-channel-layout-and-timestamps).
+
+### Live audio look-ahead and edge rebuffer
+
+Moved to [Live audio look-ahead and edge rebuffer](architecture-software.md#live-audio-look-ahead-and-edge-rebuffer).
+
+### Software renderer retirement
+
+Moved to [Software renderer retirement](architecture-software.md#software-renderer-retirement).
+
+### Low-resolution upscaling (#846, AE#1039)
+
+Moved to [Low-resolution upscaling](architecture-software.md#low-resolution-upscaling).
+
+### Dolby Vision Profile 7 FEL
+
+Moved to [Dolby Vision Profile 7 FEL](architecture-software.md#dolby-vision-profile-7-fel).
+
+### Background audio (iOS)
+
+Moved to [Background audio (iOS)](architecture-native.md#background-audio-ios).
+
+### Paused-background grace window (iOS, #127)
+
+Moved to [Paused-background grace window (iOS)](architecture-native.md#paused-background-grace-window-ios).
+
+### What a teardown hands the reload that follows it (#357)
+
+Moved to [What a teardown hands the reload that follows it](architecture-native.md#what-a-teardown-hands-the-reload-that-follows-it).
+
+### Keeping the native host across a teardown
+
+Moved to [Keeping the native host across a teardown](architecture-native.md#keeping-the-native-host-across-a-teardown).
+
+### Where the audio comes from
+
+Moved to [Where the audio comes from](architecture-software.md#where-the-audio-comes-from).
+
+### Lifecycle
+
+Moved to [Lifecycle](architecture-software.md#lifecycle).
+
+### Release window and memory
+
+Moved to [Release window and memory](architecture-software.md#release-window-and-memory).
+
+### `Audio/Shaping/`
+
+Moved to [Audio/Shaping/](source-map.md#audioshaping).
+
+### `Audio/Spatial/`
+
+Moved to [Audio/Spatial/](source-map.md#audiospatial).
+
+### `Audio/Tap/`
+
+Moved to [Audio/Tap/](source-map.md#audiotap).
+
+### `IO/DASH/`
+
+Moved to [IO/DASH/](source-map.md#iodash).
+
+### `IO/HLSIngest/`
+
+Moved to [IO/HLSIngest/](source-map.md#iohlsingest).
+
+### `Video/FelCurves/`
+
+Moved to [Video/FelCurves/](source-map.md#videofelcurves).
+
+### `Video/Metal/`
+
+Moved to [Video/Metal/](source-map.md#videometal).

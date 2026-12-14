@@ -1,7 +1,7 @@
 import Foundation
-import Libavformat
-import Libavcodec
-import Libavutil
+import AetherLibavformat
+import AetherLibavcodec
+import AetherLibavutil
 
 /// Offline differential probe for the #93 post-recovery judder: opens the source with a chosen
 /// demuxer open profile, seeks, and reports raw video packet timing exactly as the demuxer
@@ -10,7 +10,7 @@ import Libavutil
 /// `avformat_find_stream_info` pass degrades dts reconstruction on Matroska B-frame content.
 public enum PacketTimingProbe {
 
-    public enum ProbeError: Error, CustomStringConvertible {
+    public enum ProbeError: Error, CustomStringConvertible, LocalizedError {
         case unknownProfile(String)
         case noVideoStream
 
@@ -22,6 +22,14 @@ public enum PacketTimingProbe {
                 return "source has no video stream"
             }
         }
+
+        public var errorDescription: String? { description }
+    }
+
+    /// nil when the step does not fit `Int64` (audit SUB-112): the timestamps are the probed file's own.
+    static func dtsDelta(_ dts: Int64, after last: Int64) -> Int64? {
+        let (delta, overflow) = dts.subtractingReportingOverflow(last)
+        return overflow ? nil : delta
     }
 
     public static func run(
@@ -105,9 +113,13 @@ public enum PacketTimingProbe {
             if isKey { keyCount += 1 }
             if dts != Int64.min {
                 if let last = lastDts {
-                    let d = dts - last
-                    dtsDeltaHist[d, default: 0] += 1
-                    if d <= 0 { nonMonotonicDts += 1 }
+                    if let d = dtsDelta(dts, after: last) {
+                        dtsDeltaHist[d, default: 0] += 1
+                        if d <= 0 { nonMonotonicDts += 1 }
+                    } else {
+                        // A step no Int64 holds is a broken timeline, not a delta worth a bucket.
+                        nonMonotonicDts += 1
+                    }
                 }
                 lastDts = dts
             }
