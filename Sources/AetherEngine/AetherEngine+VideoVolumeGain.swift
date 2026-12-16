@@ -162,7 +162,11 @@ extension AetherEngine {
         }
         let output: StreamingVideoGain?
         #if compiler(>=6.4)
-        if #available(iOS 27, tvOS 27, macOS 27, visionOS 27, *) {
+        // A spatial output route need not supply continuous decoded samples.
+        // After consent, decode the selected movie's cached E-AC-3 bed instead.
+        let cachedSurround = videoRoute == .loopback && !isLive && audioDelivery == .streamCopy
+            && track.codec == "eac3" && spatialGainChoice == true
+        if #available(iOS 27, tvOS 27, macOS 27, visionOS 27, *), !cachedSurround {
             output = StreamingVideoGain(player: player, item: item, sampleRate: Double(format.rate),
                 layout: format.layout, amplitude: amplitude, changed: changed, failed: failed)
         } else {
