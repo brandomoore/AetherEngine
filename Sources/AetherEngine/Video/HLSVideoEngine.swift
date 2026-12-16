@@ -3785,6 +3785,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
         let identity: String
         let initData: Data
         let segmentURL: URL
+        var growing = false
+        var byteCount = 0
 
         func makeReader() -> DataIOReader? {
             guard let segment = try? Data(contentsOf: segmentURL, options: .alwaysMapped) else { return nil }
@@ -3793,11 +3795,19 @@ public final class HLSVideoEngine: @unchecked Sendable {
     }
 
     func scrubThumbnailSource(atSeconds seconds: Double) -> ScrubThumbnailSource? {
+        cachedSegmentSource(atSeconds: seconds, forGain: false)
+    }
+
+    func gainSegmentSource(atSeconds seconds: Double) -> ScrubThumbnailSource? {
+        cachedSegmentSource(atSeconds: seconds, forGain: true)
+    }
+
+    private func cachedSegmentSource(atSeconds seconds: Double, forGain: Bool) -> ScrubThumbnailSource? {
         restartLock.lock()
         let prov = provider
         restartLock.unlock()
         guard let prov else { return nil }
-        guard let seg = prov.thumbnailSegment(atSeconds: seconds),
+        guard let seg = prov.cachedSegment(atSeconds: seconds, allowStaging: forGain),
               let initSegment = prov.peekInitSegmentWithGeneration() else { return nil }
         let initData = initSegment.data
         anchorShiftLock.lock()
@@ -3812,10 +3822,15 @@ public final class HLSVideoEngine: @unchecked Sendable {
               let modified = attributes[.modificationDate] as? Date else { return nil }
         // The init is named by its generation: base64 of the whole init, twice per scrub still, was
         // the old way to tell two inits apart.
-        let identity = "\(volume.uint64Value):\(inode.uint64Value):\(size.uint64Value):\(modified.timeIntervalSince1970):init\(initSegment.generation)"
+        // A progressive file grows and is renamed on adoption. The gain cursor follows
+        // the same inode through both changes, but must not follow a recut at this index.
+        let file = "\(volume.uint64Value):\(inode.uint64Value)"
+        let identity = forGain ? "\(file):init\(initSegment.generation)"
+            : "\(file):\(size.uint64Value):\(modified.timeIntervalSince1970):init\(initSegment.generation)"
         return ScrubThumbnailSource(segmentIndex: seg.index, startSeconds: seg.startSeconds, durationSeconds: seg.durationSeconds,
                                     carriedOffset: carried, identity: identity,
-                                    initData: initData, segmentURL: seg.fileURL)
+                                    initData: initData, segmentURL: seg.fileURL,
+                                    growing: seg.growing, byteCount: size.intValue)
     }
 
     struct CompositorPreviewFile: Sendable {

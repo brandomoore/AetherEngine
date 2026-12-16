@@ -67,6 +67,7 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
         var initData: Data?
         var itemOffset: Double = 0
         var placed: (carried: Double, shift: Double)?
+        var partial: (identity: String, consumed: Int, inspected: Int)?
 
         init(session: HLSVideoEngine, timeline: Timeline, rate: Int, layout: AudioChannelLayoutTag) {
             self.session = session
@@ -75,13 +76,43 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
             self.layout = layout
         }
 
+        private func resetRun() {
+            demux = nil; decoder = nil; nextPlanTime = nil; initData = nil; placed = nil; partial = nil
+        }
+
+        private func open(_ source: HLSVideoEngine.ScrubThumbnailSource, from start: Int) throws
+            -> (reader: Demuxer, end: Int)? {
+            guard source.byteCount > start,
+                  let bytes = try? Data(contentsOf: source.segmentURL, options: .alwaysMapped) else { return nil }
+            var end = bytes.count
+            if source.growing {
+                // A staging write can end inside either box. Only hand FFmpeg complete
+                // moof/mdat pairs; default_base_moof makes each new range self-contained.
+                var cursor = start
+                end = start
+                while let box = FragmentedMP4RandomAccess.boxHeader(
+                    bytes, at: cursor, available: Int64(bytes.count - cursor)
+                ), box.size > 0, box.size <= Int64(bytes.count - cursor) {
+                    cursor += Int(box.size)
+                    if box.type == "mdat" { end = cursor }
+                }
+            }
+            guard end > start else {
+                partial?.inspected = bytes.count
+                return nil
+            }
+            let opened = Demuxer()
+            try opened.open(reader: DataIOReader(parts: [source.initData, bytes[start..<end]]), formatHint: "mp4")
+            return (opened, end)
+        }
+
         func read(at time: Double, epoch: Int) throws -> [StreamingGainPacket] {
             if generation != epoch {
-                demux = nil; decoder = nil; nextPlanTime = nil; initData = nil; placed = nil
+                resetRun()
                 generation = epoch
             }
             if demux == nil {
-                var anchor: (identity: String, reader: Demuxer)?
+                var anchor: (source: HLSVideoEngine.ScrubThumbnailSource, reader: Demuxer, end: Int)?
                 let target: Double
                 switch timeline {
                 case .live(let offset):
@@ -94,35 +125,52 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
                         guard let start = item.loadedTimeRanges.map(\.timeRangeValue).first(where: {
                             $0.start.seconds <= time + 1 / Double(rate) && $0.end.seconds > time
                         })?.start.seconds,
-                              let first = session.scrubThumbnailSource(atSeconds: max(0, start + 0.000001)),
+                              let first = session.gainSegmentSource(atSeconds: max(0, start + 0.000001)),
                               abs(first.startSeconds - start) < HLSVideoEngine.axisRepublishEpsilonSeconds,
-                              let offset = first.carriedOffset, let reader = first.makeReader() else { return [] }
-                        let opened = Demuxer()
-                        try opened.open(reader: reader, formatHint: "mp4")
-                        guard let video = opened.stream(at: opened.videoStreamIndex) else { throw Failure.timestamp }
+                              let offset = first.carriedOffset, let opened = try open(first, from: 0) else { return [] }
+                        guard let video = opened.reader.stream(at: opened.reader.videoStreamIndex) else { throw Failure.timestamp }
                         let pts = SourceTimestampBounds.cmTime(ticks: video.pointee.start_time, timeBase: video.pointee.time_base)
-                        guard pts.isNumeric else { throw Failure.timestamp }
+                        guard pts.isNumeric else {
+                            if first.growing { return [] }
+                            throw Failure.timestamp
+                        }
                         placed = (offset, pts.seconds + offset - start)
-                        anchor = (first.identity, opened)
+                        anchor = (first, opened.reader, opened.end)
                     }
                     guard let placed else { return [] }
                     target = nextPlanTime ?? max(0, time + placed.shift - origin)
                     itemOffset = placed.carried - placed.shift
                 }
-                guard let source = session.scrubThumbnailSource(atSeconds: target) else { return [] }
+                guard let source = session.gainSegmentSource(atSeconds: target) else { return [] }
                 if let placed, source.carriedOffset != placed.carried {
-                    // This fragment was recut under another normalization. Wait
-                    // for the new run instead of stamping it with the old shift.
-                    self.placed = nil; nextPlanTime = nil; decoder = nil
+                    resetRun()
                     return []
                 }
-                let opened: Demuxer
-                if let anchor, anchor.identity == source.identity {
-                    opened = anchor.reader
+                if let partial {
+                    guard partial.identity == source.identity, source.byteCount >= partial.consumed else {
+                        resetRun()
+                        return []
+                    }
+                    if source.growing, source.byteCount <= partial.inspected { return [] }
+                }
+                if let anchor, anchor.source.segmentIndex == source.segmentIndex,
+                   anchor.source.identity != source.identity {
+                    resetRun()
+                    return []
+                }
+                let next = source.startSeconds + source.durationSeconds + 0.000001
+                let opened: Demuxer, end: Int
+                if let anchor, anchor.source.identity == source.identity {
+                    (opened, end) = (anchor.reader, anchor.end)
                 } else {
-                    guard let reader = source.makeReader() else { return [] }
-                    opened = Demuxer()
-                    try opened.open(reader: reader, formatHint: "mp4")
+                    let start = partial?.consumed ?? 0
+                    if !source.growing, start == source.byteCount {
+                        partial = nil
+                        nextPlanTime = next
+                        return []
+                    }
+                    guard let range = try open(source, from: start) else { return [] }
+                    (opened, end) = range
                 }
                 let index = opened.audioStreamIndex
                 guard index >= 0, let stream = opened.stream(at: index),
@@ -138,9 +186,20 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
                     initData = source.initData
                 }
                 demux = opened
-                nextPlanTime = source.startSeconds + source.durationSeconds + 0.000001
+                if source.growing || end < source.byteCount {
+                    partial = (source.identity, end, end)
+                    nextPlanTime = source.startSeconds
+                } else {
+                    partial = nil
+                    nextPlanTime = next
+                }
             }
             guard let demux, let decoder else { return [] }
+            if let partial, let nextPlanTime,
+               session.gainSegmentSource(atSeconds: nextPlanTime)?.identity != partial.identity {
+                resetRun()
+                return []
+            }
             return try RemuxGainSamples.decode(demux, decoder, index: demux.audioStreamIndex, rate: rate, layout: layout,
                 offset: itemOffset, time: time, ended: { self.demux = nil })
         }

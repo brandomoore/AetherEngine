@@ -1654,16 +1654,17 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         })
     }
 
-    /// Pure lookup for a scrub thumbnail: no side effects, no restarts; nil outside the
-    /// resident window or on a cache miss. Works for live and VOD (VOD `segments` carry
-    /// `startSeconds` from init); callers gate on session type one layer up.
-    func thumbnailSegment(atSeconds seconds: Double) -> (index: Int, startSeconds: Double, durationSeconds: Double, fileURL: URL)? {
+    /// Only the audio worker can consume incomplete segments. Scrub stills need immutable files.
+    func cachedSegment(atSeconds seconds: Double, allowStaging: Bool) -> (
+        index: Int, startSeconds: Double, durationSeconds: Double, fileURL: URL, growing: Bool
+    )? {
         stateLock.lock()
         let segs = segments
         stateLock.unlock()
         guard let idx = Self.thumbnailSegmentIndex(atSeconds: seconds, segments: segs) else { return nil }
-        guard let url = cache.peekURL(index: idx) else { return nil }
-        return (idx, segs[idx].startSeconds, segs[idx].durationSeconds, url)
+        let stored = cache.peekURL(index: idx)
+        guard let url = stored ?? (allowStaging ? cache.stagingURL(index: idx) : nil) else { return nil }
+        return (idx, segs[idx].startSeconds, segs[idx].durationSeconds, url, stored == nil)
     }
 
     /// AE#441: the oldest position a rewind can actually land on and still play forward, in output

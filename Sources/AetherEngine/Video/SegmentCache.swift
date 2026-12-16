@@ -1009,6 +1009,12 @@ final class SegmentCache: @unchecked Sendable {
     /// How many adoptions `sealedFromStaging` remembers: enough for every reader still draining.
     static let sealedStagingMemory = 64
 
+    func stagingURL(index: Int) -> URL? {
+        condition.lock()
+        defer { condition.unlock() }
+        return closed ? nil : inProgress[index]
+    }
+
     /// The producer opened segment `index` in `stagingPath`, which from here on is only appended to
     /// until it is adopted under its final name.
     func beginInProgress(index: Int, stagingPath: URL) {
