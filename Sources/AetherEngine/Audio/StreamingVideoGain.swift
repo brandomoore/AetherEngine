@@ -23,6 +23,19 @@ protocol StreamingGainSamples: AnyObject, Sendable {
     func reset()
 }
 
+/// Use the item clock to detect stalls, not as a new speed command on every
+/// hardware clock adjustment. A timed setRate also moves the audio playhead.
+struct StreamingGainClock {
+    private var lastRate: Float?
+
+    mutating func anchorRate(playerRate: Float, effectiveRate: Float, drift: Double) -> Float? {
+        let speed: Float = effectiveRate == 0 ? 0 : playerRate
+        guard speed != lastRate || abs(drift) > 0.040 else { return nil }
+        lastRate = speed
+        return speed
+    }
+}
+
 /// AVPlayer keeps the picture and the master clock. Preroll decoded audio alongside
 /// native playback before silencing just the native player's audio.
 @MainActor
@@ -182,13 +195,14 @@ private final class StreamingGainFeeder: @unchecked Sendable {
     private var stopped = false
     private var firstPTS: Double?
     private(set) var queuedUntil: Double?
-    private var lastRate: Float?
+    private var clock = StreamingGainClock()
     private var lastItemTime: Double?
     private var firstBuffer = true
     private var lastData = ContinuousClock.now
     private var waitingForClockSince: ContinuousClock.Instant?
     #if DEBUG
     private var loggedHandoff = false
+    private var clockUpdates = 0
     private func noteHandoff(_ reason: String) {
         guard !loggedHandoff, nativeVolume != nil else { return }
         loggedHandoff = true
@@ -265,7 +279,7 @@ private final class StreamingGainFeeder: @unchecked Sendable {
         renderer.flush()
         firstPTS = nil
         queuedUntil = nil
-        lastRate = nil
+        clock = StreamingGainClock()
         enqueuedAmplitude = nil
         if wasActive { notifyChange() }
     }
@@ -284,8 +298,9 @@ private final class StreamingGainFeeder: @unchecked Sendable {
         let time = CMSyncConvertTime(hostTime, from: hostClock, to: base)
         let now = time.seconds
         let rate = Float(CMTimebaseGetEffectiveRate(base))
+        let playerRate = player.rate
         guard now.isFinite, now >= 0 else { return waitForClock() }
-        guard rate.isFinite, rate >= 0 else {
+        guard rate.isFinite, rate >= 0, playerRate.isFinite, playerRate >= 0 else {
             refuse("Unsupported playback clock")
             return nil
         }
@@ -293,10 +308,17 @@ private final class StreamingGainFeeder: @unchecked Sendable {
             waitingForClockSince = nil
             lastData = .now
         }
-        let drift = abs(sync.currentTime().seconds - now)
-        if rate != lastRate || drift > 0.040 {
-            sync.setRate(rate, time: time, atHostTime: hostTime)
-            lastRate = rate
+        // Compare both clocks at the same instant, even if this worker was descheduled.
+        let drift = CMSyncConvertTime(hostTime, from: hostClock, to: sync.timebase).seconds - now
+        if let speed = clock.anchorRate(playerRate: playerRate, effectiveRate: rate, drift: drift) {
+            sync.setRate(speed, time: time, atHostTime: hostTime)
+            #if DEBUG
+            clockUpdates += 1
+            if clockUpdates <= 6 || clockUpdates.isMultiple(of: 30) {
+                EngineLog.emit("[VideoGain] anchor #\(clockUpdates) speed=\(speed) effective=\(rate)"
+                    + " drift=\(drift) lead=\((queuedUntil ?? now) - now)", category: .engine)
+            }
+            #endif
         }
         let muted = nativeVolume == nil || player.isMuted
         if renderer.isMuted != muted { renderer.isMuted = muted }
