@@ -162,10 +162,10 @@ extension AetherEngine {
         }
         let output: StreamingVideoGain?
         #if compiler(>=6.4)
-        // AVPlayer need not vend decoded samples for bridged multichannel audio
-        // or a spatial bitstream. The local movie already has the selected mix.
+        // Even a stream-copied multichannel track may yield no decoded audio
+        // from AVPlayer. The local remux already has the selected mix.
         let useCache = Self.usesCachedMovieGain(route: videoRoute, live: isLive, delivery: audioDelivery,
-                                                codec: track.codec, spatial: spatialGainChoice == true)
+                                                channels: Int(format.layout & 0xffff), spatial: spatialGainChoice == true)
         if #available(iOS 27, tvOS 27, macOS 27, visionOS 27, *), !useCache {
             output = StreamingVideoGain(player: player, item: item, sampleRate: Double(format.rate),
                 layout: format.layout, amplitude: amplitude, changed: changed, failed: failed)
@@ -189,9 +189,9 @@ extension AetherEngine {
     }
 
     nonisolated static func usesCachedMovieGain(route: VideoRoute, live: Bool, delivery: AudioDelivery,
-                                                codec: String, spatial: Bool) -> Bool {
+                                                channels: Int, spatial: Bool) -> Bool {
         guard route == .loopback, !live else { return false }
-        return delivery == .bridged || (delivery == .streamCopy && codec == "eac3" && spatial)
+        return delivery == .bridged || (delivery == .streamCopy && (channels > 2 || spatial))
     }
 
     private func remuxGain(player: AVPlayer, item: AVPlayerItem, format: (layout: AudioChannelLayoutTag, rate: Int),

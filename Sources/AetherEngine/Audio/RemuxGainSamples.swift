@@ -128,7 +128,11 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
                         guard let start = item.loadedTimeRanges.map(\.timeRangeValue).first(where: {
                             $0.start.seconds <= time + 1 / Double(rate) && $0.end.seconds > time
                         })?.start.seconds else { return [] }
-                        guard let first = session.gainSegmentSource(atSeconds: max(0, start + 0.000001)) else {
+                        // The item can round the loaded start down by a media tick. Look
+                        // inside the same tolerance pictureStart validates, but measure
+                        // placement against the original, unmodified range.
+                        let lookup = max(0, start + HLSVideoEngine.axisRepublishEpsilonSeconds)
+                        guard let first = session.gainSegmentSource(atSeconds: lookup) else {
                             // AVPlayer can retain a run long after its opening file rolls out
                             // of the cache. Use the measured epoch at the playhead, not the
                             // producer's latest shift or a transient seek landing.
