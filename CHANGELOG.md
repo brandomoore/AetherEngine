@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **Keep Volume Boost available for bridged movie audio.** The gain reader uses the already converted local soundtrack. Untagged transport-stream movies with no declared default start on the first usable program mix.
+
 - **Keep boosted audio running through clock adjustments.** Small changes to a running item's effective clock rate no longer restart the audio timeline. Pause, stalls, playback speed changes and drift correction still follow the player.
 
 - **Restore Volume Boost on resumed movies with late audio.** The gain reader accounts for the gap between the opening picture and the first audio packet instead of rejecting the buffered segment.

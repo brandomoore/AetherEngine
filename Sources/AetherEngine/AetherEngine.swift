@@ -6563,7 +6563,8 @@ public final class AetherEngine: ObservableObject {
             prefersObjectAudio: options.objectAudioRendering != .off && ObjectAudioRendering.isAvailable
                 && !options.isLive && !options.audioOnly,
             rendersDTSX: options.rendersDTSXObjectAudio,
-            defaultIndex: probedDefaultAudioIndex
+            defaultIndex: probedDefaultAudioIndex,
+            transportMovie: !options.isLive && !options.audioOnly && sourceContainerFormat == "mpegts"
         ) ?? (probeOpened ? nil : audioSourceStreamIndex)
         let resolvedInitialAudio = selectedAudio ?? probedDefaultAudioIndex
         activeAudioTrackIndex = resolvedInitialAudio >= 0 ? Int(resolvedInitialAudio) : nil

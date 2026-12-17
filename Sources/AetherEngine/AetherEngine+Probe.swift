@@ -823,7 +823,8 @@ extension AetherEngine {
         preferredLanguages: [String],
         prefersObjectAudio: Bool = false,
         rendersDTSX: Bool = true,
-        defaultIndex: Int32 = -1
+        defaultIndex: Int32 = -1,
+        transportMovie: Bool = false
     ) -> Int32? {
         // Explicit host override wins, but only when it names a real audio track (else fall through).
         if let override, tracks.contains(where: { $0.id == Int(override) }) {
@@ -853,6 +854,15 @@ extension AetherEngine {
             secondaryRank: secondaryRank
         ) {
             return Int32(tracks[index].id)
+        }
+        // On an unlabelled transport stream, FFmpeg's best-stream score can
+        // favor a later dub over the first program mix. Respect real defaults.
+        if transportMovie, !prefersObjectAudio, tracks.count > 1,
+           tracks.allSatisfy({ !$0.isDefault && LanguageTag($0.language) == nil }),
+           let first = tracks.first(where: {
+               !$0.isExternal && !$0.isCommentary && !$0.isVisualImpaired && $0.channels > 0 && $0.sampleRate > 0
+           }) {
+            return Int32(exactly: first.id)
         }
         // No language preference decided it: the session would take its default track, so a TrueHD
         // Atmos or DTS:X track in that track's language replaces it.

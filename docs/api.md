@@ -1246,6 +1246,8 @@ Where a seek lands:
 
 ### Audio delay
 
+For on-demand MPEG-TS video without language tags or a default audio flag, the initial selection uses the first usable program mix rather than FFmpeg's bitrate ranking. Explicit picks, tagged language matching and the object-audio preference retain priority. delay
+
 `audioDelaySeconds` / `setAudioDelay(_:)` correct timing errors in the file or the viewer's equipment, in seconds. Positive presents audio later than video.
 
 - Clamped to +/-10 s. Like `setRate`, it belongs to the session and holds across the rebuilds a session makes on its own.
