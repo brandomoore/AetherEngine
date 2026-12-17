@@ -16,7 +16,7 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
     private let delivery = OSAllocatedUnfairLock(initialState: Delivery())
 
     enum Timeline {
-        case onDemand(AVPlayerItem, planOrigin: Double)
+        case onDemand(AVPlayerItem, planOrigin: Double, axis: AtomicPresentationAxisMap)
         case live(itemOffset: Double)
     }
 
@@ -115,20 +115,30 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
             }
             if demux == nil {
                 var anchor: (source: HLSVideoEngine.ScrubThumbnailSource, reader: Demuxer, end: Int)?
+                var mappedShift: Double?
                 let target: Double
                 switch timeline {
                 case .live(let offset):
                     target = nextPlanTime ?? max(0, time + offset)
                     itemOffset = -offset
-                case .onDemand(let item, let origin):
+                case .onDemand(let item, let origin, let axis):
                     if placed == nil {
                         // AVPlayer reports the intersection of the buffered tracks. A late
                         // first audio packet must not move the picture or look like a seek.
                         guard let start = item.loadedTimeRanges.map(\.timeRangeValue).first(where: {
                             $0.start.seconds <= time + 1 / Double(rate) && $0.end.seconds > time
-                        })?.start.seconds,
-                              let first = session.gainSegmentSource(atSeconds: max(0, start + 0.000001)),
-                              let offset = first.carriedOffset else { return [] }
+                        })?.start.seconds else { return [] }
+                        guard let first = session.gainSegmentSource(atSeconds: max(0, start + 0.000001)) else {
+                            // AVPlayer can retain a run long after its opening file rolls out
+                            // of the cache. Use the measured epoch at the playhead, not the
+                            // producer's latest shift or a transient seek landing.
+                            guard !session.hasPlacementAwaitingMeasurement,
+                                  let shift = axis.get().shiftSeconds(atItemSeconds: time), shift.isFinite else { return [] }
+                            target = max(0, time + shift - origin)
+                            mappedShift = shift
+                            break
+                        }
+                        guard let offset = first.carriedOffset else { return [] }
                         // A seek can temporarily report its target as the loaded start. Don't
                         // probe the same bytes again until the range or the fragment changes.
                         if let rejectedAnchor, rejectedAnchor.identity == first.identity,
@@ -161,6 +171,11 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
                     itemOffset = placed.carried - placed.shift
                 }
                 guard let source = session.gainSegmentSource(atSeconds: target) else { return [] }
+                if let mappedShift {
+                    guard let carried = source.carriedOffset, carried.isFinite else { return [] }
+                    placed = (carried, mappedShift)
+                    itemOffset = carried - mappedShift
+                }
                 if let placed, source.carriedOffset != placed.carried {
                     resetRun()
                     return []

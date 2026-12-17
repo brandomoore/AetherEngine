@@ -209,7 +209,7 @@ extension AetherEngine {
             guard let offset = liveGainOffset else { return nil }
             timeline = .live(itemOffset: offset)
         } else {
-            timeline = .onDemand(item, planOrigin: session.firstKeyframeSeconds)
+            timeline = .onDemand(item, planOrigin: session.firstKeyframeSeconds, axis: presentationAxisMirror)
         }
         let samples = RemuxGainSamples(session: session, timeline: timeline, sampleRate: format.rate, layout: format.layout)
         return StreamingVideoGain(player: player, item: item, source: samples, sampleRate: Double(format.rate),
