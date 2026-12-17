@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **Restore Volume Boost on resumed movies with late audio.** The gain reader accounts for the gap between the opening picture and the first audio packet instead of rejecting the buffered segment.
+
 - **Volume Boost can start before a movie segment finishes downloading.** The audio worker now follows complete fragments as they arrive instead of waiting for the segment to close. Native playback remains in charge until boosted audio covers the playhead.
 
 - **Fast live joins with rewind.** Automatic continuous-stream DVR playback can start on the first buffered keyframe without waiting for the connect burst to settle. If the first burst runs dry, audio can resume at the direct player's startup lead rather than wait for another whole burst. A host can promote an opted-in preview's playback cushion to DVR without reopening the stream.

@@ -68,6 +68,7 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
         var itemOffset: Double = 0
         var placed: (carried: Double, shift: Double)?
         var partial: (identity: String, consumed: Int, inspected: Int)?
+        var rejectedAnchor: (identity: String, bytes: Int, start: Double)?
 
         init(session: HLSVideoEngine, timeline: Timeline, rate: Int, layout: AudioChannelLayoutTag) {
             self.session = session
@@ -78,6 +79,7 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
 
         private func resetRun() {
             demux = nil; decoder = nil; nextPlanTime = nil; initData = nil; placed = nil; partial = nil
+            rejectedAnchor = nil
         }
 
         private func open(_ source: HLSVideoEngine.ScrubThumbnailSource, from start: Int) throws
@@ -120,21 +122,38 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
                     itemOffset = -offset
                 case .onDemand(let item, let origin):
                     if placed == nil {
-                        // AVPlayer can discard the old buffered run on a seek. Its
-                        // new run places the opening picture at the loaded range start.
+                        // AVPlayer reports the intersection of the buffered tracks. A late
+                        // first audio packet must not move the picture or look like a seek.
                         guard let start = item.loadedTimeRanges.map(\.timeRangeValue).first(where: {
                             $0.start.seconds <= time + 1 / Double(rate) && $0.end.seconds > time
                         })?.start.seconds,
                               let first = session.gainSegmentSource(atSeconds: max(0, start + 0.000001)),
-                              abs(first.startSeconds - start) < HLSVideoEngine.axisRepublishEpsilonSeconds,
-                              let offset = first.carriedOffset, let opened = try open(first, from: 0) else { return [] }
+                              let offset = first.carriedOffset else { return [] }
+                        // A seek can temporarily report its target as the loaded start. Don't
+                        // probe the same bytes again until the range or the fragment changes.
+                        if let rejectedAnchor, rejectedAnchor.identity == first.identity,
+                           rejectedAnchor.bytes == first.byteCount, rejectedAnchor.start == start { return [] }
+                        guard let opened = try open(first, from: 0) else { return [] }
                         guard let video = opened.reader.stream(at: opened.reader.videoStreamIndex) else { throw Failure.timestamp }
                         let pts = SourceTimestampBounds.cmTime(ticks: video.pointee.start_time, timeBase: video.pointee.time_base)
                         guard pts.isNumeric else {
                             if first.growing { return [] }
                             throw Failure.timestamp
                         }
-                        placed = (offset, pts.seconds + offset - start)
+                        let audio = opened.reader.stream(at: opened.reader.audioStreamIndex)
+                        let lead = audio.map {
+                            MP4SegmentMuxer.audioLeadInSeconds(
+                                videoStartPts: video.pointee.start_time, videoTimeBase: video.pointee.time_base,
+                                audioStartPts: $0.pointee.start_time, audioTimeBase: $0.pointee.time_base)
+                        } ?? 0
+                        guard let pictureStart = RemuxGainSamples.pictureStart(
+                            advertised: first.startSeconds, loaded: start, audioLeadIn: lead
+                        ) else {
+                            rejectedAnchor = (first.identity, first.byteCount, start)
+                            return []
+                        }
+                        rejectedAnchor = nil
+                        placed = (offset, pts.seconds + offset - pictureStart)
                         anchor = (first, opened.reader, opened.end)
                     }
                     guard let placed else { return [] }
@@ -206,6 +225,13 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
     }
 
     enum Failure: String, Error { case audioStream, format, timestamp }
+
+    static func pictureStart(advertised: Double, loaded: Double, audioLeadIn: Double) -> Double? {
+        let epsilon = HLSVideoEngine.axisRepublishEpsilonSeconds
+        if abs(loaded - advertised) < epsilon { return loaded }
+        let picture = loaded - audioLeadIn
+        return abs(picture - advertised) < epsilon ? picture : nil
+    }
 
     static func decode(_ demux: Demuxer, _ decoder: AudioDecoder, index: Int32, rate: Int, layout: AudioChannelLayoutTag,
                        offset: Double, time: Double, ended: () -> Void) throws -> [StreamingGainPacket] {
