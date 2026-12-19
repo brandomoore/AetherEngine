@@ -6,6 +6,52 @@ import Testing
 @Suite("F4: output channel count change")
 @MainActor
 struct ChannelCountChangeTests {
+    @Test("one HDMI return per wireless excursion, not per output configuration notification")
+    func receiverReturn() throws {
+        let player = try engine()
+        defer { player.stop() }
+        var options = LoadOptions()
+        options.audioBitstreamPassthrough = true
+        player.setLoadedOptionsForTesting(options)
+        player.audioTracks = [.init(id: 2, name: "Mix", codec: "eac3", language: nil, isDefault: true)]
+        player.activeAudioTrackIndex = 2
+        player.noteBitstreamOutput(hdmiOnly: nil)
+        #expect(!player.takeBitstreamReturn(hdmiOnly: true))
+        player.noteBitstreamOutput(hdmiOnly: false)
+        #expect(!player.takeBitstreamReturn(hdmiOnly: false))
+        #expect(!player.takeBitstreamReturn(hdmiOnly: nil))
+        player.desiredRate = 1.5
+        #expect(!player.takeBitstreamReturn(hdmiOnly: true))
+        player.desiredRate = 1
+        #expect(player.takeBitstreamReturn(hdmiOnly: true))
+        player.noteBitstreamOutput(hdmiOnly: true)
+        #expect(!player.takeBitstreamReturn(hdmiOnly: true))
+        player.noteBitstreamOutput(hdmiOnly: false)
+        player.stop()
+        #expect(!player.bitstreamWaitingForHDMI)
+    }
+
+    @Test("returning to HDMI only retries an eligible, opted-in track")
+    func receiverEligibility() throws {
+        let player = try engine()
+        defer { player.stop() }
+        for (codec, enabled, lossless, live, expected) in [
+            ("truehd", true, false, false, false), ("truehd", true, true, false, true),
+            ("ac3", false, false, false, false), ("dts", true, false, true, false),
+            ("aac", true, true, false, false), ("dts", true, false, false, true)
+        ] {
+            var options = LoadOptions()
+            options.audioBitstreamPassthrough = enabled
+            options.audioBitstreamPassthroughLossless = lossless
+            options.isLive = live
+            player.setLoadedOptionsForTesting(options)
+            player.audioTracks = [.init(id: 4, name: "Mix", codec: codec, language: nil, isDefault: true)]
+            player.activeAudioTrackIndex = 4
+            player.noteBitstreamOutput(hdmiOnly: false)
+            #expect(player.takeBitstreamReturn(hdmiOnly: true) == expected)
+        }
+    }
+
 
     private func engine(software: Bool = true) throws -> AetherEngine {
         let engine = try AetherEngine()

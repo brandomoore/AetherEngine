@@ -2433,15 +2433,17 @@ extension AetherEngine {
         guard loadedOptions.audioBitstreamPassthrough, !loadedOptions.isLive, !bitstreamPrepareInFlight,
               !bitstreamContinuousAudioCheckRunning, BitstreamOutput.routeIsHDMI else { return }
         bitstreamContinuousAudioCheckRunning = true
+        let generation = loadGeneration
         defer {
             bitstreamContinuousAudioCheckRunning = false
-            bitstreamContinuousAudioCheckedAt = Date()
+            if generation == loadGeneration { bitstreamContinuousAudioCheckedAt = Date() }
         }
         let result = OSAllocatedUnfairLock(initialState: false)
         await performRendererAudioSessionActivation {
             let on = BitstreamOutput.continuousAudioIsOn()
             result.withLock { $0 = on }
         }
+        guard generation == loadGeneration else { return }
         bitstreamContinuousAudio = result.withLock { $0 }
     }
 
@@ -2453,11 +2455,13 @@ extension AetherEngine {
         let transport = codec.transport(sourceSampleRate: sourceSampleRate)
         guard transport.channels > 2, bitstreamCheckedTransports[transport] == nil else { return }
         #if os(tvOS)
+        let generation = loadGeneration
         let result = OSAllocatedUnfairLock(initialState: false)
         await performRendererAudioSessionActivation {
             let granted = BitstreamOutput.grants(channels: transport.channels)
             result.withLock { $0 = granted }
         }
+        guard generation == loadGeneration else { return }
         bitstreamCheckedTransports[transport] = result.withLock { $0 }
         #else
         bitstreamCheckedTransports[transport] = false

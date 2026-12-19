@@ -5239,6 +5239,7 @@ public final class AetherEngine: ObservableObject {
     /// The bursts were stopped for a speed other than 1, so speed 1 brings them back. Item-scoped, like
     /// `desiredRate`.
     var bitstreamYieldedToSpeed = false
+    var bitstreamWaitingForHDMI = false
 
     /// The playhead a rebuild of this session has to come back to (#464 round 2).
     var positionForSessionRebuild: Double {
@@ -6014,6 +6015,10 @@ public final class AetherEngine: ObservableObject {
         nativeHost?.authoredMountPending = false
         bitstreamCheckedTransports = [:]
         bitstreamContinuousAudio = nil
+        if !sessionPreservingReloadInFlight { bitstreamWaitingForHDMI = false }
+        if options.audioBitstreamPassthrough, !options.isLive, BitstreamOutput.hdmiOnly == false {
+            bitstreamWaitingForHDMI = true
+        }
         // AE#792: a fresh store per load, so a header rotated on the previous session can never reach
         // this one through a reader that outlived it.
         sessionRequestHeaders = RequestHeaderStore(options.httpHeaders)
@@ -9257,6 +9262,7 @@ public final class AetherEngine: ObservableObject {
         // Now-Playing card above, and for the same reason: a reload keeps it through the seam.
         desiredRate = nil
         bitstreamYieldedToSpeed = false
+        bitstreamWaitingForHDMI = false
         // Clear loadedURL on public stop() so reloadAtCurrentPosition can't resurrect the URL after dismissal
         // and selectSubtitleTrack can't spawn a side demuxer against a stopped session.
         loadedURL = nil

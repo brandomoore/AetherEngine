@@ -71,16 +71,17 @@ enum BitstreamOutput {
         #endif
     }
 
-    /// Whether every output port is HDMI: on any other route the bursts would play as noise.
-
-    static var routeIsHDMI: Bool {
+    /// nil means a route transition, not evidence of a wireless output.
+    static var hdmiOnly: Bool? {
         #if os(tvOS)
         let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
-        return !outputs.isEmpty && outputs.allSatisfy { $0.portType == .HDMI }
+        return outputs.isEmpty ? nil : outputs.allSatisfy { $0.portType == .HDMI }
         #else
-        return false
+        return nil
         #endif
     }
+
+    static var routeIsHDMI: Bool { hdmiOnly == true }
 
     #if os(tvOS)
     /// Channel count, MAT detour, sample rate, in that order. Runs before the renderer's first sample.
@@ -93,7 +94,7 @@ enum BitstreamOutput {
         let started = Date()
         clearChannelPreference(session)
         await playMATDetour(seconds: resetSeconds)
-        guard stillCurrent() else {
+        guard stillCurrent(), routeIsHDMI else {
             EngineLog.emit("[Passthrough] load superseded during the detour; session left as it is", category: .engine)
             return false
         }
@@ -114,7 +115,7 @@ enum BitstreamOutput {
         try? await Task.sleep(nanoseconds: UInt64(settleSeconds * 1_000_000_000))
         let rate = Int(session.sampleRate.rounded())
         let channels = session.outputNumberOfChannels
-        let ready = rate == transport.sampleRate && channels >= transport.channels
+        let ready = stillCurrent() && routeIsHDMI && rate == transport.sampleRate && channels >= transport.channels
         EngineLog.emit(
             "[Passthrough] output \(ready ? "ready" : "NOT ready") in \(Int(Date().timeIntervalSince(started) * 1000))ms: "
             + "rate \(rate) channels \(channels) (asked \(transport)) ports \(session.currentRoute.outputs.map(\.portName))",

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **Restore HDMI passthrough when wireless output ends.** A reloadable session checks the selected track and receiver again without waiting for the next title.
+
 - **Protect receiver audio.** The Plozz fork skips PCM gain and in-place audio delay processing for HDMI bitstream output.
 
 - **Keep Volume Boost available for bridged movie audio.** The gain reader uses the already converted local soundtrack. Untagged transport-stream movies with no declared default start on the first usable program mix.

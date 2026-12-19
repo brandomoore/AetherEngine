@@ -14,12 +14,28 @@ extension AetherEngine {
         return false
     }
 
-    /// Stops the bursts whenever this session's policy no longer sends its track. Starts them again only
-    /// after a speed change took them away and the speed is back at 1: any other decoded session
-    /// (a picture that keeps the native route, a transport tvOS refused) would rebuild into the same
-    /// decision on every call. A route that returns to HDMI keeps decoding until the next load; the MAT
-    /// detour changes the route itself. A request that meets a load or a rebuild in flight is kept and
-    /// runs when it ends.
+    func noteBitstreamOutput(hdmiOnly: Bool?) {
+        guard loadedOptions.audioBitstreamPassthrough, !loadedOptions.isLive, hdmiOnly == false else { return }
+        if sessionSendsBitstream {
+            // Mute the departing renderer, not the volume remembered by its replacement.
+            softwareHost?.volume = 0
+            audioHost?.volume = 0
+        }
+        bitstreamWaitingForHDMI = true
+    }
+
+    /// Consume a real non-HDMI excursion once. The silent lead-in itself can cause
+    /// empty routes and HDMI configuration changes, which must never arm a retry.
+    func takeBitstreamReturn(hdmiOnly: Bool?) -> Bool {
+        guard bitstreamWaitingForHDMI, hdmiOnly == true, (desiredRate ?? 1) == 1 else { return false }
+        bitstreamWaitingForHDMI = false
+        guard !sessionSendsBitstream, !loadedOptions.isLive, !loadedOptions.audioShaping.isActive,
+              loadedOptions.nativeSourcePlaybackRange == nil, videoRoute != .remoteBypass,
+              let track = bitstreamTrack(audioSourceStreamIndex: nil) else { return false }
+        let policy = BitstreamPassthroughPolicy(enabled: true, lossless: loadedOptions.audioBitstreamPassthroughLossless)
+        return policy.candidate(for: track) != nil
+    }
+
     func reconcileBitstreamRoute(reason: String) {
         guard loadedOptions.audioBitstreamPassthrough else { return }
         guard state != .loading, !bitstreamReanchorInFlight, !bitstreamPrepareInFlight else {
@@ -28,8 +44,9 @@ extension AetherEngine {
         }
         bitstreamReconcileOwed = false
         let sends = sessionSendsBitstream
-        let stop = sends && !bitstreamPassthroughCandidate()
-        let start = !sends && bitstreamYieldedToSpeed && (desiredRate ?? 1) == 1
+        let stop = sends && (bitstreamWaitingForHDMI || !bitstreamPassthroughCandidate())
+        let returning = bitstreamWaitingForHDMI && takeBitstreamReturn(hdmiOnly: BitstreamOutput.hdmiOnly)
+        let start = returning || (!sends && bitstreamYieldedToSpeed && (desiredRate ?? 1) == 1)
         guard stop || start else { return }
         guard Self.audioDelayRecutIsPossible(state: state, isLive: isLive, liveWindow: liveWindow),
               sessionReloadRefusal == nil else {
@@ -39,14 +56,37 @@ extension AetherEngine {
         }
         bitstreamYieldedToSpeed = stop && (desiredRate ?? 1) != 1
         bitstreamReanchorInFlight = true
+        let generation = loadGeneration
         EngineLog.emit("[Passthrough] \(reason): rebuilding at the playhead to \(stop ? "decode" : "send bursts")",
                        category: .engine)
         Task { @MainActor in
-            do { try await self.reloadAtCurrentPosition() } catch {
+            defer {
+                self.bitstreamReanchorInFlight = false
+                if self.bitstreamReconcileOwed { self.reconcileBitstreamRoute(reason: "after the rebuild") }
+            }
+            guard generation == self.loadGeneration,
+                  Self.audioDelayRecutIsPossible(state: self.state, isLive: self.isLive, liveWindow: self.liveWindow)
+            else { return }
+            if returning {
+                self.bitstreamCheckedTransports.removeAll()
+                self.bitstreamContinuousAudio = nil
+                await self.resolveBitstreamContinuousAudio()
+                guard generation == self.loadGeneration, self.bitstreamPolicy.enabled,
+                      let track = self.bitstreamTrack(audioSourceStreamIndex: nil) else { return }
+                await self.checkBitstreamTransport(for: self.bitstreamPolicy.candidate(for: track),
+                                                  sourceSampleRate: track.sampleRate > 0 ? track.sampleRate : 48_000)
+                guard generation == self.loadGeneration, self.bitstreamPassthroughCandidate() else { return }
+            }
+            do {
+                if returning, self.isCustomSource, self.videoRoute == .loopback {
+                    // A retained reader otherwise keeps the backend chosen on the wireless route.
+                    _ = try await self.reloadAtCurrentPosition { $0.preferredDecodePath = .software }
+                } else {
+                    try await self.reloadAtCurrentPosition()
+                }
+            } catch {
                 EngineLog.emit("[Passthrough] rebuild for \(reason) did not finish: \(error)", category: .engine)
             }
-            self.bitstreamReanchorInFlight = false
-            if self.bitstreamReconcileOwed { self.reconcileBitstreamRoute(reason: "after the rebuild") }
         }
     }
 }

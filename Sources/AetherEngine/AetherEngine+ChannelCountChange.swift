@@ -58,6 +58,9 @@ extension AetherEngine {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                if self.loadedOptions.audioBitstreamPassthrough, !self.isLive {
+                    self.noteBitstreamOutput(hdmiOnly: BitstreamOutput.hdmiOnly)
+                }
                 // A session that sends bursts asks again: Continuous Audio turned on mid-title. The check
                 // writes a channel preference and puts it back, which can raise a route change of its own,
                 // so at most one per 10 s.
