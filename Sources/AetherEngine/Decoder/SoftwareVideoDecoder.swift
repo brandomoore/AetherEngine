@@ -188,6 +188,12 @@ final class SoftwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
     /// applied to the filter there (mutating it mid-stream would need a graph rebuild).
     var deinterlaceConfig = DeinterlaceConfig()
 
+    /// True when a GPU stage takes every frame this decoder emits (the upscaler's pipeline). A VideoToolbox
+    /// frame whose format already matches the decoder's own pool then goes out uncopied, marked for
+    /// `PoolFrameCopier`, which copies only the frames the stage passes through. Set before `open`.
+    var handsPoolFramesToStage = false
+    private var loggedPoolHandOver = false
+
     /// #544: decode on the calling thread with no frame-level threading. Set before `open`; the
     /// still extractor is the only caller, everything on a playback path wants the parallel default.
     var decodesSingleThreaded = false
@@ -850,6 +856,10 @@ final class SoftwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         }
 
         let pixelBuffer: CVPixelBuffer
+        // A graph frame handed over uncopied: its hold is parked until the stage takes it in `submit`, and
+        // whatever no stage took is dropped once delivery returned.
+        var parkedHold: CVPixelBuffer?
+        defer { if let parkedHold { _ = PoolFrameCopier.takeHold(for: parkedHold) } }
         if f.pointee.format == AV_PIX_FMT_VIDEOTOOLBOX.rawValue {
             // Hardware deinterlace path: the frame wraps a CVPixelBuffer from FFmpeg's
             // VideoToolbox hwframes pool (data[3]). Do NOT hand that buffer to the display
@@ -861,7 +871,28 @@ final class SoftwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
             guard let raw = f.pointee.data.3 else { return }
             let src = Unmanaged<CVPixelBuffer>.fromOpaque(UnsafeRawPointer(raw)).takeUnretainedValue()
             let transferStart = fromGraph ? DispatchTime.now().uptimeNanoseconds : 0
-            let transferred = transferToOwnPool(src)
+            // A graph frame is handed over only with a reference to it that the stage keeps: FFmpeg's pool
+            // reuses the buffer as soon as the last one goes, and `emitFilteredFramesLocked` unrefs `f`
+            // right after this returns.
+            let srcFormat = CVPixelBufferGetPixelFormatType(src)
+            let ownFormat = OutputFormat(tenBit: use10Bit, fullRange: false).pixelFormatType
+            let graphHold = handsPoolFramesToStage && fromGraph && srcFormat == ownFormat
+                ? HeldFrame(cloning: f) : nil
+            let handsOver = Self.handsOverUncopied(
+                stageFollows: handsPoolFramesToStage, fromGraph: fromGraph, graphFrameHeld: graphHold != nil,
+                format: srcFormat, ownFormat: ownFormat)
+            if handsOver {
+                if let graphHold {
+                    PoolFrameCopier.hold(graphHold, for: src)
+                    parkedHold = src
+                }
+                PoolFrameCopier.mark(src)
+                if !loggedPoolHandOver {
+                    loggedPoolHandOver = true
+                    EngineLog.emit("[SWDecoder] VideoToolbox frames go to the stage without the pool copy", category: .swPlayback)
+                }
+            }
+            let transferred = handsOver ? src : transferToOwnPool(src)
             if fromGraph { deinterlaceTiming.addTransfer(ms: Self.elapsedMs(since: transferStart)) }
             if let copied = transferred {
                 pixelBuffer = copied
@@ -1105,6 +1136,19 @@ final class SoftwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
     /// GPU-side copy of a hw-deinterlace filter frame into a buffer from our own pool.
     /// Returns nil when the session or pool cannot be created or the transfer fails; the
     /// caller then passes the filter's buffer through as a last resort.
+    /// AE#1266: whether a VideoToolbox frame goes to the stage without the copy into our pool. A stage
+    /// reads the buffer and writes its own pool, so the copy is only needed for a frame it passes through,
+    /// and only a frame already in our format is handed over (the copy also converts range and depth).
+    /// A frame from the deinterlace graph only with `graphFrameHeld`: its buffers come from FFmpeg's
+    /// hwframes pool, an `AVBufferPool` that hands the same `CVPixelBuffer` to the next field as soon as
+    /// the last `AVFrame` reference goes, whatever retains the buffer itself, so without a held reference
+    /// the stage would read the next field's pixels. A decoder output wraps the session's own buffer, which
+    /// is only reused once nothing retains it.
+    static func handsOverUncopied(stageFollows: Bool, fromGraph: Bool, graphFrameHeld: Bool,
+                                  format: OSType, ownFormat: OSType) -> Bool {
+        stageFollows && (!fromGraph || graphFrameHeld) && format == ownFormat
+    }
+
     private func transferToOwnPool(_ src: CVPixelBuffer) -> CVPixelBuffer? {
         if transferSession == nil {
             var session: VTPixelTransferSession?

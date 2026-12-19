@@ -196,6 +196,7 @@ enum SubtitleDecoder {
         /// Indices of image cues still "open" (PGS-style: ended by the next composition event).
         var pendingImageCueIndices: [Int] = []
         var lastPktPTS: Double = 0  // PTS anchor for flush events that have no packet of their own
+        private var loggedZeroLengthDrop = false
 
         /// `languageHint` is the host's language for a file that declares none (a plain `.srt` never does).
         init(streamIndex: Int32, stream: UnsafeMutablePointer<AVStream>, preserveASSMarkup: Bool, preparationPolicy: ExternalSubtitlePreparationPolicy? = nil, languageHint: String? = nil) throws {
@@ -311,14 +312,17 @@ enum SubtitleDecoder {
                 : Double(pkt.pointee.pts) * tbSec
             lastPktPTS = pktPTS
             let startOffset = Double(sub.start_display_time) / 1000.0
-            guard let endOffset = SubtitleCueEndOffset.resolve(
-                decodedMilliseconds: sub.end_display_time, packetDuration: pkt.pointee.duration,
-                timeBaseSeconds: tbSec,
-                isASS: codecCtx.pointee.codec_id == AV_CODEC_ID_ASS || codecCtx.pointee.codec_id == AV_CODEC_ID_SSA,
-                fallback: 5.0
-            ) else {
-                avsubtitle_free(&sub)
-                return
+            let endOffset = SubtitleEventEnd.offset(endDisplayTimeMs: sub.end_display_time,
+                                                    packetDuration: pkt.pointee.duration,
+                                                    timeBaseSeconds: tbSec,
+                                                    startOffset: startOffset,
+                                                    codecID: codecCtx.pointee.codec_id)
+            if !loggedZeroLengthDrop,
+               SubtitleEventEnd.isZeroLengthEvent(endDisplayTimeMs: sub.end_display_time,
+                                                  packetDuration: pkt.pointee.duration,
+                                                  codecID: codecCtx.pointee.codec_id) {
+                loggedZeroLengthDrop = true
+                SubtitleEventEnd.logFirstDrop(at: pktPTS + startOffset, path: "sidecar")
             }
             let startTime = pktPTS + startOffset
             let endTime = pktPTS + endOffset

@@ -16,6 +16,14 @@ This page keeps the dated measurements behind the rules in the other docs. Read 
 
 Measured with [`aetherctl`](cli.md) and its fixtures. Each entry names the command it was taken with.
 
+### Cold opens, resumes and seeks (2026-12-13)
+
+Measured on macOS arm64 in Release. Interrupting the previous read and the early Matroska index lookup shortened startup and seek waits. See [source connections](architecture-native.md#source-connections).
+
+- `aetherctl play` reached the first frame in 0.20 s, down from 0.33 s, and playing in 0.23 s, down from 0.45 s. No frames dropped (`drop=0`). `open_input` took 1 ms and `find_stream_info` took 11 ms.
+- With `slowrange.py`, a far seek waited 1 ms for the old producer (`stopWait`), down from 77 ms. A prewarmed open took 14 ms, down from 22 ms.
+- `aetherctl bench --compare` measured 8.7 us per renderer sample buffer, down from 13.3 us.
+
 ### play: fastZap against an own origin (AE#374)
 
 Measured: behind an origin of its own, a fastZap join serves on the upstream's TARGETDURATION, not on the engine's finer re-cut. Driving that shape is why `play` got the profile switch (`--standard-join`).
@@ -338,6 +346,44 @@ Before the fix both read `clock re-anchored to first sample: anchor=9.984s (load
 
 `--paused` alone (no `play`) is not judged, but its ticks are the observable for the second half of the same report. A paused resume read `cur=0.00` until play, because the host published its still unarmed synchronizer over the anchor. It now reads `cur=17.30`.
 
+### play: VOD start and seek levers
+
+Measured: what `vodSegmentDuration`, `vodStartsPromptly`, `sourceTailPrefetchBytes` and `boundsResumedHeadFetch` each buy, and where they buy nothing. It is why all four are off by default.
+
+Current rule: [api.md › Buffering and caching](api.md#buffering-and-caching) and [api.md › Source and network](api.md#source-and-network).
+
+Taken 2026-12-13 with `aetherctl play` (release build) on a Mac with macOS 27.2.1, against a local HTTP/1.1 origin that shares one rate between its connections, adds 45 ms per request and 150 ms per new connection. No Apple TV was measured. Source: H.264 1080p24 at 35 Mbit/s with a keyframe every second, in Matroska. Times are medians in seconds until the `playing` phase.
+
+A start resumed at 40 s, video only, 3 runs per arm:
+
+| Link | Default | `--vod-segment-duration 1` | `--vod-starts-promptly` | `--bound-resumed-head` |
+| --- | --- | --- | --- | --- |
+| 50 Mbit/s | 4.83 | 3.45 | 4.84 | 4.87 |
+| 120 Mbit/s | 2.30 | 1.72 | 2.30 | 2.35 |
+| 300 Mbit/s | 1.47 | 1.13 | 1.49 | 1.47 |
+
+Seeks outside the buffer (to 60, 20 and 85 s), with an AAC track, 9 seeks per arm, 6 for the default at 120 and 300 Mbit/s:
+
+| Link | Default | `--vod-segment-duration 1` | `--vod-starts-promptly` | Both |
+| --- | --- | --- | --- | --- |
+| 50 Mbit/s | 3.96 | 2.90 | 3.18 | 2.80 |
+| 120 Mbit/s | 0.90 | 0.72 | 0.89 | 0.72 |
+| 300 Mbit/s | 0.11 | 0.10 | 0.11 | 0.10 |
+
+- The shorter cut helps every start, and seeks as long as the link is the wait.
+- The prompt start acts where AVPlayer does not trust the link: at 50 Mbit/s, 1.4 times the source's rate on average and more while the landing fills. On the faster links AVPlayer rolled first. With an AAC track, at 50 Mbit/s and a 1 s cut, it also took a resumed start from 4.16 to 3.46 (4 runs per arm), but only when it did not wait for the item to be ready. That is why `VODPromptStart` does not ask for readiness.
+- No arm rebuffered after it had started.
+
+The two fetch options, on a source whose Cues start 184 KB before the end (H.264 360p60 all-intra, 12 Mbit/s, 150 s), resumed at 80 s, 4 runs per arm:
+
+| Link | Default | `--tail-prefetch-kb 512` | `--bound-resumed-head` | Both |
+| --- | --- | --- | --- | --- |
+| 50 Mbit/s | 1.87 | 1.85 | 1.85 | 1.85 |
+| 120 Mbit/s | 1.13 | 1.07 | 1.13 | 1.07 |
+| 300 Mbit/s | 0.83 | 0.77 | 0.66 | 0.61 |
+
+The bounded head opened one connection less at 300 Mbit/s and as many as before on the slower links, where 4 MB had not arrived by the time of the seek.
+
 ### `customio --live` spool (AE#445, AE#460, AE#461, AE#1117)
 
 Measured: the custom-source live harness found that host reader callbacks ran on the pump's undrained thread (AE#445), and its reload arms showed two reloads that ignored what they were asked (AE#460, AE#461). Its VOD arm showed that a closed recording read through a custom reader keeps nothing in the engine (AE#1117).
@@ -449,6 +495,74 @@ Measured with `aetherctl play` on a Mac (M3, macOS 27) against a synthetic DASH 
 - After, the open asks for both heads and then the first subsegment of each file in parallel.
 - Over 60 s of the 480p title: 50 requests and 10.0 MB after, 12 requests and 21.5 MB before (the old path fetched far ahead in long ranges).
 - Without any block cache, one video file took 1,042 requests for 45 s; the 1 MiB block cache brought that to 65.
+
+### Gapless joins (`aetherctl gapless`, AE#1288)
+
+Measured on 2026-12-17 on an M1 Mac (macOS 27.2.1) with a debug `aetherctl` on the AE#1288 branch (`4a5cb5fc4`). It showed every format joining sample-exact on the FFmpeg host. On the AVPlayer host it first found a gap of 64 to 108 ms, caused by the host's own end-of-item path, and after the fix (`6cceb375e`) joins that match the offline reference. The summary is in [formats › Gapless joins](formats.md#gapless-joins-between-audio-only-tracks-ae1288).
+
+**The signal.** `Scripts/gapless-fixtures.sh` writes one 441 Hz sine, 44.1 kHz stereo, 12 s, and cuts it at sample 264637 into two tracks. One period is exactly 100 samples, and the cut is not a multiple of any codec's frame (AAC 1024, MP3 1152, Opus 960), so every encoder pads the end of track 1. Each half is encoded as FLAC (`flac`), ALAC and AAC in `.m4a` (`afconvert`), MP3 with and without the LAME header (`lame`, `lame -t`) and Opus (ffmpeg `libopus`).
+
+**The capture.** `aetherctl gapless` loads track 1 audio-only, preloads track 2, seeks to 3 s before the end and plays. A CoreAudio process tap on its own process records the mixed output (48 kHz here) and mutes the speakers while it runs. The same tap covers both hosts, because the AVPlayer host renders inside AVFoundation where the engine's audio tap cannot see.
+
+**The check**, on the recording without its first and last 100 ms:
+
+- `silent_samples`: samples in runs of at least four below 1% of the sine's level. The sine never stays that low for two samples in a row.
+- `dip_ms`: time the level stays below half.
+- `phase_jump_samples`: the largest jump of the sine's phase between 20 ms windows, in source samples. Lost or doubled samples show here, modulo one period.
+- `step_ratio`: the largest step between two samples against the sine's own largest step. A click is well above 1.
+
+`aetherctl gapless --analyze ref-<format>.wav` runs the same check on the offline reference the script writes.
+
+Offline reference (ffmpeg decode, both halves end to end, 44.1 kHz except Opus at 48 kHz):
+
+| Format | silent | dip ms | phase jump | step ratio |
+| --- | --- | --- | --- | --- |
+| FLAC, ALAC | 0 | 0 | 0.00 | 1.00 |
+| AAC | 0 | 0 | -0.08 | 1.03 |
+| MP3 with LAME header | 0 | 0 | 0.00 | 3.59 |
+| MP3 without LAME header | 1269 | 31.7 | 27.79 | 10.43 |
+| Opus | 0 | 0 | -0.73 | 2.78 |
+
+Through the engine, routing left to the engine (`--path auto`):
+
+| Format | Host | silent | dip ms | phase jump | step ratio |
+| --- | --- | --- | --- | --- | --- |
+| FLAC | FFmpeg | 0 | 0 | 0.04 | 1.00 |
+| Opus | FFmpeg | 0 | 0 | -0.39 | 2.31 |
+| ALAC, run 1 / 2 / 3 | AVPlayer | 0 / 0 / 0 | 0 / 0 / 0 | -0.01 / -0.02 / -0.02 | 1.00 / 1.00 / 1.00 |
+| AAC, run 1 / 2 / 3 | AVPlayer | 0 / 0 / 0 | 0 / 0 / 0 | -0.09 / -0.10 / -0.08 | 1.03 / 1.03 / 1.02 |
+| MP3 with LAME header, run 1 / 2 / 3 | AVPlayer | 0 / 0 / 0 | 0 / 0 / 0 | -0.02 / -0.02 / -0.02 | 2.50 / 3.14 / 2.47 |
+| MP3 without LAME header, run 1 / 2 / 3 | AVPlayer | 1397 / 1380 / 1403 | 29.5 / 31.8 / 31.8 | 25.03 / 24.53 / 24.45 | 9.86 / 10.08 / 10.43 |
+
+The AVPlayer rows were measured on `6cceb375e`. Every run logged one crossing into the queued item and no queue rebuild. The MP3 without a header loses about 1400 samples at 48 kHz, the reference's 1269 at 44.1 kHz.
+
+Forced onto the FFmpeg host (`--path software`):
+
+| Format | silent | dip ms | phase jump | step ratio |
+| --- | --- | --- | --- | --- |
+| FLAC | 0 | 0 | 0.04 | 1.00 |
+| ALAC | 0 | 0 | 0.04 | 1.00 |
+| AAC | 0 | 0 | 0.12 | 1.02 |
+| MP3 with LAME header | 0 | 0 | 0.05 | 3.10 |
+| MP3 without LAME header | 1384 | 31.8 | 23.83 | 10.46 |
+| Opus | 0 | 0 | -0.69 | 2.09 |
+
+**Before the fix the AVPlayer joins left 64 to 108 ms of silence** (on `4a5cb5fc4`, 3000 to 5200 silent samples in 10 of 12 runs). Every run with a gap logged `moved on to an item queued after the end`. When the end notification reached the host, the queue player still named the old item at rate 1, about to move on by itself, and the host removed both items and inserted the next one alone, which started it cold. `6cceb375e` rebuilds the queue only when the player has really stopped at the end.
+
+**MP3 on the FFmpeg host played from the start** (`--lead 60 --capture 9`). At the time a seek in a raw `.mp3` on that host ended the item at once, on `main` too. MP3 in Matroska seeked there normally.
+
+The cause was in the demuxer, not the join. After `avformat_seek_file` it called `avformat_flush` once more. Raw MP3, AAC, AC-3, E-AC-3, DTS and WAV sit on libavformat's generic index: their packets carry no timestamps, and the demuxer numbers them from the timestamp the seek leaves on the stream. The second flush reset that, so the first packet after a seek to 30 s read 0 s while its byte position was right. Measured on 60 s files from `ffmpeg -f lavfi -i sine`: MP3 with and without a Xing header, AAC (ADTS) and AC-3 all read pts 0 after a seek to 30 s, and 29.97 to 29.99 s with the fix. FLAC, whose parser stamps every frame itself, read 29.98 s either way. A time seek that landed now skips the second flush on generic-index formats (`Demuxer.keepsLandingTimestamps`). A seek that failed or that the read deadline cut short keeps it, because a scan cut in the middle can leave packets and parser state behind. Every other reposition keeps it too.
+
+The generic index also covers raw TrueHD/MLP and the raw video elementary streams (H.264, HEVC, VC-1, MPEG-1/2, MPEG-4 Part 2, AV1 OBU). Measured on 20 s files from `ffmpeg -f lavfi -i testsrc2` and `sine`, a seek to 10 s, old flush against new:
+
+| File | Demuxer, first packet after the seek | Engine |
+| --- | --- | --- |
+| Raw H.264 (`.h264`) | Seek does not land either way (no duration, no timestamps to search), so the flush still runs | Native remux refuses the file (zero duration), software path ends at once. Same old and new |
+| Raw HEVC (`.hevc`) | Same as H.264 | Same as H.264 |
+| MPEG-2 ES (`.m2v`) | Old pts 0.04 s, new 10.04 s, same byte position | Plays on the software path. Duration reads 0, so the engine clamps the seek. Same old and new |
+| Raw TrueHD (`.thd`) | Old pts 0.00 s, new 10.00 s, same byte position | Audio host, duration 0, seek clamped. Same old and new |
+
+So no path got worse, and the demuxer's timestamps after a seek are right where they were wrong before. The MLP file ffmpeg wrote did not open, so MLP is not measured.
 
 ## Engine architecture
 
@@ -616,9 +730,59 @@ Measured on an Apple TV 4K (A12, tvOS 27.2.1) on 2026-11-15 with `AetherEngine.r
 
 - The stage's budget is 90% of the frame interval: 37.5 ms at 23.976, 15.0 ms at 59.94. All three cases that ran fit 23.976; none fits 59.94.
 - VT super resolution reports support on the A12 (it offers 1.5x and 2x at 720p), then fails every pass with `VCPFrameSuperResolutionProcessor failed`, also after 10 s of retries. GitHub's macOS runner VMs behave the same way (`FrameUpscalerTests` gates its ML tests on a real pass).
-- Before the fix, playback of a 720p SDR clip with `upscalesLowResolutionVideo` failed three frames, switched the stage off and reloaded on the native path: no upscaling at all. Now the stage drops the ML pass and carries on with MetalFX alone ([architecture-software.md › Low-resolution upscaling](architecture-software.md#low-resolution-upscaling)). The same 20 s clip at 23.976 fps then played upscaled to the end, 0 dropped frames, at 28.9 to 30.3 ms per frame (26.2 to 27.6 ms GPU) over 48-frame windows.
+- Before the fix, playback of a 720p SDR clip with `upscalesLowResolutionVideo` failed three frames, switched the stage off and reloaded on the native path: no upscaling at all. The stage then dropped the ML pass and carried on with MetalFX alone, the scaler the automatic stage ran at the time; since 2026-12-12 it carries on with Lanczos-3 alone ([architecture-software.md › Low-resolution upscaling](architecture-software.md#low-resolution-upscaling)). The same 20 s clip at 23.976 fps then played upscaled to the end, 0 dropped frames, at 28.9 to 30.3 ms per frame (26.2 to 27.6 ms GPU) over 48-frame windows.
 - Playback costs half again what the bench measures (29.5 against 19.6 ms): the GPU lowers its clock under a regular load that leaves it idle part of each frame, as `FrameUpscaler.budgetFraction` describes.
 - The frame chain cases in the same run matched the earlier A12 numbers within 3%.
+
+### Hardware decode under the upscaler (Sodalite#276)
+
+Measured on an Apple TV 4K (A15, tvOS 27.2.1) on 2026-12-12 with Sodalite's Release build: a 1080p25 H.264 High film (12 Mbit/s, Matroska over the LAN) upscaled to 3840x2160 with Lanczos, 3.5 minutes per run, the engine's `cpuprobe` every 30 s. **Through VideoToolbox the app used 16 to 17% of one core, on libavcodec 69 to 73%.**
+
+| | libavcodec (5 threads) | VideoToolbox hwaccel |
+|---|---|---|
+| Whole app, share of one core | 69 to 73% | 16 to 17% |
+| H.264 decoder threads | 60 to 65% | none |
+| Upscale stage on the decoder's thread, per frame | 3.0 ms | 0.5 ms |
+| Upscale stage GPU time, per frame | 7.8 ms | 5.1 ms |
+
+- Both runs played without a dropped frame or a disabled stage. The budget at 25 fps is 36 ms, so on the A15 the CPU decode costs heat and power, not frames.
+- The upscaler's budget does not count the decode itself: `PipelinedFrameStage` starts its clock when the decoder hands the frame over. The decode still shares the decoder's thread with the stage, so it is the margin left for both together that grows.
+- Not measured: an A10X or A12, 50 or 60 fps, 2160p H.264. Those are where the CPU decode would run out first.
+
+### Pool copy under the upscaler
+
+Measured on a Mac (M1 Max, macOS 27.2.1) on 2026-12-13 with a local harness: H.264 High clips decoded with the VideoToolbox hwaccel and upscaled to 3840x2160 through `PipelinedFrameStage`, as fast as the decoder runs. The clips are the 13 public xiph.org 4K scenes, scaled to 1080p (10 Mbit/s) and 720p (5 Mbit/s), 312 frames at 24 fps. **Skipping the copy saved 1.1 ms per 720p frame and 1.6 to 1.7 ms per 1080p frame on the decoder's thread, and every delivered frame was byte-identical.**
+
+Current rule: [architecture-software.md › Hardware decode for H.264 and HEVC](architecture-software.md#hardware-decode-for-h264-and-hevc).
+
+| | The copy alone | Decoder thread per frame, copy | No copy |
+|---|---|---|---|
+| 720p, Lanczos | 1.15 ms | 5.22 ms | 4.14 ms (-21%) |
+| 720p, EWA Lanczos | 1.15 ms | 5.19 ms | 4.11 ms (-21%) |
+| 1080p, Lanczos | 1.82 ms | 6.92 ms | 5.34 ms (-23%) |
+| 1080p, EWA Lanczos | 1.82 ms | 6.98 ms | 5.28 ms (-24%) |
+
+- Per frame is the median of seven runs: the decode, the copy and the stage's encode, all on one thread. The copy alone is the median of 1000 `VTPixelTransferSession` calls on one NV12 buffer.
+- The copy is synchronous on that thread, so its whole time comes off it. AE#1112 measured the same copy at about 1.9 ms per 1080i output field on an M1, which suggests a fixed cost per call rather than one that scales with the GPU.
+- Every frame hashed the same with and without the copy (312 of 312 upscaled, Lanczos and EWA, both sizes). With the stage forced to pass every frame through, all 312 went out copied, none from FFmpeg's pool.
+- Heavier clips (testsrc2 with noise, 47 and 111 Mbit/s) saved the same 1.1 to 2.3 ms in absolute terms, a smaller share of a slower decode.
+- A 1080i H.264 clip (200 fields through bwdif, upscaled) gave a different digest when the deinterlace graph's frames were handed over without a reference to them, because FFmpeg's pool reuses a field's buffer for the next one. Deinterlaced frames now go over with a held reference (below).
+- On an Apple TV 4K (A15, tvOS 27.2.1) on 2026-12-13, a 1080p H.264 episode played 22 minutes upscaled to 2160p (Lanczos) with seeks, no frozen picture and no lost frames. The copy's own time on the device was not measured, since no log line times it for progressive frames.
+
+**Deinterlaced frames, with a held reference.** Measured on a Mac (M1 Max, macOS 27.2.1) on 2026-12-13 with the same harness, the GPU graph (`bwdif_videotoolbox` at field rate) and Lanczos to 3840x2160, back to back (not paced). **Holding the graph's frame instead of copying it took the decoder's thread from 9.6 to 2.1 ms per 1080i input frame and from 6.3 to 0.9 ms per 480i input frame, and every delivered frame was byte-identical.**
+
+| Source (MPEG-2, 29.97i) | pull | transfer | decode | Decoder thread held, copy | Held reference |
+|---|---|---|---|---|---|
+| 1080i broadcast, 18 s | 2.66 to 1.57 | 4.91 to 0.01 | 1.84 to 0.47 | 9.58 ms | 2.05 ms |
+| 480i DVD, 20 s | 2.15 to 0.80 | 3.47 to 0.00 | 0.92 to 0.13 | 6.55 ms | 0.93 ms |
+| 480i broadcast (704x480), 20 s | 2.18 to 0.80 | 3.60 to 0.00 | 0.57 to 0.09 | 6.32 ms | 0.89 ms |
+
+- Columns are the `[Deinterlace] timing` line, ms per input frame, median of three runs (two windows each, the first window of a run left out), copy and held runs interleaved.
+- The copy cost about the same per call at 480i as at 1080i (1.7 to 1.8 ms against 2.3 to 2.5 ms per field), so most of it is a fixed cost per call.
+- `pull` and `decode` fell too. Not explained by a measurement; the likely reading is that the graph's command buffers and libavcodec's threads no longer wait behind the transfer's GPU work.
+- Byte checks, each against the copy run: 1080i H.264 (200 fields), 1080i MPEG-2 synthetic (600), 1080i broadcast (1066, Lanczos and EWA Lanczos), 480i DVD (1210), 480i broadcast (1182), and hard-telecined 480i through the GPU inverse telecine (320 frames out of 400). Every one matched. With the stage forced to pass every frame through (1080i broadcast, 1066 fields), the copies on the way out matched too. Without the held reference, every Lanczos case differed while still upscaling every frame.
+- Peak memory footprint rose about 8 to 12 MB at 1080i (three or four more buffers in FFmpeg's pool while two frames are in flight).
+- No Apple TV figure yet.
 
 ### Two frames in flight on the A12 (AE#957)
 
@@ -745,12 +909,33 @@ Line art on the same box and source size reads 20 to 22 ms of GPU at 24 fps. The
 |---|---|---|
 | One lane for luma, two for CbCr, still two passes | 0.37 ms | yes |
 | Plus two outputs per thread | 0.32 ms | yes |
-| Fused, 32 x 64 tile (shipped) | 0.24 ms | yes |
+| Fused, 32 x 64 tile (AE#1225, 7.79.1) | 0.24 ms | yes |
 | Luma and chroma dispatched concurrently | no gain | yes |
 
 - On an M1 (2026-12-07, `aetherctl bench`), the GPU median went from 1.90 to 1.05 ms per frame and the wall time from 2.38 to 1.43 ms.
-- Exact at 1916x1036, 1920x800, 1440x1080, 1919x1079 and 1281x721 sources, and a 2560x1440 target, 8 and 10-bit. Not one sample differs. `LanczosFusedKernelTests` keeps that check in the suite, for the 32 x 64 tile and the 32 x 32 tile that A8 and A10X GPUs take (16 KB of threadgroup memory).
+- Exact at 1916x1036, 1920x800, 1440x1080, 1919x1079 and 1281x721 sources, and a 2560x1440 target, 8 and 10-bit. Not one sample differs. `LanczosFusedKernelTests` keeps that check in the suite (since AE#1264 for the two-samples-per-thread kernels, below, which replaced the per-device tile height).
 - The saving is mostly memory traffic. The temp textures were 25 MB per frame written and read back at 3840 wide. An Apple TV has far less bandwidth than an M1 Max, so its gain may differ either way. Not measured there yet.
+
+**Two samples per thread.** Measured on 2026-12-12, M1 Max, macOS 27.2.1. Each thread of the fused kernels now computes two neighbouring output samples and writes them as one texel of a two-sample view of the output plane (`rg16Unorm` for luma, `rgba16Unorm` for CbCr, 8-bit alike). The output is the same bit for bit, and the GPU time falls by 25 to 31% on every geometry.
+
+| Source to target | Before, 10-bit | After, 10-bit | Before, 8-bit | After, 8-bit |
+|---|---|---|---|---|
+| 1920x1080 to 3840x2160 | 0.241 ms | 0.171 ms | 0.240 ms | 0.176 ms |
+| 1920x800 to 3840x1600 | 0.178 ms | 0.128 ms | 0.184 ms | 0.136 ms |
+| 1440x1080 to 2880x2160 | 0.185 ms | 0.131 ms | 0.188 ms | 0.139 ms |
+| 1280x720 to 1920x1080 | 0.080 ms | 0.058 ms | 0.081 ms | 0.061 ms |
+| 1920x1080 to 2560x1440 | 0.134 ms | 0.093 ms | 0.139 ms | 0.102 ms |
+| 2560x1440 to 3840x2160 | 0.273 ms | 0.190 ms | 0.500 ms (low clock) | 0.359 ms (low clock) |
+
+GPU median per frame, one frame per command buffer, 300 frames, both versions run in turns so a clock change hits both alike. A standalone harness compiled the engine's own shader source with the same options and ran it on IOSurface frames through a texture cache.
+
+- **Why it is faster.** A kernel that only writes the output took 0.102 ms at 1080p to 2160p, 42% of the whole. Luma wrote 16-bit texels at about 205 GB/s, CbCr 32-bit texels at about 330 GB/s. Writing two luma samples per texel cut the write-only floor to 0.065 ms. Two neighbours of an upscale start at the same source sample or the next one, so the row pass reads seven samples for two outputs instead of twelve.
+- **What did not help.** Sharing source samples through `simd_shuffle` doubled the time. Four samples per thread was slower than two (registers). Dropping the edge clamps in the tile interior, a reciprocal for the final division and other thread shapes saved 6% at most. Dispatching luma and CbCr concurrently saved 3%.
+- **Shape.** 16 x 16 threads for luma and 8 x 32 for CbCr, both tiles 8,960 bytes at 64 rows. A CbCr plane of odd width (a target width of 4n + 2) keeps one sample per thread.
+- **Tile heights.** The pair kernels take 64-row tiles. The one-sample CbCr kernel takes 32 rows on every GPU: at 64 rows it was 5 to 13% slower over five odd-width targets, 8 and 10-bit, and needed 17,920 bytes. Every tile now fits the 16 KB of A8 and A10X GPUs (8,960, 8,960 and 9,728 bytes), so they run the same kernels as every other GPU. Before, they took a 32-row tile for both kernels (0.248 ms at 1080p to 2160p on the M1 Max with that tile forced, against 0.172 now). Not timed on an A8 or A10X.
+- **Exact** against the previous kernels in the contributor's harness: 16 geometries (cropped and odd sizes included), three chroma sitings, 8 and 10-bit, noise with hard edges at codes 0 and 1023 and a real frame, on the M1 Max. In the suite, `LanczosFusedKernelTests` checks 8 geometries against the two-pass reference and covers both CbCr kernels.
+- **The output planes are bound as wider texels at half or a quarter of the width** (the same bytes per row). That view has only run on macOS so far. If a device refused it, the stage would fail its first frames and switch itself off (`[Upscale] disabled`), so frames would go out unscaled.
+- Not timed on an Apple TV.
 
 ### EWA Lanczos (`ewaLanczos`)
 
@@ -792,6 +977,27 @@ Current rule: [api.md › ewaLanczos](api.md#ewalanczos).
 - The any-ratio kernel spends its time in arithmetic. A threadgroup copy of the table, unrolled loops and row spans each left it at 2.75 to 2.9 ms. That is why the snap exists. 1916x1036 took 2.75 ms on that kernel and 0.24 ms snapped.
 - Every repeating plan in this table fits 16 KB of threadgroup memory (A8, A10X), on both planes and for every filter (`EWAKernelLimitsTests`).
 
+**Cheaper per frame, same bytes (AE#1272).** Measured on 2026-12-12, M1 Max, macOS 27.2.1, against a43ce427. GPU median per frame, 300 frames, the old and new stage run in turns so a clock change hits both alike, 10-bit (8-bit within 0.005 ms).
+
+| Source to target | Filter | Before | Now |
+|---|---|---|---|
+| 1920x1080 to 3840x2160 | `ewa_lanczos` | 0.237 ms | 0.210 ms |
+| 1920x1080 to 3840x2160 | `ewa_lanczos4sharpest` | 0.488 ms | 0.463 ms |
+| 1920x1080 to 3840x2160 | anti-ringing 0.5 | 0.408 ms | 0.387 ms |
+| 1920x800 to 3840x1600 | `ewa_lanczos` | 0.181 ms | 0.159 ms |
+| 1916x1036 to 3840x2076 | `ewa_lanczos` | 0.243 ms | 0.203 ms |
+| 1280x720 to 3840x2160 | `ewa_lanczos` | 0.216 ms | 0.193 ms |
+| 1280x720 to 3840x2160 | `ewa_lanczos4sharpest` | 1.064 ms | 1.043 ms |
+| 1920x1080 to 2560x1440 | `ewa_lanczos` | 0.200 ms | 0.183 ms |
+
+- **Two samples per texel.** Where a repeat is two outputs wide (2x), each thread keeps the first sample of a row and writes it with the second as one texel of a two-sample view of the plane (`rg16Unorm` for luma, `rgba16Unorm` for CbCr, 8-bit alike). A kernel that only wrote the output took 0.106 ms of the 0.238 at 1080p to 2160p; paired, 0.065 ms. A plane whose picture starts on an odd column (CbCr of a snapped picture at an odd offset) keeps one sample per texel.
+- **32 x 8 repeats per threadgroup at 2x**, instead of 16 x 16. With paired writes it saved another 4% at 1080p; without them it did not help.
+- **16 x 8 repeats per threadgroup at 3x**, instead of 8 x 8. 6% at 720p to 2160p, 1 to 3% for `ewa_lanczos4sharpest` and anti-ringing. 16 x 16 cost those two 15 to 24% more.
+- **One concurrent encoder.** Luma, CbCr and the border write disjoint samples and read only the input, so they need no order. 4 to 5% at 2x and 3x, 8% for a snapped picture, whose border fill then overlaps the planes, and 9% at 4/3.
+- **Exact.** Every byte of both planes matches a43ce427 over 7,904 runs: 16 geometries (2x, 3x, 4/3, 2x by 3x, snapped, cropped, odd and tiny sizes, the any-ratio kernel), every filter, anti-ringing and sigmoid, 8 and 10-bit, video and full range, two chroma sitings, noise, hard edges and a real frame, at the device's threadgroup memory and at 16 KB. `EWAUpscalerTests` compares paired and single writes on every test size.
+- **Why not more.** The shader is compiled with fast math, so the compiler may factor equal weights out of a sum, and how it groups them depends on the whole function. Restructuring the tap sums (splitting a repeat's phases over several threads, loading the taps once into registers, a pair at 4/3) changed the last bit of some samples, so none of that is here. Splitting a 3x repeat over three threads measured 34 to 52% faster for `ewa_lanczos4sharpest` and anti-ringing at 720p to 2160p, with some samples one code off.
+- Not timed on an Apple TV.
+
 ### Which scaler below 1080p (AE#1229)
 
 Measured on 2026-12-10, Apple M1 (7 GPU cores), macOS 27.2. **The answer first: at 720p Lanczos-3 and EWA Lanczos beat the super-resolution chain by 9 to 20 VMAF points and cost a tenth. At SD the super-resolution chain wins on compressed frames, by its ML pass alone.** That is why the automatic route splits at 1024x576 ([api.md › upscalesLowResolutionVideo](api.md#upscaleslowresolutionvideo)).
@@ -822,6 +1028,14 @@ Measured on 2026-12-10, Apple M1 (7 GPU cores), macOS 27.2. **The answer first: 
 | A15: 720x480 | 29.5 ms | | 5.1 ms | 20.3 ms, any-ratio kernel |
 | A15: 1280x720 | 33.9 ms | 16.7 ms | 2.5 ms | 5.3 ms |
 | A15: 1920x1080 | | | 2.8 ms | 6.0 ms |
+
+**Lanczos finishes the SD plan since 2026-12-12.** The table above already holds the answer, so no new run was made:
+
+- After the ML pass the final scaler does not matter: on the 480p MPEG-2 frames ML then Lanczos-3 scored 49.26 and ML then MetalFX 49.23.
+- Without the ML pass Lanczos-3 matches MetalFX: 45.96 against 46.06 on MPEG-2, and 64.06 against 61.54 on clean 480p.
+- Lanczos-3 costs a fraction of MetalFX: 1.3 ms against 5.0 ms at 720p on the M1, 2.5 ms against 16.7 ms on the A15.
+
+So the automatic stage runs the ML pass, then Lanczos-3, and Lanczos-3 alone where the device offers no ML factor. It no longer needs MetalFX or tvOS 27.2. The A15 wall times of the automatic column were taken with MetalFX after the ML pass; the ML pass is most of them.
 
 ### Bed regression in a Debug build (AE#1106)
 

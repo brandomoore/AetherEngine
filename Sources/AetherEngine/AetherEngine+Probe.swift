@@ -452,6 +452,7 @@ extension AetherEngine {
             discTitles: demuxer.discTitleInfos(),
             selectedDiscTitleID: demuxer.selectedDiscTitleID,
             discChapters: demuxer.discChapterInfos(),
+            discPlaylistInventory: demuxer.discPlaylistInventory,
             audioTracks: demuxer.audioTrackInfos(),
             subtitleTracks: demuxer.subtitleTrackInfos(),
             metadata: demuxer.mediaMetadata(),
@@ -620,6 +621,14 @@ extension AetherEngine {
             frameTimesSeconds: accum.frameTimesSeconds,
             firstFrameColor: accum.firstFrameColor
         )
+    }
+
+    /// Whether the load's track choice prefers a TrueHD Atmos or DTS:X track: only where the spatial
+    /// bridge can run, a VOD session on an OS with the APAC encoder. The loopback route, the software
+    /// host and the audio-only host (AE#781) all render them into a bed; live and older systems would
+    /// decode TrueHD or DTS for its 7.1 bed and no heights, so the default track keeps its place there.
+    nonisolated static func prefersObjectAudio(_ options: LoadOptions) -> Bool {
+        options.objectAudioRendering != .off && ObjectAudioRendering.isAvailable && !options.isLive
     }
 
     /// Pure, nonisolated, and unit-testable: audio-only path when the host requested it OR a *successful* probe
@@ -793,11 +802,11 @@ extension AetherEngine {
 
     /// AE#946: how many packets the audio-only dispatch looks through for the first FLAC frame. An
     /// attached cover picture is delivered as a packet ahead of the audio.
-    static let flacFramePeekPacketBudget = 8
+    nonisolated static let flacFramePeekPacketBudget = 8
 
     /// AE#946: the block size of `streamIndex`'s first FLAC frame, peeked without consuming it (the FFmpeg
     /// host reuses this demuxer and reads the same packets). nil when no fixed-blocksize frame turned up.
-    static func firstFLACFrameBlockSize(demuxer: Demuxer, streamIndex: Int32) -> UInt16? {
+    nonisolated static func firstFLACFrameBlockSize(demuxer: Demuxer, streamIndex: Int32) -> UInt16? {
         var blockSize: UInt16?
         try? demuxer.peekPackets(maxPackets: flacFramePeekPacketBudget) { packet in
             guard packet.pointee.stream_index == streamIndex else { return false }
@@ -1085,6 +1094,7 @@ extension AetherEngine {
             return isDTS ? "DTS:X → PCM \(layout.rawValue)" : "\(codec) Atmos → PCM \(layout.rawValue)"
         case .binauralBed(let layout):
             return isDTS ? "DTS:X → binaural (\(layout.rawValue))" : "\(codec) Atmos → binaural (\(layout.rawValue))"
+        case .bitstream(let rate): return "\(codec) → receiver (IEC 61937, \(rate / 1000) kHz)"
         }
     }
 

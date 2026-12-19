@@ -354,6 +354,7 @@ player.$mediaChapters          // [ChapterInfo]; startSeconds are seek(to:) valu
 - **A remote ISO** plays from its URL, on a server that honours `Range` requests.
 - **To come back to the same title later**, store `TitleInfo.playlist` (Blu-ray) or `titleSet` (DVD), not `id`. The `id` is only the title's place in the current scan.
 - **To open a stored Blu-ray title**, pass the name as `load(..., discPlaylist:)`. No probe is needed first, and `discTitles` still lists the whole disc.
+- **To know a Blu-ray title list is complete**, read `discPlaylistInventory` (on the session and on `SourceProbe`). It names every playlist that is not a title and why (too short, a repeated-clip decoy, unreadable, unparsable, too large, not scanned), and `isComplete` says the scan reached every `.mpls`. So a playlist missing from `discTitles` on a complete scan was left out by rule, not lost (AE#1255).
 - **To read a disc before playing it**, call `AetherEngine.probe(..., discTitleID:)` once per title. The answer has that title's tracks and `discChapters`.
 - **Every Blu-ray title lists its PlayItems and STN streams** in `TitleInfo.clips` and `streams`, read from the playlist without opening a clip. A "play all" playlist shows up as the other titles' clips in a row, and two playlists whose clips match in `clipID`, `inTicks` and `outTicks` are the same title.
 
@@ -604,6 +605,7 @@ That is the point of it. IPTV plans often allow only 1 to 3 simultaneous connect
 - It copies the source packets unchanged, taken before any audio conversion. A TrueHD or DTS channel records its original audio while playback uses the converted version.
 - A file cut short by a crash still plays up to the cut.
 - Recording follows the source, not the playhead. Pausing or scrubbing back inside the DVR window does not interrupt it.
+- `startRecording(to:from:)` starts the file behind the edge, for a viewer who rewound and then pressed Record. It needs `LoadOptions.recordingLookbackSeconds`, which keeps that much of the source on disk. A `from` older than that throws `.lookbackUnavailable` with the earliest point still held.
 - A `liveSourceReset` ends it cleanly, instead of writing past a seam the codecs may not survive.
 - It cannot record on `nativeRemoteHLS` (`.remoteBypass`). There AVFoundation holds the connection and the engine never sees a byte. `startRecording` throws `.unsupportedRoute` there instead of writing an empty file.
 
@@ -911,7 +913,7 @@ LoadOptions(upscalesFullHDVideo: true, ewaLanczos: EWALanczosSettings()) // the 
 player.$activeUpscale   // UpscaleStatus?: what the stage is doing, nil while none runs
 ```
 
-SDR video below 1080p is scaled up to the display's native size (#846). SD (DVD, SD broadcast) runs VideoToolbox super resolution and MetalFX, which clean up its compression damage. 720p runs Lanczos-3, or EWA Lanczos with `ewaLanczos`, which scored far higher there at a tenth of the cost (AE#1229).
+SDR video below 1080p is scaled up to the display's native size (#846). SD (DVD, SD broadcast) runs VideoToolbox super resolution, which cleans up its compression damage, then Lanczos-3 to the display. Without super resolution on the device it runs Lanczos-3 alone. 720p runs Lanczos-3, or EWA Lanczos with `ewaLanczos`, which scored far higher there at a tenth of the cost (AE#1229).
 
 `.lineArt` runs a network made for drawn content instead (AE#1039). Set it per title, from the genre or a per-show switch: on live action it looks wrong.
 
@@ -922,7 +924,7 @@ SDR video below 1080p is scaled up to the display's native size (#846). SD (DVD,
 - **It moves the title onto the software path,** so that path's rules apply: PiP through `softwarePiPSource`, no native subtitle renditions.
 - **Some titles keep their usual route:** HDR, Dolby Vision, a display no larger than the source, and any AirPlay route. The load logs one `[Upscale]` line saying why.
 - **It never stops playback.** A stage that falls behind degrades, then switches itself off. `$activeUpscale` then carries `degraded` or `disabledReason`.
-- **A failing VideoToolbox pass is dropped, not the stage.** Some devices (an A12 Apple TV on tvOS 27.2) report VideoToolbox super resolution and then refuse every frame. MetalFX alone then scales to the same size, and `$activeUpscale` shows `degraded` with `mlScale` nil.
+- **A failing VideoToolbox pass is dropped, not the stage.** Some devices (an A12 Apple TV on tvOS 27.2) report VideoToolbox super resolution and then refuse every frame. Lanczos-3 alone then scales to the same size, and `$activeUpscale` shows `degraded` with `mlScale` nil.
 
 Details in [api.md › upscalesLowResolutionVideo](api.md#upscaleslowresolutionvideo), [upscalesFullHDVideo](api.md#upscalesfullhdvideo), [ewaLanczos](api.md#ewalanczos) and [upscaleScaler](api.md#upscalescaler).
 
@@ -1017,6 +1019,7 @@ Details in [formats.md › Audio shaping](formats.md#audio-shaping).
 | `foldsDolbyVisionFEL` | Turns the FEL curve fold off for one load, with the `DolbyVisionFelCurves` trait ([dolby-vision-fel.md](dolby-vision-fel.md#7-curve-fold-on-the-native-route)) | true |
 | `$sourceVideoScan` | Read-only: progressive or interlaced, so a panel can say 1080i instead of guessing 1080p (AE#983) | |
 | `$sourceVideoStereoLayout` | Read-only: the 3D layout the source declares (side by side, over-under, MV-HEVC), so a host need not guess it from the file name | |
+| `$sourceVideoProjection` | Read-only: the projection the source declares (360°, 180°, a cube map, a fisheye, flat), so a host that maps it onto a sphere need not guess it from the file name | |
 
 Every option with its contract: [api.md › LoadOptions](api.md#loadoptions).
 
@@ -1072,4 +1075,4 @@ The first line of every session names the FFmpeg in use:
 
 **Read this line once per integration.** A wrong FFmpeg produces failures that look like engine bugs.
 
-Which FFmpeg answers is decided by your executable's link, not by the package graph. If a second FFmpeg in the app takes over those symbols, this line becomes an `ERROR:` that names the mismatch and how to find it. Details in [installation.md › One FFmpeg](installation.md#one-ffmpeg-and-it-has-to-be-the-engines) and [licensing.md › Linking](licensing.md#linking-the-engine-statically).
+Which FFmpeg answers is decided by your executable's link, not by the package graph. If a second FFmpeg in the app takes over those symbols, this line becomes an `ERROR:` that names the mismatch and how to find it. Details in [installation.md › One FFmpeg](installation.md#one-ffmpeg-and-it-has-to-be-the-engines) and [licensing.md › Linking](licensing.md#linkage-in-the-plozz-fork).

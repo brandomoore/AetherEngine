@@ -54,6 +54,17 @@ final class DocumentedConstantsTests: XCTestCase {
         assertDocumented("0 (open), 1 (stream information), and 2 (read)", try documentation())
     }
 
+    func testSourceConnectionBoundsMatchDocumentation() throws {
+        let docs = try sourceFile("docs/architecture-native.md")
+        XCTAssertEqual(AVIOReader.seekHeadScanThresholdBytes, 16 * 1024)
+        XCTAssertEqual(SourcePrewarmFetcher.earlySeekHeadThresholdBytes, 64 * 1024)
+        XCTAssertEqual(SourcePrewarmStore.inFlightAdoptionMinimumBytes, 256 * 1024)
+        assertDocumented("16 KB on a cold open or 64 KB during prewarm", docs)
+        assertDocumented("once 256 KB have arrived", docs)
+        XCTAssertEqual(MarchRateTracker.bootstrapRestartCostEstimateSeconds, 1.5)
+        assertDocumented("with a 1.5 s minimum", docs)
+    }
+
     func testFragmentHeaderFetchBoundsMatchDocumentation() throws {
         let docs = try documentation()
         XCTAssertEqual(AVIOReader.fragmentHeaderConnections, 8)
@@ -97,6 +108,13 @@ final class DocumentedConstantsTests: XCTestCase {
         assertDocumented("arms again once the playhead is back more than a second before it", docs)
         XCTAssertEqual(HLSSegmentProducer.videoSettleSeconds, 1)
         assertDocumented("overlaps at least half of it", docs)
+    }
+
+    /// docs/formats.md quotes the smallest decoder skip the channel bridge fills (AE#1268).
+    func testDecoderSkipMinimumMatchesDocumentation() throws {
+        let docs = try documentation()
+        XCTAssertEqual(AudioBridge.decoderSkipMinimumSeconds, 0.005)
+        assertDocumented("It now fills a jump of 5 ms or more (`AudioBridge.decoderSkipMinimumSeconds`)", docs)
     }
 
     func testResidentRunParkDepthMatchesDocumentation() throws {
@@ -456,6 +474,30 @@ final class DocumentedConstantsTests: XCTestCase {
         XCTAssertEqual(HLSVideoEngine.clampedForwardWindow(Int.max), 2700, "documented ceiling")
         assertDocumented("Clamped to 4...2700", docs)
         assertDocumented("nil (10, about 40 s)", docs)
+    }
+
+    // MARK: - VOD start and seek levers
+
+    /// docs/api.md (Buffering and caching, notes 5 and 6; Source and network) and
+    /// docs/architecture-native.md quote these.
+    func testVODStartAndSeekLeversAreWhatTheDocsSay() throws {
+        let docs = try documentation()
+        XCTAssertEqual(VODSegmentCut.standard.targetSeconds, 4, "documented default cut")
+        XCTAssertEqual(VODSegmentCut.allowedSeconds, 1...4, "documented range")
+        assertDocumented("Clamped to 1...4 s", docs)
+
+        XCTAssertEqual(NativeAVPlayerHost.minimumLiveJoinBufferAhead, 1.5, "documented buffer depth")
+        XCTAssertEqual(VODPromptStart.minimumFillRate, 1.5, "documented fill rate")
+        XCTAssertEqual(VODPromptStart.minimumMeasuredSeconds, 1, "documented stretch the rate is read over")
+        XCTAssertEqual(VODPromptStart.landingToleranceSeconds, 0.75, "documented end of a landing")
+        assertDocumented("once 1.5 s is buffered ahead and the buffer has filled at 1.5 times the playing rate", docs)
+        assertDocumented("more than 0.75 s away from it", docs)
+
+        XCTAssertEqual(AVIOReader.tailPrefetchRange, (64 * 1024)...(4 * 1024 * 1024), "documented range")
+        assertDocumented("Clamped to 64 KB...4 MB", docs)
+
+        XCTAssertEqual(DemuxerOpenProfile.resumedHeadFetchBytes, 4 * 1024 * 1024, "documented head")
+        assertDocumented("asks for the first 4 MB only", docs)
     }
 
     // MARK: - Retention budget
@@ -890,5 +932,12 @@ final class DocumentedConstantsTests: XCTestCase {
     func testLayerJoinRepairRunMatchesDocumentation() throws {
         XCTAssertEqual(DolbyVisionLayerJoin<Int>.agreeingRunForRepair, 16)
         assertDocumented("once sixteen units agreed", try felDocument())
+    }
+
+    // MARK: - Projection (docs/api.md, Projection)
+
+    func testFrontHalfBoundToleranceMatchesDocumentation() throws {
+        XCTAssertEqual(VideoProjection.frontHalfBoundTolerance, 0.01)
+        assertDocumented("Up to 1% of the width either way still reads `.halfEquirectangular`", try documentation())
     }
 }

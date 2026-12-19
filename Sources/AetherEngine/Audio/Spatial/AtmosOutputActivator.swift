@@ -53,7 +53,10 @@ final class AtmosOutputActivator {
     private var observations: [NSKeyValueObservation] = []
     private var selectionObserver: NSObjectProtocol?
     private var routeObserver: NSObjectProtocol?
-    private let outputPortTypes: @MainActor () -> [String]
+    /// Injected by tests: answers the ports synchronously. nil in production, where they come from
+    /// `routeCache` (AE#1287).
+    private let outputPortTypes: (@MainActor () -> [String])?
+    private let routeCache: AudioRouteDescription.RouteCache
     private var loggedRouteVerdict: Bool?
     private let pauseGrace: Duration
     private var pauseAfterGrace: Task<Void, Never>?
@@ -61,10 +64,12 @@ final class AtmosOutputActivator {
     nonisolated static let defaultPauseGrace: Duration = .seconds(60)
 
     init(
-        outputPortTypes: @escaping @MainActor () -> [String] = AtmosOutputActivator.currentOutputPortTypes,
+        outputPortTypes: (@MainActor () -> [String])? = nil,
+        routeCache: AudioRouteDescription.RouteCache = AudioRouteDescription.routeCache,
         pauseGrace: Duration = AtmosOutputActivator.defaultPauseGrace
     ) {
         self.outputPortTypes = outputPortTypes
+        self.routeCache = routeCache
         self.pauseGrace = pauseGrace
     }
 
@@ -76,14 +81,6 @@ final class AtmosOutputActivator {
 
     /// `AVAudioSession.Port.HDMI.rawValue`, spelled out so the rule is testable where there is no session.
     nonisolated static let hdmiPortType = "HDMIOutput"
-
-    static func currentOutputPortTypes() -> [String] {
-        #if os(iOS) || os(tvOS)
-        AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType.rawValue)
-        #else
-        []
-        #endif
-    }
 
     /// Follows `host`: its item, its audio selection and whether it is playing.
     func attach(to host: AVPlayer, playsAPAC: @escaping @MainActor (AVPlayerItem) -> Bool) {
@@ -119,14 +116,18 @@ final class AtmosOutputActivator {
         update()
     }
 
+    /// AE#1287: `currentRoute` is a call to the audio server, which takes seconds to answer while HDMI
+    /// renegotiates, and that is when attach, play and route changes happen. So the ports come from the
+    /// shared route cache, which reads on the route queue, and a landed read runs `update` again. The
+    /// cache outlives the session, so a play right after attach still starts the stream inside that
+    /// call. The refresh here only catches a route that moved while nobody watched it.
     private func observeRoute() {
-        #if os(iOS) || os(tvOS)
         routeObserver = NotificationCenter.default.addObserver(
-            forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil
+            forName: AudioRouteDescription.RouteCache.didRefresh, object: routeCache, queue: nil
         ) { [weak self] _ in
             Self.onMain { self?.update() }
         }
-        #endif
+        if outputPortTypes == nil { routeCache.refresh() }
     }
 
     func detach() {
@@ -168,9 +169,11 @@ final class AtmosOutputActivator {
             }
             playing = host.timeControlStatus != .paused
         }
-        let ports = outputPortTypes()
+        // nil: no read has landed yet, an empty route until it does. Not logged as one.
+        let known = outputPortTypes?() ?? routeCache.outputPortTypes
+        let ports = known ?? []
         let routeTakesIt = Self.routeTakesActivator(outputPortTypes: ports)
-        if loggedRouteVerdict != routeTakesIt {
+        if known != nil, loggedRouteVerdict != routeTakesIt {
             loggedRouteVerdict = routeTakesIt
             EngineLog.emit(
                 "[AtmosOutputActivator] \(routeTakesIt ? "active" : "off") on route ports=[\(ports.joined(separator: ", "))]",
@@ -239,7 +242,8 @@ extension AetherEngine {
     /// tvOS only: the switch is an HDMI one, and on iOS and macOS a second unmuted player beside the
     /// engine's would compete with it for Now Playing and the audio session for no gain. Follows the
     /// engine's `AVPlayer` while it plays a rendered bed (TrueHD Atmos or DTS:X, APAC or PCM), or else a
-    /// software host whose renderer receives a rendered bed or compressed E-AC-3 JOC. A wide PCM source
+    /// software host or audio-only host (AE#781) whose renderer receives a rendered bed or compressed
+    /// E-AC-3 JOC. A wide PCM source
     /// (`WidePCMLayout`) is a bed with heights too and runs it on either path; any other PCM decode of a
     /// source has no heights to bring across and never runs it.
     func followAtmosOutput() {
@@ -252,19 +256,36 @@ extension AetherEngine {
                 return session.audioIsRenderedBed || session.audioIsWidePCM
             }
         } else if let host = softwareHost, host.audioRouteTakesAtmosActivator {
-            let activator = atmosOutputActivator ?? AtmosOutputActivator()
-            atmosOutputActivator = activator
-            activator.attachRenderer { [weak self, weak host] in
-                guard let self, let host, self.softwareHost === host,
-                      let playing = Self.softwareAtmosOutputPlaying(self.state) else { return nil }
-                // `setRate(0)` parks the host without moving `state` off `.playing`.
-                return playing && (self.state != .playing || host.isPlaying)
+            followRendererAtmosOutput { [weak self, weak host] in
+                guard let self, let host, self.softwareHost === host else { return nil }
+                return host.isPlaying
+            }
+        } else if let host = audioHost, host.audioRouteTakesAtmosActivator {
+            // AE#781: the audio-only host's renderer, same transport rule.
+            followRendererAtmosOutput { [weak self, weak host] in
+                guard let self, let host, self.audioHost === host else { return nil }
+                return host.isPlaying
             }
         } else {
             atmosOutputActivator?.detach()
         }
         #endif
     }
+
+    #if os(tvOS)
+    /// Attaches the activator to a renderer host. `hostIsPlaying` answers the host's own transport, nil
+    /// once that host is no longer the engine's.
+    private func followRendererAtmosOutput(hostIsPlaying: @escaping @MainActor () -> Bool?) {
+        let activator = atmosOutputActivator ?? AtmosOutputActivator()
+        atmosOutputActivator = activator
+        activator.attachRenderer { [weak self] in
+            guard let self, let hostPlaying = hostIsPlaying(),
+                  let playing = Self.softwareAtmosOutputPlaying(self.state) else { return nil }
+            // `setRate(0)` parks the host without moving `state` off `.playing`.
+            return playing && (self.state != .playing || hostPlaying)
+        }
+    }
+    #endif
 
     /// The software host's transport as the activator reads it: true while playing or about to (a seek,
     /// the load's own start), false while paused, nil once the session has ended or failed.

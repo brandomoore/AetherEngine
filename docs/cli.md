@@ -10,7 +10,7 @@
 - [Shared flags](#shared-flags)
 - Inspect a source: [probe](#probe), [pktdump](#pktdump), [disc-inspect](#disc-inspect)
 - Serve over loopback HLS: [serve](#serve), [validate](#validate), [segverify](#segverify)
-- Play and measure: [play](#play), [swdecode](#swdecode), [seektest](#seektest), [extract](#extract), [scrubpreview](#scrubpreview), [dualsubs](#dualsubs), [audio](#audio), [audiotap](#audiotap), [bgaudio](#bgaudio)
+- Play and measure: [play](#play), [swdecode](#swdecode), [seektest](#seektest), [extract](#extract), [scrubpreview](#scrubpreview), [dualsubs](#dualsubs), [audio](#audio), [audiotap](#audiotap), [gapless](#gapless), [bgaudio](#bgaudio)
 - Custom byte sources: [customio](#customio), [smbtest](#smbtest)
 - Live: [live](#live), [dvr](#dvr), [hlsfixture](#hlsfixture), [hlslive](#hlslive)
 - Dolby Vision: [dovitest](#dovitest), [feltest](#feltest), [dvsurvey](#dvsurvey), [eltype](#eltype), [elsurvey](#elsurvey), [elframe](#elframe), [felcurves](#felcurves), [felcheck](#felcheck), [dmpass](#dmpass)
@@ -49,7 +49,7 @@ Most subcommands take a media source URL (`file://` or `http(s)://`). A local `.
 | Look at what the engine serves over HLS | [`serve`](#serve), [`validate`](#validate), [`segverify`](#segverify) | The loopback playlists and segments, Apple's validator report, and per-segment independence. |
 | Look at raw demuxer timing | [`pktdump`](#pktdump) | dts / pts / keyframe per packet, per open profile. |
 | Debug subtitles | [`play --subs <lang>`](#flags), [`dualsubs`](#dualsubs), [`play --host-calls nativesubs,...`](#native-subtitle-rendition-drills) | The cue log, two tracks at once, and the native rendition path. |
-| Debug audio | [`play --audio-stats`](#audio-stats---audio-stats), [`audiotap`](#audiotap), [`audio`](#audio) | PCM continuity and lead, the decoded tap as a WAV, and the audio-only pipeline. |
+| Debug audio | [`play --audio-stats`](#audio-stats---audio-stats), [`audiotap`](#audiotap), [`audio`](#audio), [`gapless`](#gapless) | PCM continuity and lead, the decoded tap as a WAV, the audio-only pipeline, and the join into a preloaded track. |
 | Debug a live channel | [`play --live <url>`](#live-loads) against your origin, [`live`](#live) on the built-in fixture, [`hlsfixture`](#hlsfixture) to build an origin | A live session, a scripted live run with failure knobs, or a local HLS origin with fault knobs. |
 | Test DVR rewind | [`dvr`](#dvr) | The rewind matrix on the native and software paths. |
 | Test a custom `IOReader` or SMB | [`customio`](#customio), [`smbtest`](#smbtest) | A file played through a custom reader, or read off an SMB share. |
@@ -61,7 +61,7 @@ Most subcommands take a media source URL (`file://` or `http(s)://`). A local `.
 
 ## Subcommands at a glance
 
-Thirty subcommands plus the bare-URL `serve` alias.
+Thirty-two subcommands plus the bare-URL `serve` alias.
 
 | Subcommand | Purpose |
 |---|---|
@@ -79,6 +79,7 @@ Thirty subcommands plus the bare-URL `serve` alias.
 | [`dualsubs <file>`](#dualsubs) | Render two subtitle tracks at once and print both cue lists. |
 | [`audio <url>`](#audio) | Play through the audio-only pipeline. |
 | [`audiotap <url>`](#audiotap) | Decode the PCM audio tap headless and write a mono 48 kHz WAV. |
+| [`gapless <url1> <url2>`](#gapless) | Play into a preloaded audio-only track and measure the join from the rendered output. |
 | [`bgaudio <url>`](#bgaudio) | Check the software path's background-audio mode (the iOS keepalive). |
 | [`customio <path>`](#customio) | Play a file through a custom `IOReader`, including a live-spool shape. |
 | [`smbtest <smb-url>`](#smbtest) | Read a file off an SMB share (SMB 2.0.2 / 2.1) through the `AetherEngineSMB` reader. |
@@ -244,7 +245,7 @@ Opens the demuxer, prints what it finds, then exits. No HLS server is started. I
 
 - the container format and the duration,
 - the video track: codec, resolution, frame rate, pixel format, bit depth and profile (`pixels:`), primaries, transfer, matrix and range (`colour:`), and for Dolby Vision the profile and `blCompatID` (#1032),
-- for a disc image, the titles with chapter count, `playlist=` and `titleSet=` (#1032, #1034), the title the probe opened marked `(probed)`, and under each Blu-ray title its play items (`clip`, `in=`, `out=`, `stc=`, `cc=`) and STN streams (`stream`, `pid=`, `coding=`, `codec=`, `lang=`), then the probed title's chapters (AE#1172),
+- for a disc image, the titles with chapter count, `playlist=` and `titleSet=` (#1032, #1034), the title the probe opened marked `(probed)`, and under each Blu-ray title its play items (`clip`, `in=`, `out=`, `stc=`, `cc=`) and STN streams (`stream`, `pid=`, `coding=`, `codec=`, `lang=`), then the probed title's chapters (AE#1172), and for a Blu-ray the `playlist scan:` line (complete, or where it stopped) with the playlists that are not titles, grouped by reason (AE#1255),
 - the audio track list: codec, channels, language, Atmos flag, `(default)`, `(audio description)`, `(commentary)`, then sample rate, bit depth, sample format, channel layout, profile and the track title,
 - the subtitle track list with language, `(default)` and title,
 - the parsed container metadata (`MediaMetadata`): title, artist, album, and the size of embedded cover art (`artwork: N bytes`).
@@ -371,6 +372,7 @@ open 'http://127.0.0.1:<port>/<token>/master.m3u8'   # macOS QuickTime
 | `--native-subs <index>` | Turns on the native WebVTT subtitle renditions. `<index>` is ignored. | off |
 | `--iframes` | Lists an I-frame rendition in the master (AE#682). | off |
 | `--stereo auto\|mono\|sbs\|ou` | `LoadOptions.stereoPresentation` for a 3D source. Any other value means `auto`. | what this system gets |
+| `--picture-area x,y,w,h` | `LoadOptions.declaredPictureArea`, normalized to the frame with the origin top-left. On SDR the init declares it as a centred `clap`. | no `clap` |
 | `--no-dv`, `--force-dv`, `--dv-base-layer` | Dolby Vision route. See [Shared flags](#shared-flags). | off |
 | `--start-position S`, `--throttle-kbps N` | See [Shared flags](#shared-flags). | none, no cap |
 | `--atmos-bed <layout>`, `--bed-format apac\|lpcm\|auto`, `--audio-index <n>` | Object-audio bed and audio stream. See [Shared flags](#shared-flags). | off, `apac`, engine choice |
@@ -408,6 +410,10 @@ The master then carries `#EXT-X-I-FRAME-STREAM-INF`, and the server answers `ifr
 - HDR and Dolby Vision: a tone-mapped Motion JPEG (`CODECS="mjpg"`).
 
 The log line says which it was: `[HLSVideoEngine] i-frame rendition: served segments=<n> format=keyframes|jpeg`, or `absent reason=<reason>`. `curl` the playlist and a fragment next to the printed playback URL to look at them.
+
+### Picture area (`--picture-area`)
+
+`--picture-area x,y,w,h` serves the session with `LoadOptions.declaredPictureArea` set (AE#1260). For a 2.39:1 film painted into 1920x1080 with 132 lines of bars top and bottom that is `--picture-area 0,0.1222,1,0.7556`. The log's `AE#1260 clap declares 1920x816 of 1920x1080` line names the box, or `picture area not declared` says it was refused (HDR, Dolby Vision, a source crop, bars under 1%). Open the printed URL in QuickTime Player or Safari and the window takes the aperture's shape.
 
 ### Stereo 3D (`--stereo`)
 
@@ -563,8 +569,8 @@ Other lines `play` prints:
 | 2 | The session goes to `.error` (for example the declining arm of `--no-sw-escalation`). |
 | 3 | The `--subs` track was never found, or a selected subtitle track produces no cues. |
 | 3 | A requested `--record` was refused, produced no bytes, or ended `.failed`. |
-| 4 | An `overlapseek` drill failed, a reload drill (`pausereload`, `playreload`, `extplayreload`) moved the clock when it should not or stood still when it should not, `ratehold` lost the rate at the resume or later, or `stallclock` reproduced AE#549. |
-| 5 | An `overlapseek`, `ratehold` or `stallclock` drill was inconclusive, a reload drill ran shorter than about 20 s, or the `still` drill's session ended before its first aim. |
+| 4 | An `overlapseek` drill failed, the `rescrub` drill never played on from its second target, a reload drill (`pausereload`, `playreload`, `extplayreload`) moved the clock when it should not or stood still when it should not, `ratehold` lost the rate at the resume or later, or `stallclock` reproduced AE#549. |
+| 5 | An `overlapseek`, `ratehold` or `stallclock` drill was inconclusive, the `rescrub` drill did not run, a reload drill ran shorter than about 20 s, or the `still` drill's session ended before its first aim. |
 | 6 | The `still` drill: nothing hit. |
 | 64 | A flag the build cannot honour: `--cycle-el` without the `DualLayerDolbyVision` trait, `--dv-pin` in a release build or without the trait, or a `--dv-pin` spec with no capture rule. |
 
@@ -607,6 +613,7 @@ Other lines `play` prints:
 | `--trust-any-certificate` | Answers `EngineTLS.serverTrustEvaluator` for every origin (AE#495). | off |
 | `--socks5 HOST:PORT` | Sets `EngineNetwork.proxyConfigurations` to one SOCKS5 proxy for every origin (AE#1196). | off |
 | `--record <path>` | Records the live source to a file (AE#560). | off |
+| `--record-behind N` | With `--record`: plays `N + 5` s, then records from `N` s behind the playhead through `startRecording(to:from:)`, with `recordingLookbackSeconds` at `max(60, 2N)` (AE#1257). | off |
 
 **Subtitles**
 
@@ -674,6 +681,10 @@ Other lines `play` prints:
 | `--no-progressive-segments` | Sets `LoadOptions.progressiveSegmentDelivery` to false. `--progressive-segments` is still accepted, changes nothing and prints a note saying so. | on |
 | `--forward-buffer-segments N` | `LoadOptions.forwardBufferSegments`. `2700` is the opt-in whole-source prefetch. | engine default |
 | `--session-cache-mb N` | `LoadOptions.sessionCacheByteBudget`, in MiB. | engine default |
+| `--vod-segment-duration S` | `LoadOptions.vodSegmentDuration`. | engine default |
+| `--vod-starts-promptly` | `LoadOptions.vodStartsPromptly`. Logs `VOD prompt start: ending the stall-avoidance wait` each time it acts. | off |
+| `--tail-prefetch-kb N` | `LoadOptions.sourceTailPrefetchBytes`, in KiB. | engine default |
+| `--bound-resumed-head` | `LoadOptions.boundsResumedHeadFetch`. Pair with `--start-position`. | off |
 | `--max-concurrent-requests N` | `LoadOptions.maxConcurrentSourceRequests` (#377). See [Shared flags](#shared-flags). | engine default |
 
 **Corrections and reloads**
@@ -714,6 +725,7 @@ A misspelt call is not an error: it prints `HOSTCALL unknown '<call>'` and the r
 | `seekback` | Rewinds 20 s into the DVR window at t=15, returns to the live edge at t=30. |
 | `seekfar` / `seekfar@N` | Seeks past the produced window at t=15 (or t=N), so the landing needs a producer restart (#433). |
 | `overlapseek` | Three transport calls inside a seek's reposition window (#292). See [overlapseek](#overlapping-seeks---host-calls-overlapseek). |
+| `rescrub` | A second seek while the first is still loading. See [rescrub](#a-second-seek-while-the-first-loads---host-calls-rescrub). |
 | `pausehold` | Pause at t=10 and hold. See below. |
 | `pauseseek` | Pause at t=12, seek at t=15 while paused, resume at t=20. The seek goes to the first `--seek-pattern` value, else 20 s ahead of the playhead (at most 90% of the duration). |
 | `still` | Asks for scrub stills at three aims (#544, AE#605). See below. |
@@ -838,6 +850,15 @@ Pair it with `--sw`. It runs three drills at t=8. Each makes a transport call wh
 `seektest` cannot reach this, because it awaits every seek, so its bursts are strictly serial.
 
 Each drill first heals the session with pause + play, so a defect one drill provokes is not inherited by the next. Each reports its own PASS / FAIL / INCONCLUSIVE. `inWindow=NO` means the call arrived after the landing and the run proves nothing. Exit 4 when any drill fails, 5 when any is inconclusive. The defect reading (before #292): A and C landed the clock at `rate=0.0` while the engine reported `.playing`, and B silently kept playing through the pause.
+
+### A second seek while the first loads (`--host-calls rescrub`)
+
+A viewer's second scrub. At t=8 it seeks to the first `--seek-pattern` target, then one second later, while that seek still loads, to the second. Without a pattern the targets are 30% and 60% of the duration.
+
+- It prints how long the second `seek(to:)` took and how long until the clock ran 0.5 s past its target. The second number is the one a viewer feels.
+- Pair it with an origin that holds every new range a few seconds, so the first seek is still loading.
+- `inWindow=NO` means the first seek had already landed when the second was made.
+- It cannot be combined with `overlapseek`, which also seeks at t=8; aetherctl refuses the pair (exit 64).
 
 ### Live loads
 
@@ -1280,6 +1301,23 @@ ffprobe -v error -show_streams -select_streams a /tmp/rec.ts | grep codec_name  
 
 Only `.loopback` and `.software` can record. On the remote-HLS bypass AVFoundation holds the source connection and the engine never sees a byte. The run then prints `RECORD refused: unsupportedRoute(remoteBypass)` and exits 3 instead of producing an empty file.
 
+**Recording from behind the playhead (`--record-behind N`, AE#1257).** The run plays `N + 5` seconds, then calls `startRecording(to:from: currentTime - N)` and prints `RECORD started from=<s> (currentTime <s>)`. Against a `testsrc` fixture the counter in the first frame says where the file starts, and the video dts must rise in one step per frame across the seam between the replayed and the live part:
+
+```bash
+ffmpeg -f lavfi -i testsrc=size=1280x720:rate=25 -f lavfi -i sine=frequency=440 -t 600 \
+  -c:v libx264 -preset ultrafast -g 50 -sc_threshold 0 -pix_fmt yuv420p -c:a aac -f mpegts in.ts
+ffmpeg -i in.ts -c copy -f hls -hls_time 4 -hls_list_size 0 -hls_flags independent_segments \
+  -hls_segment_filename segs/seg%d.ts out.m3u8
+aetherctl hlsfixture --segments-dir segs --port 8131 &
+sleep 30
+aetherctl play --live --seconds 30 --record /tmp/rec.ts --record-behind 20 http://127.0.0.1:8131/media.m3u8
+ffmpeg -i /tmp/rec.ts -frames:v 1 first.png        # the counter shows the keyframe at or before `from`
+ffprobe -v error -select_streams v -show_entries packet=dts -of csv=p=0 /tmp/rec.ts \
+  | awk 'NR>1 && $1-p!=3600 {bad++} {p=$1} END {print bad+0, "steps off"}'
+```
+
+Measured on both routes (add `--sw` for the software one). The first frame showed the keyframe right before `from`, and 0 steps were off.
+
 A requested recording that produces no bytes, or that ends `.failed`, is also exit 3. So a capability the flag asked for and did not get fails the run, instead of hiding in a green run's log.
 
 A truncated MPEG-TS stays playable, so the kill case is a real arm:
@@ -1523,6 +1561,34 @@ The dialogue WAV must carry the 440 Hz tone and none of the 220 Hz one.
 | 0 | The tap was decoded and the WAV written. |
 | 1 | An error (load, reader, or routing in `--software` mode). |
 | 3 | `--software` only: no buffers at all, or buffers of digital silence. |
+
+## gapless
+
+Measures the join between an audio-only track and the one preloaded behind it (AE#1288).
+
+**Usage:** `aetherctl gapless [--path auto|software] [--lead S] [--capture S] [--out PATH.wav] <url1> <url2>`, or `aetherctl gapless --analyze <file.wav>`
+
+| Flag | Meaning | Default |
+|---|---|---|
+| `--path auto\|software` | `auto` lets the engine route, `software` sets `preferredDecodePath = .software` (the FFmpeg audio host). | `auto` |
+| `--lead S` | Seconds of `url1` played before the join. A lead at least as long as `url1` plays it from the start, with no seek. | 3 |
+| `--capture S` | Seconds recorded. | 6 |
+| `--out PATH.wav` | Writes the recording as mono Float32. | none |
+| `--analyze <file.wav>` | Runs only the check, on a WAV file. | |
+
+It loads `url1` audio-only, calls `preloadNext` with `url2`, seeks to `--lead` seconds before the end and plays. A CoreAudio process tap on aetherctl's own process records what goes to the speakers, so one capture covers the AVPlayer host and the FFmpeg host alike, and the speakers stay muted while it runs. It needs macOS 14.2 or later and asked for no permission on macOS 27.
+
+The last line is the result:
+
+```
+join=gapless host=ffmpeg silent_samples=0 boundary_ms=2905 dip_ms=0.0 phase_jump_samples=0.04 step_ratio=1.00 worst_at_ms=5973 verdict=clean
+```
+
+- `join`: what the engine did (`gapless`, `fallback`, or `none` when no advance came, exit 2). `host`: the host that played `url1`.
+- `boundary_ms`: when `didAdvanceToPreloaded` fired, counted from the start of the recording.
+- `silent_samples`, `dip_ms`, `phase_jump_samples`, `step_ratio`: the check, which assumes the pair is one 441 Hz sine cut in two. `verdict` is `clean`, `click` or `gap`.
+
+`Scripts/gapless-fixtures.sh <dir>` writes such pairs in FLAC, ALAC, AAC, MP3 with and without the LAME header and Opus, plus an offline reference join per format for `--analyze`. What each number means and the measured results: [measurements › Gapless joins](measurements.md#gapless-joins-aetherctl-gapless-ae1288).
 
 ## bgaudio
 
@@ -2410,9 +2476,8 @@ swift run -c release aetherctl bench --baseline /tmp/base.json
 | `chain: tone map, one kernel, wall time` | The frame chain with the BT.2390 tone-map stage, a 1000 nit master to a 600 nit target, run inside the one round-trip kernel. The real kernel, which costs the same on any picture. |
 | `chain: tone map, two passes, wall time` | The same tone map as its own pass between the two passes through RGB, as when it shares a chain with a stage that needs the texture. |
 | `sei: HDR10 scan of a 250 KB key frame` | The in-band scan for the HDR10 SEI. |
-| `upscale: 480p to 2160p, automatic, wall time` | The `upscalesLowResolutionVideo` stage on a 16:9 DVD frame (720x480) for a 3840x2160 display: VT super resolution at the largest factor the device offers, then MetalFX. |
-| `upscale: 720p to 2160p, automatic, wall time` | The same stage on a 1280x720 frame. |
-| `upscale: 720p to 2160p, MetalFX only, wall time` | MetalFX alone on the 720p frame, the rung the stage drops to without an ML pass. |
+| `upscale: 480p to 2160p, automatic, wall time` | The `upscalesLowResolutionVideo` stage on a 16:9 DVD frame (720x480) for a 3840x2160 display: VT super resolution at the largest factor the device offers, then Lanczos-3. Without a factor, Lanczos-3 alone. |
+| `upscale: 720p to 2160p, automatic, wall time` | The same stage on a 1280x720 frame. Playback runs Lanczos-3 alone at 720p (AE#1229); the case shows what the ML pass would cost there. |
 | `upscale: 480p to 2160p, Lanczos, wall time` | The separable Lanczos-3 (`upscaleScaler = .lanczos`) on the DVD frame. |
 | `upscale: 480p to 2160p, EWA Lanczos, wall time` | The same with `ewaLanczos`, forced onto the any-ratio kernel. Playback never runs EWA at this ratio (16/3 across); the case shows why. |
 | `upscale: 720p to 2160p, Lanczos, wall time` | The separable Lanczos-3 on the 720p frame. |
@@ -2424,7 +2489,7 @@ swift run -c release aetherctl bench --baseline /tmp/base.json
 | `upscale: 1916x1036 to 2160p, EWA Lanczos, wall time` | A cropped rip a few samples off 2x, on the 2x kernel, centered in 3840x2076 with a border. |
 | `upscale: 1904x800 to 2160p, EWA Lanczos, wall time` | A crop 32 samples off 2x, on the any-ratio kernel. |
 
-The upscale cases build the stage playback builds for that plan, with its VT session and MetalFX scaler, and wait for each frame's ML pass. Their note names the plan's steps (for example `1280x720 -> ML 2x 2560x1440 -> MetalFX 3840x2160`) and the median ML and GPU time. A case is skipped with the reason when the device cannot build it: MetalFX needs tvOS 27.2, and every upscale case needs OS 26 and real hardware. The display size is fixed, so `--iterations` is the only flag that changes them.
+The upscale cases build the stage playback builds for that plan, with its VT session and Lanczos scaler, and wait for each frame's ML pass. Their note names the plan's steps (for example `1280x720 -> ML 2x 2560x1440 -> Lanczos 3840x2160`) and the median ML and GPU time. A case is skipped with the reason when the device cannot build it: every upscale case needs OS 26 and real hardware. The display size is fixed, so `--iterations` is the only flag that changes them.
 
 **Verdict.** A case regresses when:
 

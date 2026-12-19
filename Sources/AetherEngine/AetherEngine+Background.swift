@@ -94,6 +94,8 @@ extension AetherEngine {
 
         #if os(iOS) || os(tvOS)
         AudioRouteDescription.changeLogger
+        // Primed at engine setup, so the first attach of the Atmos activator already knows the route (AE#1287).
+        AudioRouteDescription.routeCache.refresh()
         #endif
 
         #if os(iOS) || os(tvOS)
@@ -136,7 +138,6 @@ extension AetherEngine {
             #endif
             Task { @MainActor in
                 guard let self else { return }
-                let session = AVAudioSession.sharedInstance()
                 if began {
                     let intent = self.nativeHost?.transportIntentIsPlaying ?? (self.state == .playing)
                     let stateEligible: Bool
@@ -148,7 +149,12 @@ extension AetherEngine {
                     // An idle or failed session has no playback to protect, and a stale BEGAN must not
                     // leave a later session unplayable.
                     if stateEligible { self.noteAudioInterruptionBegan() }
-                    EngineLog.emit("[AetherEngine] AVAudioSession interruption BEGAN reason=\(reason) resumeArmed=\(self.resumeAfterInterruption) otherAudio=\(session.isOtherAudioPlaying) silenceHint=\(session.secondaryAudioShouldBeSilencedHint)", category: .engine)
+                    // Both getters are audio-server XPC calls, read off the main actor (AE#1287).
+                    let resumeArmed = self.resumeAfterInterruption
+                    AudioRouteDescription.log(category: .engine, read: {
+                        let session = AVAudioSession.sharedInstance()
+                        return "otherAudio=\(session.isOtherAudioPlaying) silenceHint=\(session.secondaryAudioShouldBeSilencedHint)"
+                    }) { "[AetherEngine] AVAudioSession interruption BEGAN reason=\(reason) resumeArmed=\(resumeArmed) \($0)" }
                 } else {
                     let shouldResume = AVAudioSession.InterruptionOptions(rawValue: optionsRaw).contains(.shouldResume)
                     #if os(iOS)
@@ -167,7 +173,10 @@ extension AetherEngine {
                         deferredPlay: deferredPlay, backgroundSafe: backgroundSafe)
                     let pausesBefore = self.userPauseCount
                     let loadBefore = self.loadGeneration
-                    EngineLog.emit("[AetherEngine] AVAudioSession interruption ENDED shouldResume=\(shouldResume) otherAudio=\(session.isOtherAudioPlaying) resumeArmed=\(self.resumeAfterInterruption) autoResume=\(firing) deferredPlay=\(deferredPlay)", category: .engine)
+                    let resumeArmed = self.resumeAfterInterruption
+                    AudioRouteDescription.log(category: .engine, read: {
+                        "\(AVAudioSession.sharedInstance().isOtherAudioPlaying)"
+                    }) { "[AetherEngine] AVAudioSession interruption ENDED shouldResume=\(shouldResume) otherAudio=\($0) resumeArmed=\(resumeArmed) autoResume=\(firing) deferredPlay=\(deferredPlay)" }
                     if firing {
                         self.resumeAfterInterruption = false
                         // AE#549: the native path gets its session back from AVFoundation, the renderer
@@ -486,7 +495,7 @@ extension AetherEngine {
         let teardownStart = DispatchTime.now()
         stopInternal(resetDisplayCriteria: false, keepNativeHost: true, keepCustomReader: true)
         closeLiveIngestForBackground()
-        releaseSubtitleProxyForBackground()
+        releaseRemoteHLSStandInForBackground()
         // Session torn down; host will reload + repause on foreground return.
         state = .paused
         let teardownMs = Double(
@@ -508,16 +517,16 @@ extension AetherEngine {
     /// AE#597: `stopInternal` does not touch the proxy, so without this its loopback socket rides
     /// the suspension. Both background teardowns call it, the awaited one and the synchronous
     /// backstop the system takes when it reclaims the grace assertion early.
-    private func releaseSubtitleProxyForBackground() {
-        guard Self.shouldReleaseSubtitleProxyForBackground(
-            hasProxy: remoteHLSSubtitleProxy != nil, isCustomSource: isCustomSource) else { return }
-        remoteHLSSubtitleProxy?.tearDown()
-        remoteHLSSubtitleProxy = nil
+    private func releaseRemoteHLSStandInForBackground() {
+        guard Self.shouldReleaseRemoteHLSStandInForBackground(
+            hasProxy: remoteHLSStandIn != nil, isCustomSource: isCustomSource) else { return }
+        remoteHLSStandIn?.tearDown()
+        remoteHLSStandIn = nil
         injectedSubtitleRenditionNames = [:]
         detachRemoteHLSCueClock()   // AE#616
         detachTimelineGapObserver()
         EngineLog.emit(
-            "[AetherEngine] #597 background teardown: remote-HLS subtitle proxy released",
+            "[AetherEngine] #597 background teardown: remote-HLS stand-in released",
             category: .engine)
     }
 
@@ -624,7 +633,7 @@ extension AetherEngine {
             captureBackgroundTeardownSelection()   // #357, as in teardownVideoForBackground
             stopInternal(resetDisplayCriteria: false, keepNativeHost: true, keepCustomReader: true)
             closeLiveIngestForBackground()
-            releaseSubtitleProxyForBackground()
+            releaseRemoteHLSStandInForBackground()
             state = .paused
         }
         endBackgroundGraceAssertion(assertion)

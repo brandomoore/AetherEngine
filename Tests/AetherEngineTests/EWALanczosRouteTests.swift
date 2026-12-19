@@ -13,23 +13,49 @@ struct EWALanczosRouteTests {
                         source: SourceGeometry = SourceGeometry(width: 1920, height: 1080, sarNum: 1, sarDen: 1))
         -> UpscaleRouteDecision {
         UpscaleRouteDecision.decide(
-            preference: lowRes, osSupportsStage: true, metalFXSupported: true, source: source, isSDR: true,
+            preference: lowRes, osSupportsStage: true, source: source, isSDR: true,
             isDolbyVision: false, isEightBit420: true, display: CGSize(width: 3840, height: 2160),
             wirelessAirPlayRoute: false, demuxedAudioLive: false, mlScaleFactors: { _, _ in [2] },
             scaler: scaler, fullHD: fullHD, ewa: ewa)
     }
 
-    /// Cutoff and first-zero radii as libplacebo 7.387 computes them (`pl_filter_generate`, read on a Mac).
+    /// The radii stay close to libplacebo 7.387's (`pl_filter_generate`, read on a Mac), and the first
+    /// zero is the kernel's own.
     @Test(arguments: [
         (EWALanczosSettings.Filter.ewaLanczos, 3.159482, 1.219675, 0.0),
         (.ewaLanczosSharp, 3.099147, 1.196839, 0.0),
         (.ewaLanczos4Sharpest, 3.653877, 1.078830, 0.8),
     ])
-    func theRadiiAreLibplacebos(filter: EWALanczosSettings.Filter, cut: Double, zero: Double, antiringing: Double) {
+    func theRadiiStayNearLibplacebos(filter: EWALanczosSettings.Filter, cut: Double, zero: Double, antiringing: Double) {
         let taps = EWATaps(EWALanczosSettings(filter: filter))
-        #expect(abs(taps.cutRadius - cut) < 1e-6 && abs(taps.zeroRadius - zero) < 1e-6)
+        #expect(abs(taps.cutRadius - cut) < 2e-3 && abs(taps.zeroRadius - zero) < 5e-5)
+        #expect(abs(taps.filter.value(taps.zeroRadius)) < 1e-12)
         #expect(taps.antiringing == antiringing && taps.half == 4)
         #expect(EWATaps(EWALanczosSettings(filter: filter, antiringing: 0)).antiringing == 0)
+    }
+
+    /// At the repeating ratios (2x, 3x, 4/3) the cutoff takes in exactly the samples libplacebo's does.
+    @Test(arguments: [
+        (EWALanczosSettings.Filter.ewaLanczos, 3.159482),
+        (.ewaLanczosSharp, 3.099147),
+        (.ewaLanczos4Sharpest, 3.653877),
+    ])
+    func theCutoffKeepsLibplacebosTaps(filter: EWALanczosSettings.Filter, libplaceboCut: Double) {
+        let taps = EWATaps(EWALanczosSettings(filter: filter))
+        var fracs: [Double] = []
+        for (p, q) in [(1, 2), (1, 3), (3, 4)] {
+            for o in 0..<q { fracs.append(EWATaps.position(o, inputCount: p, outputCount: q, offset: 0).frac) }
+        }
+        for fx in fracs {
+            for fy in fracs {
+                for dy in -5...6 {
+                    for dx in -5...6 {
+                        let d = hypot(Double(dx) - fx, Double(dy) - fy)
+                        #expect((d < taps.cutRadius) == (d < libplaceboCut))
+                    }
+                }
+            }
+        }
     }
 
     /// Every output's weights sum to 1 and sit inside the cutoff; at 2x every phase has the same count.
@@ -84,10 +110,12 @@ struct EWALanczosRouteTests {
     }
 
     /// The rule: EWA where the ratio repeats or snaps to one (1080p and 720p to 4K, a cropped 1080p), the
-    /// separable Lanczos-3 for SD, HDV and every other ratio, where EWA would cost 10 to 15 times as much.
+    /// separable Lanczos-3 for HDV and every other ratio, where EWA would cost 10 to 15 times as much. SD
+    /// stays separable even where its ratio repeats (960x540 to 4K is 4x): SD runs Lanczos only where the
+    /// automatic route has no ML pass, as a fallback.
     @Test(arguments: [
         (1920, 1080, 1, 1, true), (1920, 800, 1, 1, true), (1920, 804, 1, 1, true), (1280, 720, 1, 1, true),
-        (1280, 536, 1, 1, true), (960, 540, 1, 1, true), (1916, 1036, 1, 1, true),
+        (1280, 536, 1, 1, true), (960, 540, 1, 1, false), (1916, 1036, 1, 1, true),
         (720, 480, 32, 27, false), (704, 480, 40, 33, false), (720, 480, 8, 9, false), (640, 480, 1, 1, false),
         (720, 576, 64, 45, false), (1440, 1080, 4, 3, false), (1904, 800, 1, 1, false),
     ])

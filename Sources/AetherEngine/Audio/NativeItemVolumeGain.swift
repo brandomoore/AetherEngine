@@ -21,8 +21,8 @@ public final class NativeItemVolumeGain {
         }
     }
     private final class RelayOwner {
-        let relay: RemoteHLSSubtitleProxy.Prepared
-        init(_ relay: RemoteHLSSubtitleProxy.Prepared) { self.relay = relay }
+        let relay: RemoteHLSStandIn.Prepared
+        init(_ relay: RemoteHLSStandIn.Prepared) { self.relay = relay }
         deinit { relay.tearDown() }
     }
     private final class RepairedMedia {
@@ -50,7 +50,7 @@ public final class NativeItemVolumeGain {
     /// lives exactly as long as the asset, including while AVPlayer retains it.
     public static func makeHLSAsset(url: URL, httpHeaders: [String: String] = [:]) -> AVURLAsset? {
         guard needsLegacyMedia, HLSOriginRelay.originKey(for: url) != nil,
-              let relay = RemoteHLSSubtitleProxy.relayOnly(originURL: url, httpHeaders: httpHeaders,
+              let relay = RemoteHLSStandIn.relayOnly(originURL: url, httpHeaders: httpHeaders,
                                                            timelineOrigin: nil, captureAudio: true,
                                                            proxied: EngineNetwork.keepsFromAVPlayer(url)) else {
             return nil

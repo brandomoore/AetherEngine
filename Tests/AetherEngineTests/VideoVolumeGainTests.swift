@@ -2,6 +2,18 @@ import Testing
 @testable import AetherEngine
 
 struct VideoVolumeGainTests {
+    @Test func bitstreamOutputRefusesPCMProcessing() {
+        let output = AudioOutput(retainsAudioForLiveSync: true, supportsVideoGain: true)
+        defer { output.stop() }
+        output.volume = 0
+        output.keepsBurstsAcrossPause = true
+        #expect(!output.setVideoGain(2))
+        #expect(output.appliedVideoGain == 1)
+        #expect(!output.setPresentationOffsetLive(seconds: 0.1))
+        output.keepsBurstsAcrossPause = false
+        #expect(output.setVideoGain(2))
+    }
+
     @Test func linkedGainKeepsChannelRatiosAndLimitsPeaksWithoutDelayingSamples() {
         let stage = VideoVolumeGain()
         let bed: [Float] = [0.1, -0.05, 0, 0.02, 0.03, -0.01, 0.04, -0.02]
