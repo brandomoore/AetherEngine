@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **Report the active HDMI passthrough path.** `isHDMIPassthroughActive` distinguishes the bitstream renderer from ordinary stream copy without assuming receiver support.
+
 - **Restore HDMI passthrough when wireless output ends.** A reloadable session checks the selected track and receiver again without waiting for the next title.
 
 - **Protect receiver audio.** The Plozz fork skips PCM gain and in-place audio delay processing for HDMI bitstream output.

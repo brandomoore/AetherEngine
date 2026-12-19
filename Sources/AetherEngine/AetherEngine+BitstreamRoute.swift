@@ -7,6 +7,13 @@ import Foundation
 /// silent.
 extension AetherEngine {
 
+    /// The current renderer is configured for IEC 61937 output. This does not
+    /// confirm that a downstream TV or receiver accepted or decoded the signal.
+    public var isHDMIPassthroughActive: Bool {
+        isSessionReady && sessionSendsBitstream && !bitstreamWaitingForHDMI
+            && !bitstreamReanchorInFlight && (desiredRate ?? 1) == 1
+    }
+
     /// Whether the audio playing now leaves as IEC 61937 bursts.
     var sessionSendsBitstream: Bool {
         if let host = softwareHost, case .bitstream = host.audioRoute { return true }
