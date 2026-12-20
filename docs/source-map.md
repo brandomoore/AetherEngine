@@ -123,6 +123,7 @@ Notes:
 | `AudioDecoder.swift` | Software path: libavcodec → PCM → `CMSampleBuffer`, with channel-layout tagging that names the resampler's own order (#401). |
 | `AudioDecoderOptions.swift` | How every audible FFmpeg audio decoder opens: AC-3 and E-AC-3 without the stream's dynamic range compression (`drc_scale` 0), as Apple's decoder plays them. |
 | `AudioOutput.swift` | Software path: `AVSampleBufferAudioRenderer` + synchronizer (master clock). |
+| `RemoteIOBurstOutput.swift` | HDMI passthrough: buffers IEC 61937 bursts against the playback clock, drives Remote IO and monitors the session. |
 | `AudioDelayBuffer.swift` | Bounded source-timed PCM history and sample-boundary cropping for audio-only sync correction. |
 | `AACSampleTimeline.swift` | AAC sample timestamp corrections. |
 | `LegacyHLSGainCursor.swift` | Reads selected HLS audio for gain. |

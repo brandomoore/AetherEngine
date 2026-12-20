@@ -648,7 +648,7 @@ enum SessionOptionCorrection {
         "omitCriteriaColorExtensions", "suppressDisplayCriteria", "displayCriteriaOwner", "httpHeaders", "decryption", "nativeVideoFrameDiagnostics", "nativeVideoFrameRecovery", "hostRetriesExhaustedLiveReplay",
         "keepDvh1TagWithoutDV", "forceDolbyVisionOnNonDVDisplay", "preferHDR10PlusOverForcedDolbyVision", "dolbyVisionHandling", "hdr10PlusHandling", "untaggedVideoColor", "preferDualLayerDolbyVision", "dualLayerRoute", "foldsDolbyVisionFEL", "upscalesLowResolutionVideo", "upscaleScaler", "upscalesFullHDVideo", "limitsUpscalingTo720p", "ewaLanczos", "videoProcessing", "matchContentEnabled",
         "panelIsInHDRMode", "attemptsHDRMasterOnUnprovenPanel", "panelPresentsDolbyVision",
-        "audioBridgeMode", "objectAudioRendering", "rendersDTSXObjectAudio", "audioBitstreamPassthroughCodecs", "legacyBitstreamLossless",
+        "audioBridgeMode", "objectAudioRendering", "rendersDTSXObjectAudio", "audioBitstreamPassthroughCodecs", "audioBitstreamDTSHDHighBitRate", "legacyBitstreamLossless",
         "stereoPresentation", "declaredPictureArea", "isLive", "audioOnly",
         "dvrWindowSeconds",
         "softwareDVRRetention", "liveDVRByteBudget",

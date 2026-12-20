@@ -234,6 +234,7 @@ final class AudioPlaybackHost {
             normalizationGainDB: normalizationGainDB, timeline: nil, ptsShift: .zero, token: nil))
         if case .bitstream = made.route {
             self.audioOutput = AudioOutput()
+            self.audioOutput?.onBurstOutputFailed = bitstreamOutputFailed
             self.audioOutput?.keepsBurstsAcrossPause = true
         } else {
             self.audioOutput = AudioOutput(supportsVideoGain: true)
@@ -500,6 +501,10 @@ final class AudioPlaybackHost {
     /// track is delivered. `.off` keeps the PCM decode every audio-only session had.
     var objectAudioRendering: ObjectAudioRendering = .off
     var bitstreamPassthrough: BitstreamPassthroughPolicy = .off
+    /// Called when Remote IO fails (`AudioOutput.onBurstOutputFailed`).
+    var bitstreamOutputFailed: (@Sendable (BurstOutputFailure) -> Void)? {
+        didSet { audioOutput?.onBurstOutputFailed = bitstreamOutputFailed }
+    }
     /// From `LoadOptions.rendersDTSXObjectAudio`: false keeps DTS on the PCM decode (AE#1060).
     var rendersDTSXObjectAudio = true
     /// The route the session's track took, `.pcm` until a load picked one.

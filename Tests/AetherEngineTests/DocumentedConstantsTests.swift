@@ -18,6 +18,15 @@ import AetherLibavcodec
 /// Adding a number to the docs? Pin it here in the same commit.
 @MainActor
 final class DocumentedConstantsTests: XCTestCase {
+    func testBitstreamPrepareTimesMatchDocumentation() throws {
+        let docs = try documentation()
+        XCTAssertEqual(BitstreamOutput.remoteIOSettleSeconds, 0.5)
+        XCTAssertEqual(BitstreamOutput.rendererSettleSeconds, 2)
+        XCTAssertEqual(BitstreamOutput.eightChannelSettleSeconds, 2)
+        XCTAssertEqual(BitstreamOutput.rendererDetourSeconds, 4)
+        assertDocumented("0.5 s for stereo through Remote IO, 2 s after a detour and for eight channels", docs)
+    }
+
     func testAudioDelayRangeMatchesDocumentation() throws {
         XCTAssertEqual(AudioDelayPolicy.maxAbsSeconds, 10)
         assertDocumented("Clamped to +/-10 s.", try documentation())

@@ -893,8 +893,16 @@ public struct LoadOptions: Sendable, Equatable {
     /// a sink that decodes TrueHD but not DTS-HD (a Sonos) takes `[.ac3, .eac3, .dts, .trueHD]` (AE#1327).
     /// Takes the FFmpeg host, also under a picture. Needs Continuous Audio Connection off in the tvOS
     /// settings: with it on, tvOS wraps every output in Dolby MAT, so the engine detects it and decodes as
-    /// before. TrueHD needs eight PCM channels at 192 kHz arriving bit for bit.
+    /// before. Remote IO sends the bursts while the renderer keeps the clock. TrueHD needs eight PCM
+    /// channels at 192 kHz arriving bit for bit, and decodes where tvOS grants fewer than eight channels.
     public var audioBitstreamPassthroughCodecs: Set<BitstreamCodec> = []
+
+    /// tvOS, experimental: DTS-HD under `.dtsHD` goes over eight channels at 192 kHz (HDMI high bit rate)
+    /// instead of stereo, through Remote IO like TrueHD. The wider transport carries the DTS:X peaks that
+    /// stereo has to send as their core. Off by default: a Samsung HW-Q990F locked on it, two Denons
+    /// (AVR-X1700H, AVR-X1800H) played eight-channel bursts as noise (AE#1302). Where tvOS grants fewer
+    /// than eight channels, DTS-HD goes in stereo as without this.
+    public var audioBitstreamDTSHDHighBitRate: Bool = false
 
     /// Shorthand for `audioBitstreamPassthroughCodecs`: true adds `BitstreamCodec.compressed` (and
     /// `BitstreamCodec.lossless` if `audioBitstreamPassthroughLossless` is set), false empties the set.

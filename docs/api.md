@@ -1,5 +1,10 @@
 # Public API reference
 
+`LoadOptions.audioBitstreamDTSHDHighBitRate` opts DTS-HD into eight-channel HDMI transport.
+It defaults to false and has no effect without `.dtsHD`. Keep the audio session untouched during
+passthrough. `isHDMIPassthroughActive` reports the selected output path, not receiver confirmation.
+See [HDMI requirements and failure handling](formats.md#bitstream-passthrough-to-the-receiver-tvos-experimental).
+
 `LoadOptions.audioBitstreamPassthroughCodecs` defaults to an empty set. Choose individual `BitstreamCodec` values (`ac3`, `eac3`, `dts`, `dtsHD`, `trueHD`), or combine `BitstreamCodec.compressed` and `BitstreamCodec.lossless`. A requested format still requires a compatible HDMI route. The two boolean shorthands are deprecated.
 
 This file lists every public surface a host app uses, and the contracts where the host has to act. The README shows the shape of an integration; this file is what you check an integration against.
