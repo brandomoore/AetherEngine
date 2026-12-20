@@ -346,6 +346,32 @@ struct Issue436ResumeRateTests {
         #expect(host.avPlayer.defaultRate == 1.5)
     }
 
+    @Test("A native audio seek reports the transport that actually landed", .timeLimit(.minutes(1)))
+    func nativeAudioSeekLanding() async throws {
+        let engine = try AetherEngine()
+        engine.volume = 0
+        defer { engine.stop() }
+        var options = LoadOptions()
+        options.audioOnly = true
+        options.autoplay = false
+        let url = try GaplessAudioFixture.writeWAV(seconds: 8)
+        defer { try? FileManager.default.removeItem(at: url) }
+        _ = try await engine.load(url: url, options: options)
+        try #require(engine.audioAVPlayerActive)
+        let player = try #require(engine.audioAVPlayerHost?.avPlayer)
+        player.isMuted = true
+        try await waitFor { engine.state == .paused && engine.duration > 4 }
+        await engine.seek(to: 2)
+        #expect(abs(engine.currentTime - 2) < 0.1)
+        #expect(player.rate == 0)
+        #expect(engine.state == .paused)
+        engine.togglePlayPause()
+        try await waitFor { engine.currentTime > 2.1 }
+        await engine.seek(to: 4)
+        #expect(player.rate > 0)
+        #expect(engine.state == .playing)
+    }
+
     @Test("AE#1190: a pause during an autoplay load that returned before readiness holds the speed")
     func speedAfterPauseDuringAutoplayMountStaysPaused() throws {
         let engine = try AetherEngine()

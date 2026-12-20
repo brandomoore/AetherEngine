@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **Keep paused music paused after a seek.** The native audio path reported playing while the player was still paused, so the next play/pause command could pause it again instead of resuming.
+
 - **Build active-picture analysis on Intel Macs.** The sampler now reads half-float pixels without requiring Swift's `Float16` on Intel.
 
 - **Select HDMI passthrough per codec.** Each format can be enabled independently, including after returning to HDMI from a wireless output.

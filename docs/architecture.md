@@ -135,6 +135,8 @@ When the host app sets `LoadOptions.audioOnly`, the engine skips the video machi
 - Codecs on the `avPlayerCanDecodeAudio` whitelist hand the source URL straight to a bare `AVQueuePlayer` (`AudioAVPlayerHost`). It holds one item, and a second one only while a preloaded next item waits behind it (AE#1288).
 - Everything else is demuxed by libavformat and decoded by libavcodec into an `AVSampleBufferAudioRenderer` (`AudioPlaybackHost`).
 
+After a seek, the AVPlayer audio path reports the player's actual transport state. Seeking while paused leaves the player paused, so the next play/pause command resumes at the new position.
+
 These cases take the libavcodec route even when the codec is on the whitelist:
 
 | Case | Reason |

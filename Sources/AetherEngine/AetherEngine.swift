@@ -8968,8 +8968,10 @@ public final class AetherEngine: ObservableObject {
         // spurious pause and call host.play().
         // #292: the SW/audio hosts carry that intent through their seek window now, so read it off
         // them instead of defaulting to `.playing`. Reporting playing over a host that landed paused
-        // is half of what the #292 report describes. AVPlayer-backed audio keeps the default.
-        if let nativeHost {
+        // is half of what the #292 report describes.
+        if audioAVPlayerActive, let host = audioAVPlayerHost {
+            state = host.seekLandsPlaying ? .playing : .paused
+        } else if let nativeHost {
             reconcileNativeSeekTransport(host: nativeHost, isStarved: false)
         } else if !audioAVPlayerActive, let hostIsPlaying = softwareHost?.isPlaying ?? audioHost?.isPlaying {
             state = hostIsPlaying ? .playing : .paused
