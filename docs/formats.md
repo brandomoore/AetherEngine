@@ -1537,6 +1537,8 @@ Those runs predate the decoder in FFmpeg. The activator still runs for a rendere
 
 ### Bitstream passthrough to the receiver (tvOS, experimental)
 
+Use `LoadOptions.audioBitstreamPassthroughCodecs` to opt in per format. An empty set decodes as usual. With `.dts` but not `.dtsHD`, DTS-HD uses its core. With only `.dtsHD`, ordinary DTS stays decoded. The table below describes the two legacy shorthands.
+
 The Plozz fork keeps receiver-bound bursts out of its PCM gain and in-place audio delay buffers. Volume Boost is unavailable while the receiver decodes the stream.
 
 `LoadOptions.audioBitstreamPassthrough` sends AC-3, E-AC-3 and DTS to the receiver undecoded, so the receiver decodes the original track and shows its format. Off by default. `audioBitstreamPassthroughLossless` adds TrueHD and DTS-HD whole, for an AV receiver on the Apple TV's own HDMI output.

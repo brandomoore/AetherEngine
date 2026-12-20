@@ -22,7 +22,7 @@ extension AetherEngine {
     }
 
     func noteBitstreamOutput(hdmiOnly: Bool?) {
-        guard loadedOptions.audioBitstreamPassthrough, !loadedOptions.isLive, hdmiOnly == false else { return }
+        guard loadedOptions.sendsAnyBitstream, !loadedOptions.isLive, hdmiOnly == false else { return }
         if sessionSendsBitstream {
             // Mute the departing renderer, not the volume remembered by its replacement.
             softwareHost?.volume = 0
@@ -39,12 +39,12 @@ extension AetherEngine {
         guard !sessionSendsBitstream, !loadedOptions.isLive, !loadedOptions.audioShaping.isActive,
               loadedOptions.nativeSourcePlaybackRange == nil, videoRoute != .remoteBypass,
               let track = bitstreamTrack(audioSourceStreamIndex: nil) else { return false }
-        let policy = BitstreamPassthroughPolicy(enabled: true, lossless: loadedOptions.audioBitstreamPassthroughLossless)
+        let policy = BitstreamPassthroughPolicy(codecs: loadedOptions.audioBitstreamPassthroughCodecs)
         return policy.candidate(for: track) != nil
     }
 
     func reconcileBitstreamRoute(reason: String) {
-        guard loadedOptions.audioBitstreamPassthrough else { return }
+        guard loadedOptions.sendsAnyBitstream else { return }
         guard state != .loading, !bitstreamReanchorInFlight, !bitstreamPrepareInFlight else {
             bitstreamReconcileOwed = true
             return

@@ -2413,10 +2413,10 @@ extension AetherEngine {
     /// asked change would silently do nothing. Off at any speed but 1, which the renderer reaches by
     /// rewriting samples, and on live sessions, which the factory always decodes.
     var bitstreamPolicy: BitstreamPassthroughPolicy {
-        guard loadedOptions.audioBitstreamPassthrough, !loadedOptions.isLive, !loadedOptions.audioShaping.isActive,
+        guard loadedOptions.sendsAnyBitstream, !loadedOptions.isLive, !loadedOptions.audioShaping.isActive,
               (desiredRate ?? 1) == 1, bitstreamPolicyRouteIsHDMI,
               !(bitstreamContinuousAudio ?? BitstreamOutput.reportsMoreThanEightChannels) else { return .off }
-        return BitstreamPassthroughPolicy(enabled: true, lossless: loadedOptions.audioBitstreamPassthroughLossless,
+        return BitstreamPassthroughPolicy(codecs: loadedOptions.audioBitstreamPassthroughCodecs,
                                           checkedTransports: bitstreamCheckedTransports)
     }
 
@@ -2430,7 +2430,7 @@ extension AetherEngine {
     /// Rules on Continuous Audio Connection for this load (`BitstreamOutput.continuousAudioIsOn`), before
     /// anything reads the policy. Not during the MAT detour, whose own link reads like the setting.
     func resolveBitstreamContinuousAudio() async {
-        guard loadedOptions.audioBitstreamPassthrough, !loadedOptions.isLive, !bitstreamPrepareInFlight,
+        guard loadedOptions.sendsAnyBitstream, !loadedOptions.isLive, !bitstreamPrepareInFlight,
               !bitstreamContinuousAudioCheckRunning, BitstreamOutput.routeIsHDMI else { return }
         bitstreamContinuousAudioCheckRunning = true
         let generation = loadGeneration
@@ -2483,7 +2483,7 @@ extension AetherEngine {
 
     /// The audio track passthrough decides on, while the option is on.
     func bitstreamTrack(audioSourceStreamIndex: Int32?) -> TrackInfo? {
-        guard loadedOptions.audioBitstreamPassthrough else { return nil }
+        guard loadedOptions.sendsAnyBitstream else { return nil }
         let lookupIndex = audioSourceStreamIndex.flatMap { Int(exactly: $0) } ?? activeAudioTrackIndex
         guard let index = lookupIndex else { return nil }
         return audioTracks.first { $0.id == index }

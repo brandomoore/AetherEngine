@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **Select HDMI passthrough per codec.** Each format can be enabled independently, including after returning to HDMI from a wireless output.
+
 - **Report the active HDMI passthrough path.** `isHDMIPassthroughActive` distinguishes the bitstream renderer from ordinary stream copy without assuming receiver support.
 
 - **Restore HDMI passthrough when wireless output ends.** A reloadable session checks the selected track and receiver again without waiting for the next title.

@@ -1,5 +1,7 @@
 # Public API reference
 
+`LoadOptions.audioBitstreamPassthroughCodecs` defaults to an empty set. Choose individual `BitstreamCodec` values (`ac3`, `eac3`, `dts`, `dtsHD`, `trueHD`), or combine `BitstreamCodec.compressed` and `BitstreamCodec.lossless`. A requested format still requires a compatible HDMI route. The two boolean shorthands are deprecated.
+
 This file lists every public surface a host app uses, and the contracts where the host has to act. The README shows the shape of an integration; this file is what you check an integration against.
 
 Every public symbol is part of the [stability contract](installation.md#stability-and-versioning). `Tests/AetherEngineTests/PublicAPIDocumentationTests.swift` fails the build when a host-facing public declaration is named nowhere in the docs, so this file cannot fall behind the code unnoticed.
