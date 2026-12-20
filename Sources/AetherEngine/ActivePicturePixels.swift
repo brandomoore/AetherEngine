@@ -53,6 +53,27 @@ struct ActivePicturePixels: Sendable {
 actor ActivePictureWorker {
     static let shared = ActivePictureWorker()
 
+    // Swift does not expose Float16 on Intel Macs. Widen the binary16
+    // components directly, including signed zero, subnormals and nonfinite values.
+    nonisolated static func widenHalf(_ bits: UInt16) -> Float {
+        let sign = UInt32(bits & 0x8000) << 16
+        let exponent = UInt32(bits >> 10) & 0x1f
+        let fraction = UInt32(bits & 0x03ff)
+        if exponent == 0 {
+            return Float(bitPattern: sign | (Float(fraction) * 0x1p-24).bitPattern)
+        }
+        let widenedExponent = exponent == 31 ? 255 : exponent + (127 - 15)
+        return Float(bitPattern: sign | (widenedExponent << 23) | (fraction << 13))
+    }
+
+    private nonisolated static func component(_ bits: UInt16) -> Float {
+        #if os(macOS) && arch(x86_64)
+        widenHalf(bits)
+        #else
+        Float(Float16(bitPattern: bits))
+        #endif
+    }
+
     func analyze(_ frame: ActivePictureFrame) -> ActivePicturePixels {
         guard !Task.isCancelled else {
             return ActivePicturePixels(geometry: nil, bounds: nil, failure: .disabled)
@@ -166,9 +187,9 @@ actor ActivePictureWorker {
                         ? max(0, min(255, (raw - 16) * 255 / 219)) : raw
                 } else if halfFloat {
                     let row = base.advanced(by: py * stride).assumingMemoryBound(to: UInt16.self)
-                    let red = Float(Float16(bitPattern: row[px * 4]))
-                    let green = Float(Float16(bitPattern: row[px * 4 + 1]))
-                    let blue = Float(Float16(bitPattern: row[px * 4 + 2]))
+                    let red = component(row[px * 4])
+                    let green = component(row[px * 4 + 1])
+                    let blue = component(row[px * 4 + 2])
                     guard red.isFinite, green.isFinite, blue.isFinite else {
                         return failed(.unsupportedColor)
                     }

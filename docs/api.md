@@ -2321,7 +2321,8 @@ pixels from AVPlayer can also change its displayed pixels, persisting after tap
 removal. The serial worker instead transfers each borrowed native frame into its
 own CPU-readable buffer, at most 320 x 180, without changing the source buffer or
 its attachments. SDR uses NV12, PQ/HLG uses P010, and Dolby Vision/unknown color
-uses converted half-float RGB. Conversion runs within the existing 2 Hz/four-session
+uses converted half-float RGB. Intel Macs widen these samples in software because
+Swift's `Float16` is unavailable there. Conversion runs within the existing 2 Hz/four-session
 budget, not once per decoded frame. The borrowed source can remain full resolution;
 no extra decoder, stream, or displayed processing stage is introduced.
 

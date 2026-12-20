@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **Build active-picture analysis on Intel Macs.** The sampler now reads half-float pixels without requiring Swift's `Float16` on Intel.
+
 - **Select HDMI passthrough per codec.** Each format can be enabled independently, including after returning to HDMI from a wireless output.
 
 - **Report the active HDMI passthrough path.** `isHDMIPassthroughActive` distinguishes the bitstream renderer from ordinary stream copy without assuming receiver support.

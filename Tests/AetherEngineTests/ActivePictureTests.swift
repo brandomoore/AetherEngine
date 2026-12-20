@@ -356,6 +356,20 @@ struct ActivePictureTests {
         #expect(ActivePictureWorker.sample(image).bounds == nil)
     }
 
+    #if !(os(macOS) && arch(x86_64))
+    @Test("Intel pixel conversion matches every binary16 value")
+    func intelHalfConversion() {
+        for bits in UInt16.min...UInt16.max {
+            let expected = Float(Float16(bitPattern: bits))
+            let actual = ActivePictureWorker.widenHalf(bits)
+            if expected.isNaN ? !actual.isNaN : actual.bitPattern != expected.bitPattern {
+                Issue.record("Half-float mismatch at \(bits): \(actual) vs \(expected)")
+                return
+            }
+        }
+    }
+    #endif
+
     @Test("Half-float display pixels retain finite near-black edges")
     func halfFloat() throws {
         var buffer: CVPixelBuffer?
@@ -374,9 +388,9 @@ struct ActivePictureTests {
             let row = base.advanced(by: y * stride).assumingMemoryBound(to: UInt16.self)
             for x in 0..<320 {
                 for component in 0..<3 {
-                    row[x * 4 + component] = Float16((30..<150).contains(y) ? 0.4 : 0).bitPattern
+                    row[x * 4 + component] = (30..<150).contains(y) ? 0x3666 : 0 // binary16 0.4
                 }
-                row[x * 4 + 3] = Float16(1).bitPattern
+                row[x * 4 + 3] = 0x3c00 // binary16 1
             }
         }
         CVPixelBufferUnlockBaseAddress(image, [])
