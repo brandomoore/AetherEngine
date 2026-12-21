@@ -2674,6 +2674,7 @@ The centers are process-wide. The engine writes `MPNowPlayingInfoCenter.default(
 - Set it true only when the app owns the session outright. The engine then releases it on a genuine final teardown: `stop()`, never a reload, handoff or live retune.
 - Final means `stop()` with its default `resetDisplayCriteria: true`, or any `stop(...)` with `finalTeardown: true`. A `stop(resetDisplayCriteria: false)` alone is a handoff and keeps the session; see [Loading](#loading).
 - With several engines in one process, the last one to stop releases it. A stop while another engine is still active keeps the session and logs `[SharedOutput] ... still active, session kept`.
+- Release is asynchronous. The host can drop the engine immediately after `stop()` returns. A newer load or another active engine prevents a stale release.
 
 ### Host-managed renderer audio activation
 

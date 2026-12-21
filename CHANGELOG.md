@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- **Keep TrueHD HDMI bursts contiguous through loud passages.** Honor real cuts,
+  restart at a major sync after seeking, and finish a requested audio session
+  release even if the host drops the engine immediately after stopping.
+
 - **Send HDMI bitstreams through Remote IO.** Recheck passthrough on track switches, retry failed
   output once before decoding, and keep the renderer silent while recovering. DTS-HD can use an
   optional eight-channel transport or step down to an enabled DTS core on limited HDMI routes.
