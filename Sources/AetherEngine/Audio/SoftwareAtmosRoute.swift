@@ -28,9 +28,8 @@ enum SoftwareAtmosRoute: Equatable, Sendable {
     case pcmBed(SpatialSpeakerLayout)
     /// The rendered bed as binaural stereo PCM for headphones (`AudioShaping.binaural`).
     case binauralBed(SpatialSpeakerLayout)
-    /// AC-3, E-AC-3 or DTS wrapped into IEC 61937 bursts for the receiver to decode
-    /// (`SoftwareBitstreamPassthrough`), played as stereo PCM at `sampleRate`.
-    case bitstream(sampleRate: Int)
+    /// IEC 61937 carrier width, not the speaker count in the encoded track.
+    case bitstream(sampleRate: Int, channels: Int)
 
     /// The route for a track. `confirmedJOC` is whether the first E-AC-3 packets carry the JOC flag
     /// (a container does not declare it reliably, so the host reads it off the stream). `shapesBed` is

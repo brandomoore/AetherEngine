@@ -298,7 +298,7 @@ struct AudioPlaybackHostJoinTests {
 
     @Test("routesJoin: no join on the bitstream route, even into the same one", .timeLimit(.minutes(3)))
     func bitstreamRoutesNeverJoin() {
-        let bursts = SoftwareAtmosRoute.bitstream(sampleRate: 48_000)
+        let bursts = SoftwareAtmosRoute.bitstream(sampleRate: 48_000, channels: 2)
         #expect(AudioPlaybackHost.routesJoin(current: (.pcm, false), next: (.pcm, false)))
         #expect(!AudioPlaybackHost.routesJoin(current: (bursts, false), next: (bursts, false)))
         #expect(!AudioPlaybackHost.routesJoin(current: (bursts, false), next: (.pcm, false)))
@@ -311,7 +311,7 @@ struct AudioPlaybackHostJoinTests {
         let host = AudioPlaybackHost()
         defer { host.stop() }
         // Both items read as bursts at the same rate, the one case a route comparison alone would join.
-        let bursts = SoftwareAtmosRoute.bitstream(sampleRate: 44_100)
+        let bursts = SoftwareAtmosRoute.bitstream(sampleRate: 44_100, channels: 2)
         host.loadedRouteOverrideForTesting = bursts
         host.joinRouteOverrideForTesting = (bursts, false)
         try await host.load(demuxer: try openFLAC(seconds: 2), startPosition: nil, audioSourceStreamIndex: nil)

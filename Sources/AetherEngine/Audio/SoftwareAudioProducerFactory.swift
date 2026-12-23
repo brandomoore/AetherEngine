@@ -49,7 +49,7 @@ struct SoftwareAudioProducerFactory {
                     let producer = try SoftwareBitstreamPassthrough(stream: stream, codec: codec)
                     EngineLog.emit("\(logPrefix) audio: \(codec) goes to the receiver as IEC 61937 at "
                                    + "\(producer.outputSampleRate) Hz", category: .swPlayback)
-                    return (producer, .bitstream(sampleRate: producer.outputSampleRate))
+                    return (producer, .bitstream(sampleRate: producer.outputSampleRate, channels: codec.channels))
                 } catch {
                     EngineLog.emit("\(logPrefix) audio: bitstream passthrough unavailable (\(error))",
                                    category: .swPlayback)

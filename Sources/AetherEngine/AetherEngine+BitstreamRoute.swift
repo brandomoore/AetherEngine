@@ -14,12 +14,18 @@ extension AetherEngine {
             && !bitstreamReanchorInFlight && (desiredRate ?? 1) == 1
     }
 
-    /// Whether the audio playing now leaves as IEC 61937 bursts.
-    var sessionSendsBitstream: Bool {
-        if let host = softwareHost, case .bitstream = host.audioRoute { return true }
-        if let host = audioHost, case .bitstream = host.audioRoute { return true }
-        return false
+    /// The active producer's IEC 61937 channel count after fallback, not the receiver's speaker layout.
+    public var hdmiPassthroughCarrierChannels: Int? {
+        isHDMIPassthroughActive ? sessionCarrierChannels : nil
     }
+
+    private var sessionCarrierChannels: Int? {
+        if let host = softwareHost, case .bitstream(_, let channels) = host.audioRoute { return channels }
+        if let host = audioHost, case .bitstream(_, let channels) = host.audioRoute { return channels }
+        return nil
+    }
+
+    var sessionSendsBitstream: Bool { sessionCarrierChannels != nil }
 
     func noteBitstreamOutput(hdmiOnly: Bool?) {
         guard loadedOptions.sendsAnyBitstream, !loadedOptions.isLive, hdmiOnly == false else { return }

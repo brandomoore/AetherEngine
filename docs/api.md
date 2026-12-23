@@ -8,6 +8,8 @@ transports. Stereo checks the HDMI clock even when TrueHD is also selected.
 `LoadOptions.audioBitstreamDTSHDHighBitRate` opts DTS-HD into eight-channel HDMI transport.
 It defaults to false and has no effect without `.dtsHD`. Keep the audio session untouched during
 passthrough. `isHDMIPassthroughActive` reports the selected output path, not receiver confirmation.
+`hdmiPassthroughCarrierChannels` reports the active producer's two- or eight-channel transport
+after fallback, or nil when passthrough is inactive. It does not count speakers.
 See [HDMI requirements and failure handling](formats.md#bitstream-passthrough-to-the-receiver-tvos-experimental).
 
 `LoadOptions.audioBitstreamPassthroughCodecs` defaults to an empty set. Choose individual `BitstreamCodec` values (`ac3`, `eac3`, `dts`, `dtsHD`, `trueHD`), or combine `BitstreamCodec.compressed` and `BitstreamCodec.lossless`. A requested format still requires a compatible HDMI route. The two boolean shorthands are deprecated.
