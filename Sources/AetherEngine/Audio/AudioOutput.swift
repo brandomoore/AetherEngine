@@ -283,15 +283,31 @@ final class AudioOutput: @unchecked Sendable {
     }
     private var _onBurstOutputFailed: (@Sendable (BurstOutputFailure) -> Void)?  // guarded by lock
 
+    /// Remote IO runs, also through a pause. False once it is lost or did not start.
+    var burstOutputRuns: Bool {
+        #if os(iOS) || os(tvOS)
+        lock.lock(); defer { lock.unlock() }
+        return burstOutput != nil
+        #else
+        return false
+        #endif
+    }
+
     #if os(iOS) || os(tvOS)
     /// AE#1302: the bursts' second way out, decided on the first burst buffer and built off `lock`
     /// (an IPC round trip and a ring of megabytes). Until it is attached, bursts wait
     /// in `burstOutputPending`. All guarded by `lock`.
     private var burstOutput: RemoteIOBurstOutput?
+    private var _namesBurstMediaClock = false
     private var burstOutputDecided = false
     private var burstOutputBuilding = false
     private var burstOutputPending: [CMSampleBuffer] = []
     private var burstOutputRetired = false
+
+    /// `BitstreamPassthroughPolicy.namesMediaClock`, set before the first burst.
+    func setNamesBurstMediaClock(_ value: Bool) {
+        lock.lock(); _namesBurstMediaClock = value; lock.unlock()
+    }
 
     /// Called with `lock` held, for every burst buffer the renderer gets.
     private func mirrorBurstLocked(_ buffer: CMSampleBuffer) {
@@ -314,9 +330,10 @@ final class AudioOutput: @unchecked Sendable {
         let rate = asbd.mSampleRate
         let timebase = synchronizer.timebase
         let latency = AudioRouteDescription.routeCache.outputLatency ?? 0
+        let namesMediaClock = _namesBurstMediaClock && channels > 2
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let built = RemoteIOBurstOutput(channels: channels, sampleRate: rate, timebase: timebase,
-                                            outputLatency: latency)
+                                            outputLatency: latency, namesMediaClock: namesMediaClock)
             guard let self else { built?.stop(); return }
             self.attachBurstOutput(built)
         }

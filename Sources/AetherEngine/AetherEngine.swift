@@ -802,6 +802,9 @@ public final class AetherEngine: ObservableObject {
     /// Assigned before `sourceVideoFormat` / `sourceDVProfile`, so their publisher callbacks read it current.
     public internal(set) var sourceDVBLCompatID: Int? = nil
 
+    /// `HEVCDolbyVision.opensProfile5` for the loaded source: whether its Profile 5 may move to the software host.
+    var sourceOpensProfile5InSoftware = false
+
     /// AE#532: the profile the loaded source's own RPU reports, when the record was contradicted enough
     /// to be worth checking (`DolbyVisionRecordAudit`). nil for every other source, including one whose
     /// RPU could not be read. Held for the same reason as `sourceDVBLCompatID`: a reload has to judge the
@@ -3290,6 +3293,13 @@ public final class AetherEngine: ObservableObject {
     /// steps down to its core): the next
     /// reconcile rebuilds even though the track stays on passthrough.
     var bitstreamTransportChangedUnderHost = false
+    /// What was refused when the built producer's transport stepped down to the next one or to decoding, until a rebuild
+    /// takes it along. Other rebuilds (Remote IO lost, an interruption's end) ask tvOS afresh.
+    var bitstreamStepDownRefusals: Set<BitstreamTransport> = []
+    /// The same, handed to the one load that rebuild starts. That load would ask for them again, build the
+    /// same producer and rebuild forever. Set right before the rebuild and cleared after it, so no other
+    /// title's load can take it.
+    var bitstreamRefusedForRebuild: Set<BitstreamTransport> = []
     /// Remote IO failures under bursts for one source (`noteBitstreamOutputFailure`). Not cleared per load,
     /// since the rebuild it asks for is a load of the same source.
     var bitstreamOutputFailures: (source: String, count: Int)?
@@ -5257,6 +5267,9 @@ public final class AetherEngine: ObservableObject {
     var bitstreamReconcileOwed = false
     /// The MAT detour is playing (`BitstreamOutput.prepare`). Its own route changes are no news.
     var bitstreamPrepareInFlight = false
+    /// The load that prepare belongs to.
+    var bitstreamPrepareGeneration: UInt64?
+    let bitstreamEngineID = UUID()
     /// The bursts were stopped for a speed other than 1, so speed 1 brings them back. Item-scoped, like
     /// `desiredRate`.
     var bitstreamYieldedToSpeed = false
@@ -6034,7 +6047,9 @@ public final class AetherEngine: ObservableObject {
         loadedOptions = options
         nativeHost?.authoredPlaybackRange = nil
         nativeHost?.authoredMountPending = false
-        bitstreamCheckedTransports = [:]
+        bitstreamCheckedTransports = Dictionary(uniqueKeysWithValues: bitstreamRefusedForRebuild.map { ($0, false) })
+        bitstreamRefusedForRebuild = []
+        bitstreamStepDownRefusals = []
         bitstreamTransportChangedUnderHost = false
         bitstreamRemoteIORetryOwed = false
         // Kept across a rebuild of the same source, which is what the first failure asks for.
@@ -6641,6 +6656,8 @@ public final class AetherEngine: ObservableObject {
         // the criteria handshake; see panelHDRAfterHandshake below).
         // The capability pair is assigned before its publishing peers so their sinks read it current.
         sourceDVBLCompatID = detectedDVBLCompatIDNum
+        sourceOpensProfile5InSoftware = probe.stream(at: probe.videoStreamIndex)
+            .map { HEVCDolbyVision.opensProfile5(stream: $0) } ?? false
         sourceDolbyVisionBaseLayerPresentable = detectedDVBaseLayerPresentable
         // Before `sourceDVProfile`: its sinks may read `sessionDolbyVisionHandling`, which needs both.
         sourceDolbyVisionRPUProfile = detectedDVRPUProfile
@@ -7328,8 +7345,8 @@ public final class AetherEngine: ObservableObject {
         // (libavcodec), which decodes these profiles. VOD only for H.264 / HEVC: forced-native live keeps its
         // verified path, and broadcast H.264 / HEVC is HW-decodable. AV1 is judged on live too (audit HLS-5).
         // Apple Silicon HW-decodes these, so the probe keeps them native.
-        // #176: DV Profile 5 is exempt inside the policy; the raw-hvcC probe misjudges the dvh1 route and the
-        // software path decodes IPT-PQ-c2 with a green/purple cast, so P5 must stay native unconditionally.
+        // #176: DV Profile 5 is exempt inside the policy; the raw-hvcC probe misjudges the dvh1 route, and
+        // libavcodec, which this gate falls back to, shows IPT-PQ-c2 with a green/purple cast.
         if !useSoftwarePath, probeOpened,
            VideoRoutingPolicy.consultsUndecodableFormatGate(codecID: detectedCodecID, isLive: options.isLive),
            let vStream = probe.stream(at: probe.videoStreamIndex),
@@ -7512,8 +7529,9 @@ public final class AetherEngine: ObservableObject {
            let vStream = probe.stream(at: probe.videoStreamIndex), let cp = vStream.pointee.codecpar {
             let receiverHoldsRoute = airPlayVideoReceiver || Self.forceAirPlayTranscodeRouteForTesting
             let receiverUID = Self.currentAirPlayReceiverUID()
-            let cannotRepresent = Self.dvConfig(stream: vStream).map {
-                VideoRoutingPolicy.softwarePathCannotRepresent(
+            // The encoder has no display management, so an RPU on the frame does not help it.
+            let decodesToIPT = Self.dvConfig(stream: vStream).map {
+                VideoRoutingPolicy.decodesToIPT(
                     codecID: detectedCodecID, dvProfile: correctedDVProfile ?? $0.profile,
                     dvBlCompatID: $0.blCompatID, presentsDolbyVisionBaseLayer: presentsDolbyVisionBaseLayer)
             } ?? false
@@ -7525,7 +7543,7 @@ public final class AetherEngine: ObservableObject {
                 hostAskedForSoftware: options.preferredDecodePath == .software,
                 softwareOnlyStage: dualLayerDecision.isTaken || multiviewCarriage || containerStereoType != nil
                     || sourceUpscalePlan != nil || sourceVideoProcessingPlan != nil,
-                softwareCannotRepresent: cannotRepresent)
+                softwareCannotRepresent: decodesToIPT)
             let decision = AirPlayTranscodeDecision.decide(
                 enabled: true, source: source,
                 refusals: receiverUID.flatMap { airPlayReceiversRefusingTranscode[$0] }?
@@ -7589,7 +7607,8 @@ public final class AetherEngine: ObservableObject {
             let cannotRepresent = vStream.flatMap { Self.dvConfig(stream: $0) }.map {
                 VideoRoutingPolicy.softwarePathCannotRepresent(
                     codecID: detectedCodecID, dvProfile: correctedDVProfile ?? $0.profile,
-                    dvBlCompatID: $0.blCompatID, presentsDolbyVisionBaseLayer: presentsDolbyVisionBaseLayer)
+                    dvBlCompatID: $0.blCompatID, presentsDolbyVisionBaseLayer: presentsDolbyVisionBaseLayer,
+                    opensProfile5: sourceOpensProfile5InSoftware)
             } ?? false
             if cannotRepresent {
                 EngineLog.emit("[AetherEngine] bitstream passthrough: \(passthroughCodec) stays decoded, the "
@@ -7611,10 +7630,8 @@ public final class AetherEngine: ObservableObject {
         // and the refute probe decodes a real sample, which is work worth showing.
         recordStartupCheckpoint(.routed, generation: startupGen)
 
-        // #176 follow-up: IPT-only DV (HEVC P5, AV1 P10.0) must never start on the software path; the
-        // decoded IPT-PQ-c2 signal renders as YCbCr (green/purple cast). AV1 P10.0 without HW AV1 decode
-        // has no native fallback (AVPlayer HLS requires HW AV1), and HEVC P5 reaches here only off
-        // forward-only sources the native path cannot serve. Fail fast instead of playing wrong color.
+        // #176 follow-up: Profile 5 the software host cannot open (`HEVCDolbyVision.opensProfile5`), and Profile 20, would
+        // render as YCbCr (green/purple cast) there. Fail fast instead of playing wrong color.
         if useSoftwarePath, probeOpened,
            let vStream = probe.stream(at: probe.videoStreamIndex),
            let dvConfig = Self.dvConfig(stream: vStream),
@@ -7624,11 +7641,12 @@ public final class AetherEngine: ObservableObject {
                // carry. Its base layer is plain HEVC and decodes correctly.
                dvProfile: correctedDVProfile ?? dvConfig.profile,
                dvBlCompatID: dvConfig.blCompatID,
-               presentsDolbyVisionBaseLayer: presentsDolbyVisionBaseLayer) {
+               presentsDolbyVisionBaseLayer: presentsDolbyVisionBaseLayer,
+               opensProfile5: sourceOpensProfile5InSoftware) {
             closeFailedLoadLiveIngest()
             probe.markClosed()
             BlockingWork.detached { [probe] in probe.close() }
-            let profileLabel = detectedCodecID == AV_CODEC_ID_AV1 ? "10.0" : "5"
+            let profileLabel = "\(correctedDVProfile ?? dvConfig.profile)"
             EngineLog.emit(
                 "[AetherEngine] DV Profile \(profileLabel) routed to the software path; IPT-PQ-c2 has "
                 + "no compatible base layer and would render green/purple, failing fast (#176)",
@@ -9224,6 +9242,7 @@ public final class AetherEngine: ObservableObject {
         resetDynamicRangeState(publishing: !keepsPublishedDynamicRange)
         videoFormat = .sdr
         sourceDVBLCompatID = nil
+        sourceOpensProfile5InSoftware = false
         sourceDolbyVisionBaseLayerPresentable = false
         sourceVideoFormat = .sdr
         sourceDVProfile = nil
@@ -11409,9 +11428,10 @@ public enum AetherEngineError: Error, LocalizedError {
     /// custom `IOReader`, which has no playlist URL for the engine to ingest from: re-point the reader,
     /// or hand the playlist URL to `load(url:)` (with `isLive: true`) and let the engine route it.
     case hlsPlaylistOnRawLivePath
-    /// #176 follow-up: HEVC P5 / AV1 P10.0 carry only an IPT-PQ-c2 signal (no compatible base layer);
-    /// the software path would decode it as YCbCr (green/purple cast), so the load fails instead.
-    /// AV1 P10.0 requires hardware AV1 decode; HEVC P5 requires a seekable source for the native path.
+    /// #176 follow-up: Dolby Vision without a base layer that the software path cannot show, so the load
+    /// fails instead of rendering green and purple. That is Profile 20, and a Profile 5 VideoToolbox does not
+    /// open there: no HEVC hardware decode, parameter sets only in-band or in Annex-B, or a VUI that names a
+    /// YCbCr matrix or no full range. Such a Profile 5 needs a seekable source, for the native path.
     case dolbyVisionUnplayableOnSoftwarePath(profile: String)
     /// AE#460: `reloadAtCurrentPosition(applying:)` was handed a change to a `LoadOptions` field
     /// that names the session rather than tunes it. The session is untouched and still playing;

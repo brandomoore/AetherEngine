@@ -336,6 +336,7 @@ final class SoftwarePlaybackHost {
     func displayedFrame() -> CVPixelBuffer? {
         if #available(visionOS 1.1, *),
            let shown = renderer.displayLayer.sampleBufferRenderer.displayedPixelBuffer() {
+            renderer.restoreDolbyVision(onShown: shown)
             return shown
         }
         return renderer.lastEnqueuedFrame
@@ -358,6 +359,8 @@ final class SoftwarePlaybackHost {
     var objectAudioActivity: ObjectAudioActivity? { audioDecoder?.objectAudioActivity }
     /// How this session's audio reaches the renderer (`SoftwareAtmosRoute`), for the logs and the tests.
     private(set) var audioRoute: SoftwareAtmosRoute = .pcm
+    /// `AudioOutput.burstOutputRuns`.
+    var burstOutputRuns: Bool { audioOutput?.burstOutputRuns ?? false }
     /// The route needs `AtmosOutputActivator` (`SoftwareAtmosRoute.takesAtmosOutputActivator`).
     private(set) var audioRouteTakesAtmosActivator = false
     /// The host's object-audio setting, set before `load`. Anything but `.off` lets Atmos tracks reach
@@ -392,7 +395,7 @@ final class SoftwarePlaybackHost {
     /// session opens. Read by the engine after `load` for `AetherEngine.dynamicRangeState`.
     private(set) var presentedVideoFormat: VideoFormat = .sdr
 
-    /// Whether `decoder` puts an AV1 Profile 10.1 RPU on the frames it decodes from `stream`. Both AV1
+    /// Whether `decoder` puts an AV1 Profile 10 RPU on the frames it decodes from `stream`. Both AV1
     /// decoders do, under the same tests they open with: VideoToolbox where it decodes AV1
     /// (`HardwareVideoDecoder.decodesAV1DolbyVision`), libavcodec everywhere else and under
     /// `decodesAV1DolbyVisionInSoftware`. `attachEnabled` off leaves every frame without one.
@@ -402,11 +405,24 @@ final class SoftwarePlaybackHost {
     ) -> Bool {
         guard AV1DolbyVisionRPU.attachEnabled else { return false }
         switch decoder {
-        case is HardwareVideoDecoder: return HardwareVideoDecoder.decodesAV1DolbyVision(stream: stream)
-        case is SoftwareVideoDecoder: return AV1DolbyVisionRPU.carriesProfile10_1(stream: stream)
+        case let hardware as HardwareVideoDecoder:
+            return HardwareVideoDecoder.decodesAV1DolbyVision(stream: stream)
+                && AV1DolbyVisionRPU.kind(stream: stream, baseLayerOnly: hardware.presentsAV1BaseLayer) != nil
+        case let software as SoftwareVideoDecoder:
+            return AV1DolbyVisionRPU.kind(stream: stream, baseLayerOnly: software.presentsAV1BaseLayer) != nil
         default: return false
         }
     }
+
+    /// Whether `decoder` puts the RPU of an HEVC stream on its frames. Asked before the
+    /// decoder opens, under the test it opens with.
+    nonisolated static func decoderCarriesHEVCDolbyVision(
+        _ decoder: any VideoDecodingPipeline,
+        stream: UnsafeMutablePointer<AVStream>
+    ) -> Bool {
+        (decoder as? HardwareVideoDecoder)?.wantsHEVCDolbyVision == true && HEVCDolbyVision(stream: stream) != nil
+    }
+
     private var vodPacketReadAhead: SoftwarePacketReadAhead?
     /// Forward-only ordinary Live source; held until both source and parked-video cleanup finish.
     private var directLiveReadAhead: DirectLiveAudioReadAhead?
@@ -1689,6 +1705,11 @@ final class SoftwarePlaybackHost {
                 stereo3DType: streamStereo3DType
             )
             videoDecoder = chosen
+            // On every display. A television without Dolby Vision needs it as well: on an Apple TV into an HDR10
+            // set the frames with the RPU matched AVPlayer's picture, and the bare base layer came out brighter.
+            // Profile 5 has no base layer, so the option cannot take it away there.
+            (chosen as? HardwareVideoDecoder)?.wantsHEVCDolbyVision = HEVCDolbyVision(stream: vStream)?.kind == .ipt
+                || dolbyVisionHandling.resolved(forDolbyVisionProfile: dvProfile) == .automatic
             #if DualLayerDolbyVision
             if let dual = chosen as? DualLayerVideoDecoder {
                 // An in-band primary open failure (no hvcC to open from) leaves nothing to show. Surface it
@@ -1719,15 +1740,19 @@ final class SoftwarePlaybackHost {
                 )
             }
         } else if HardwareVideoDecoder.decodesAV1DolbyVision(stream: vStream) {
-            // AV1 Dolby Vision 10.1: AVFoundation drops the RPU, so the Dolby Vision is only reachable
+            // AV1 Dolby Vision 10.1 and 10.4: AVFoundation drops the RPU, so the Dolby Vision is only reachable
             // from a host that decodes the frame and attaches it (AV1DolbyVisionRPU).
             videoDecoder.close()
             videoDecoder = HardwareVideoDecoder()
             EngineLog.emit(
-                "[SWHost] selected HardwareVideoDecoder (VT AV1, Dolby Vision 10.1 RPU attached) for codec_id="
+                "[SWHost] selected HardwareVideoDecoder (VT AV1 Dolby Vision) for codec_id="
                 + "\(vStream.pointee.codecpar?.pointee.codec_id.rawValue ?? 0)",
                 category: .swPlayback
             )
+        } else if HEVCDolbyVision(stream: vStream)?.kind == .ipt {
+            // libavcodec would drop the RPU and show the IPT as YCbCr. The routing keeps such a stream away
+            // (`softwarePathCannotRepresent`); this is for one whose session VideoToolbox refused since.
+            throw AetherEngineError.dolbyVisionUnplayableOnSoftwarePath(profile: "5")
         } else if !(videoDecoder is SoftwareVideoDecoder) {
             videoDecoder.close()
             videoDecoder = SoftwareVideoDecoder()
@@ -1737,6 +1762,11 @@ final class SoftwarePlaybackHost {
                 category: .swPlayback
             )
         }
+
+        let presentsAV1BaseLayer = dolbyVisionHandling.resolved(
+            forDolbyVisionProfile: configuredDVProfile ?? AetherEngine.dvProfile(stream: vStream)) == .baseLayerOnly
+        (videoDecoder as? HardwareVideoDecoder)?.presentsAV1BaseLayer = presentsAV1BaseLayer
+        (videoDecoder as? SoftwareVideoDecoder)?.presentsAV1BaseLayer = presentsAV1BaseLayer
 
         // The parser is lazy and producer-owned; this copies only stream configuration. The
         // observer must be installed before open so libavcodec propagates opaque identities.
@@ -1775,14 +1805,14 @@ final class SoftwarePlaybackHost {
         // Flip display layer into HDR mode before frames arrive; without this preferredDynamicRange stays .standard and PQ/HLG renders desaturated.
         if let codecpar = vStream.pointee.codecpar {
             let trc = codecpar.pointee.color_trc
-            let sourceIsHDR = trc == AVCOL_TRC_SMPTE2084 || trc == AVCOL_TRC_ARIB_STD_B67
             // An RPU on the frame is what makes the system present Dolby Vision rather than the PQ base:
             // the dual-layer route attaches the composed frame's, and either AV1 decoder a 10.1's.
             presentedVideoFormat = AetherEngine.softwareRouteVideoFormat(
                 transfer: trc,
                 attachesDolbyVisionRPU: decodesDualLayer
-                    || Self.decoderAttachesAV1DolbyVisionRPU(videoDecoder, stream: vStream))
-            if sourceIsHDR {
+                    || Self.decoderAttachesAV1DolbyVisionRPU(videoDecoder, stream: vStream)
+                    || Self.decoderCarriesHEVCDolbyVision(videoDecoder, stream: vStream))
+            if presentedVideoFormat != .sdr {
                 renderer.setHDROutput(true)
                 EngineLog.emit(
                     "[SWHost] HDR mode ON on display layer (transfer=\(trc.rawValue))",
@@ -1859,7 +1889,14 @@ final class SoftwarePlaybackHost {
                                category: .swPlayback)
             }
         } else {
+            let carriedDolbyVision = Self.decoderCarriesHEVCDolbyVision(videoDecoder, stream: vStream)
             try videoDecoder.open(stream: vStream, onFrame: onFrame)
+            // The device refused the Dolby Vision session and the decoder opened the base layer.
+            if carriedDolbyVision, !Self.decoderCarriesHEVCDolbyVision(videoDecoder, stream: vStream),
+               let transfer = vStream.pointee.codecpar?.pointee.color_trc {
+                presentedVideoFormat = AetherEngine.softwareRouteVideoFormat(
+                    transfer: transfer, attachesDolbyVisionRPU: false)
+            }
         }
 
         videoDecoder.onFirstHDR10PlusDetected = { [weak self] in
@@ -1978,6 +2015,9 @@ final class SoftwarePlaybackHost {
         // AudioOutput owns the AVSampleBufferRenderSynchronizer (master clock). Created unconditionally: video-only previously got no clock (frozen frame, currentTime=0). Layer attached in play() after the engine hangs it in the view hierarchy (attaching free-floating fails FigVideoQueueRemote -12080 on tvOS 26+).
         let audioOutput = AudioOutput(retainsAudioForLiveSync: !isLive, supportsVideoGain: producesGainPCM)
         audioOutput.onBurstOutputFailed = bitstreamOutputFailed
+        #if os(iOS) || os(tvOS)
+        audioOutput.setNamesBurstMediaClock(bitstreamPassthrough.namesMediaClock)
+        #endif
         self.audioOutput = audioOutput
         if case .bitstream = audioRoute { audioOutput.keepsBurstsAcrossPause = true }
         renderer.setTimeline(audioOutput.timeline)   // AE#395

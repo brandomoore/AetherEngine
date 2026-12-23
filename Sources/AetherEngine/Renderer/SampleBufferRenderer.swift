@@ -2,6 +2,7 @@ import Foundation
 import AVFoundation
 import CoreMedia
 import CoreVideo
+import IOSurface
 
 /// Video renderer using AVSampleBufferDisplayLayer for optimal frame pacing.
 ///
@@ -431,6 +432,25 @@ final class SampleBufferRenderer: @unchecked Sendable {
         let settled = _displaySize
         reorderLock.unlock()
         if let settled { observer?(settled) }
+    }
+
+    private var dolbyVisionBySurface: [(surface: IOSurfaceID, dolbyVision: CFDictionary)] = []
+
+    /// Puts back on `shown` what the readback dropped of a Dolby Vision frame: its RPU and its colour tags.
+    /// A Profile 5 still without them is shown as YCbCr, green and purple.
+    func restoreDolbyVision(onShown shown: CVPixelBuffer) {
+        guard let surface = CVPixelBufferGetIOSurface(shown)?.takeUnretainedValue() else { return }
+        let id = IOSurfaceGetID(surface)
+        reorderLock.lock()
+        let attachments = dolbyVisionBySurface.last { $0.surface == id }?.dolbyVision
+        reorderLock.unlock()
+        if let attachments { CVBufferSetAttachments(shown, attachments, .shouldPropagate) }
+    }
+
+    /// The propagated attachments of a frame with an RPU, nil for every other frame.
+    static func dolbyVisionAttachments(of buffer: CVPixelBuffer) -> CFDictionary? {
+        guard CVBufferCopyAttachment(buffer, DoviDisplayMetadata.rpuDataKey as CFString, nil) != nil else { return nil }
+        return CVBufferCopyAttachments(buffer, .shouldPropagate)
     }
 
     /// #489: the gravity is a construction parameter, not something a caller assigns afterwards.
@@ -1053,7 +1073,10 @@ final class SampleBufferRenderer: @unchecked Sendable {
         heldHandovers.removeAll()
         heldFloorPromise = nil
         _pendingPresentation.removeAll()
-        if removingDisplayedImage { _lastEnqueuedFrame = nil }
+        if removingDisplayedImage {
+            _lastEnqueuedFrame = nil
+            dolbyVisionBySurface.removeAll(keepingCapacity: true)
+        }
         _activePictureFrame = nil
         activePictureTimeline.invalidate()
         // #407: the next frame handed over will not follow the last one, so the gap between them is
@@ -1182,6 +1205,14 @@ final class SampleBufferRenderer: @unchecked Sendable {
         target.enqueue(sampleBuffer)
         let accepted = queueFlushReasonNow() == nil
         reorderLock.lock()
+        if let surface = CVPixelBufferGetIOSurface(outputBuffer)?.takeUnretainedValue() {
+            let id = IOSurfaceGetID(surface)
+            dolbyVisionBySurface.removeAll { $0.surface == id }
+            if let attachments = Self.dolbyVisionAttachments(of: outputBuffer) {
+                dolbyVisionBySurface.append((id, attachments))
+                if dolbyVisionBySurface.count > 32 { dolbyVisionBySurface.removeFirst() }
+            }
+        }
         _lastEnqueuedFrame = pixelBuffer
         if accepted, let analysisGeneration,
            analysisGeneration == activePictureTimeline.generation(at: pts.seconds), pts.isNumeric,

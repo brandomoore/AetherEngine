@@ -1,5 +1,10 @@
 # Public API reference
 
+On tvOS `LoadOptions.audioBitstreamDecodesDTSX` keeps DTS:X off stereo transports.
+`LoadOptions.audioBitstreamMediaClock` requires the `BitstreamMediaClock` trait
+(`OptionalComponent.bitstreamMediaClock`). This fork uses it only on eight-channel
+transports. Stereo checks the HDMI clock even when TrueHD is also selected.
+
 `LoadOptions.audioBitstreamDTSHDHighBitRate` opts DTS-HD into eight-channel HDMI transport.
 It defaults to false and has no effect without `.dtsHD`. Keep the audio session untouched during
 passthrough. `isHDMIPassthroughActive` reports the selected output path, not receiver confirmation.

@@ -124,6 +124,7 @@ Notes:
 | `AudioDecoderOptions.swift` | How every audible FFmpeg audio decoder opens: AC-3 and E-AC-3 without the stream's dynamic range compression (`drc_scale` 0), as Apple's decoder plays them. |
 | `AudioOutput.swift` | Software path: `AVSampleBufferAudioRenderer` + synchronizer (master clock). |
 | `RemoteIOBurstOutput.swift` | HDMI passthrough: buffers IEC 61937 bursts against the playback clock, drives Remote IO and monitors the session. |
+| `HDMIClockCheck.swift` | Checks the output clock before stereo bitstream playback. |
 | `AudioDelayBuffer.swift` | Bounded source-timed PCM history and sample-boundary cropping for audio-only sync correction. |
 | `AACSampleTimeline.swift` | AAC sample timestamp corrections. |
 | `LegacyHLSGainCursor.swift` | Reads selected HLS audio for gain. |
@@ -269,6 +270,7 @@ Notes:
 | `HDR10StaticMetadata.swift` | AE#957: builds and describes the two HDR10 attachments (mastering display, content light level) in Core Video's byte layout. |
 | `AlternativeTransferSEI.swift` | AE#839: reads the `alternative_transfer_characteristics` SEI that names HLG behind a backward-compatible VUI. |
 | `AV1DolbyVisionRPU.swift` | The Dolby Vision RPU from an AV1 T.35 metadata OBU (Profile 10), attached to decoded frames for the system's DV display management. |
+| `HEVCDolbyVision.swift` | Selects compatible HEVC Dolby Vision profiles for hardware decode on the software host. |
 | `DualLayerRouteDecision.swift` | Whether a Profile 7 load takes the dual-layer route or stays native, and why. Pure, logged once per source. |
 | `UpscalingFrameHandler.swift` | Runs the upscale stage (#846), or the HDR10 pass-through probe (AE#957), on every decoded frame; a nil from the stage delivers the original. The picture processing stage (#957) is wrapped the same way in `SoftwarePlaybackHost`, which also hands it the frame's HDR10+ flag. |
 

@@ -274,6 +274,7 @@ extension AetherEngine {
         return SessionOptionCorrection.decodePathRefusal(
             routedSoftware: playbackBackend == .software, preferred: proposed.preferredDecodePath,
             codecID: lastDetectedVideoCodec, dvProfile: profile, dvBLCompatID: sourceDVBLCompatID,
+            opensProfile5: sourceOpensProfile5InSoftware,
             presentsDolbyVisionBaseLayer: VideoRoutingPolicy.requestsDolbyVisionBaseLayer(
                 handling: resolvedDolbyVisionHandling(proposed.dolbyVisionHandling, foldsFEL: proposed.foldsDolbyVisionFEL),
                 codecID: lastDetectedVideoCodec, dvProfile: profile
@@ -335,9 +336,9 @@ public enum SessionReloadRefusal: String, Sendable, Equatable, CustomStringConve
     /// A custom `IOReader` source that reported itself non-seekable. The rebuild reopens the
     /// retained reader at the current position, which a forward-only origin cannot serve.
     case customSourceNotSeekable
-    /// AE#461: the correction would move the session onto the software path, and this source's only
-    /// signal is IPT-PQ-c2 (HEVC Profile 5, AV1 Profile 10.0), which has no compatible base layer.
-    /// The software decoders hand that signal on as YCbCr, so the picture would render green/purple.
+    /// AE#461: the correction would move the session onto the software path, and this source is
+    /// Dolby Vision without a base layer that it cannot show there: Profile 20, or a Profile 5 VideoToolbox
+    /// does not open on the software host. The picture would render green and purple.
     /// Reached only from `reloadAtCurrentPosition(applying:)`, and only when the proposal moves a
     /// native session across; a session already on the software path is not moved by it.
     case softwarePathCannotRepresentSource
@@ -495,6 +496,7 @@ enum SessionOptionCorrection {
         codecID: AVCodecID,
         dvProfile: Int?,
         dvBLCompatID: Int?,
+        opensProfile5: Bool,
         presentsDolbyVisionBaseLayer: Bool = false,
         isLive: Bool,
         hasCompanionAudioReader: Bool
@@ -505,7 +507,8 @@ enum SessionOptionCorrection {
 
         if VideoRoutingPolicy.softwarePathCannotRepresent(
             codecID: codecID, dvProfile: dvProfile, dvBlCompatID: dvBLCompatID,
-            presentsDolbyVisionBaseLayer: presentsDolbyVisionBaseLayer) {
+            presentsDolbyVisionBaseLayer: presentsDolbyVisionBaseLayer,
+            opensProfile5: opensProfile5) {
             return .softwarePathCannotRepresentSource
         }
         // The companion reader exists only for a video-only live variant (the resolver spins one up
@@ -648,7 +651,7 @@ enum SessionOptionCorrection {
         "omitCriteriaColorExtensions", "suppressDisplayCriteria", "displayCriteriaOwner", "httpHeaders", "decryption", "nativeVideoFrameDiagnostics", "nativeVideoFrameRecovery", "hostRetriesExhaustedLiveReplay",
         "keepDvh1TagWithoutDV", "forceDolbyVisionOnNonDVDisplay", "preferHDR10PlusOverForcedDolbyVision", "dolbyVisionHandling", "hdr10PlusHandling", "untaggedVideoColor", "preferDualLayerDolbyVision", "dualLayerRoute", "foldsDolbyVisionFEL", "upscalesLowResolutionVideo", "upscaleScaler", "upscalesFullHDVideo", "limitsUpscalingTo720p", "ewaLanczos", "videoProcessing", "matchContentEnabled",
         "panelIsInHDRMode", "attemptsHDRMasterOnUnprovenPanel", "panelPresentsDolbyVision",
-        "audioBridgeMode", "objectAudioRendering", "rendersDTSXObjectAudio", "audioBitstreamPassthroughCodecs", "audioBitstreamDTSHDHighBitRate", "legacyBitstreamLossless",
+        "audioBridgeMode", "objectAudioRendering", "rendersDTSXObjectAudio", "audioBitstreamPassthroughCodecs", "audioBitstreamDTSHDHighBitRate", "audioBitstreamDecodesDTSX", "audioBitstreamMediaClock", "legacyBitstreamLossless",
         "stereoPresentation", "declaredPictureArea", "isLive", "audioOnly",
         "dvrWindowSeconds",
         "softwareDVRRetention", "liveDVRByteBudget",

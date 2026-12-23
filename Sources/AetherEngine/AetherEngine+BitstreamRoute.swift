@@ -65,12 +65,15 @@ extension AetherEngine {
         }
         bitstreamYieldedToSpeed = stop && (desiredRate ?? 1) != 1
         bitstreamTransportChangedUnderHost = false
-        bitstreamReanchorInFlight = true
+        let refused = bitstreamStepDownRefusals
+        bitstreamStepDownRefusals = []
         let generation = loadGeneration
+        bitstreamReanchorInFlight = true
         EngineLog.emit("[Passthrough] \(reason): rebuilding at the playhead to \(stop ? "decode" : "send bursts")",
                        category: .engine)
         Task { @MainActor in
             defer {
+                self.bitstreamRefusedForRebuild = []
                 self.bitstreamReanchorInFlight = false
                 if self.bitstreamReconcileOwed { self.reconcileBitstreamRoute(reason: "after the rebuild") }
             }
@@ -87,6 +90,7 @@ extension AetherEngine {
                                                   sourceSampleRate: track.sampleRate > 0 ? track.sampleRate : 48_000)
                 guard generation == self.loadGeneration, self.bitstreamPassthroughCandidate() else { return }
             }
+            self.bitstreamRefusedForRebuild = refused
             do {
                 if returning, self.isCustomSource, self.videoRoute == .loopback {
                     // A retained reader otherwise keeps the backend chosen on the wireless route.
@@ -119,7 +123,7 @@ extension AetherEngine {
               bitstreamPolicy.candidate(for: track) != nil else { return false }
         guard !VideoRoutingPolicy.softwarePathCannotRepresent(
             codecID: lastDetectedVideoCodec, dvProfile: routedDVProfile, dvBlCompatID: sourceDVBLCompatID,
-            presentsDolbyVisionBaseLayer: false) else {
+            presentsDolbyVisionBaseLayer: false, opensProfile5: sourceOpensProfile5InSoftware) else {
             EngineLog.emit("[AetherEngine] bitstream passthrough: track \(streamIndex) stays decoded, the picture "
                            + "needs the native route", category: .engine)
             return false

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- Backport HDMI transport fallback, selective DTS:X decoding, stereo clock recovery,
+  sample-rate restoration and remote resume. Eight-channel output requires the
+  `BitstreamMediaClock` trait and `audioBitstreamMediaClock` opt-in.
+- Preserve Dolby Vision metadata on supported HEVC and AV1 software-host playback.
+
 - **Keep TrueHD HDMI bursts contiguous through loud passages.** Honor real cuts,
   restart at a major sync after seeking, and finish a requested audio session
   release even if the host drops the engine immediately after stopping.
