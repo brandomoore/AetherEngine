@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- **Let iPad apps launch on Macs without `MPNowPlayingSession`.** The native audio
+  and video hosts now use the shared centers when the system lacks that class.
+
 - Backport HDMI transport fallback, selective DTS:X decoding, stereo clock recovery,
   sample-rate restoration and remote resume. Eight-channel output requires the
   `BitstreamMediaClock` trait and `audioBitstreamMediaClock` opt-in.

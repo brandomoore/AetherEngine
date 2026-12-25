@@ -3,6 +3,7 @@ import AVFoundation
 import AVKit
 import Combine
 #if os(iOS) || os(tvOS) || os(visionOS)
+import AetherMediaPlayerSupport
 import MediaPlayer
 #endif
 #if os(iOS) || os(tvOS) || os(visionOS)
@@ -527,8 +528,7 @@ final class NativeAVPlayerHost {
         self.playerLayer.videoGravity = .resizeAspect
         self.ownsNowPlayingSession = ownsNowPlayingSession
         #if os(iOS) || os(tvOS) || os(visionOS)
-        if ownsNowPlayingSession {
-            let session = MPNowPlayingSession(players: [player])
+        if ownsNowPlayingSession, let session = AetherMakeNowPlayingSession(player) {
             session.automaticallyPublishesNowPlayingInfo = true
             session.becomeActiveIfPossible(completion: { _ in })
             nowPlayingSession = session

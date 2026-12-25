@@ -4,6 +4,8 @@ Which file owns what, folder by folder. Paths are relative to `Sources/AetherEng
 
 ## Top level
 
+`Sources/AetherMediaPlayerSupport/AetherMediaPlayerSupport.m` creates per-player sessions without requiring the class at launch on Macs running iPad apps.
+
 | File | What it does |
 | --- | --- |
 | `AetherEngine.swift` | Engine core: stored state, load dispatch, transport, stop/seek, track selection. |

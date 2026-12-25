@@ -2635,7 +2635,7 @@ On the shared centers the card is republished on state, rate, duration and buffe
 
 **`audioNowPlayingSession` on the two audio-only hosts.**
 
-- The AVPlayer host (`AudioAVPlayerHost`) always owns its session on iOS, tvOS and visionOS (there is no AVKit alternative there).
+- The AVPlayer host (`AudioAVPlayerHost`) owns its session on iOS, tvOS and visionOS where available. When a Mac runs the iPad app without `MPNowPlayingSession`, both session properties are nil. Enabled publishers use the shared centers.
 - The FFmpeg host (`AudioPlaybackHost`) has no session, so the property is nil there. With `ownsAudioNowPlaying` the engine publishes for it; without, the host drives Now Playing through the shared centers.
 - The FFmpeg host serves: codecs off the AVPlayer whitelist, a custom `IOReader`, a FLAC under CoreMedia's block-size minimum, a FLAC whose frames are smaller than its `STREAMINFO` declares, any raw `.flac` file, and `preferredDecodePath = .software`.
 

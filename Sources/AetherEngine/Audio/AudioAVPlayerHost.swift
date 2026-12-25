@@ -2,6 +2,9 @@ import Foundation
 import AVFoundation
 import Combine
 import MediaPlayer
+#if os(iOS) || os(tvOS) || os(visionOS)
+import AetherMediaPlayerSupport
+#endif
 
 /// Native audio-only host: source URL straight to an AVPlayer (no HLS/loopback/display layer) for codecs AVPlayer
 /// decodes natively (AAC, MP3, ALAC, FLAC, AC-3). Others use AudioPlaybackHost (FFmpeg). Mirrors AudioPlaybackHost's
@@ -47,7 +50,7 @@ final class AudioAVPlayerHost {
     /// ownership across pause. WWDC22 guidance is "don't use MPNowPlayingSession on tvOS WHEN USING AVKit" (AVKit
     /// owns its own); for a bare AVPlayer with custom UI, owning the session explicitly is sanctioned. Mixing in the
     /// shared singletons is what produces the half-working state.
-    let nowPlayingSession: MPNowPlayingSession
+    let nowPlayingSession: MPNowPlayingSession?
     #endif
     /// Sodalite#175: false for a `.secondary` engine, which never claims Now Playing. Set per load, the
     /// host outlives a role change.
@@ -141,7 +144,7 @@ final class AudioAVPlayerHost {
         self.diagnosticPool = diagnosticPool
         self.diagnosticRead = diagnosticRead
         #if os(iOS) || os(tvOS) || os(visionOS)
-        nowPlayingSession = MPNowPlayingSession(players: [avPlayer])
+        nowPlayingSession = AetherMakeNowPlayingSession(avPlayer)
         // Apple's documented path for a bare AVPlayer (WWDC22 110338, MPNowPlayingSession.h): the session
         // auto-publishes Now-Playing from the player (elapsed/rate/state/duration) merged with the per-item
         // AVPlayerItem.nowPlayingInfo we stamp. With YES, nowPlayingInfoCenter must NOT be written (we never do).
@@ -149,8 +152,8 @@ final class AudioAVPlayerHost {
         // fall back to (and decode) the asset's own embedded cover, which crashes on a corrupt one. This replaced a
         // manual-publish design whose MPMediaItemArtwork closure was non-@Sendable and tripped
         // dispatch_assert_queue_fail when MediaPlayer requested the bitmap off-actor.
-        nowPlayingSession.automaticallyPublishesNowPlayingInfo = true
-        if ownsNowPlaying { nowPlayingSession.becomeActiveIfPossible(completion: { _ in }) }
+        nowPlayingSession?.automaticallyPublishesNowPlayingInfo = true
+        if ownsNowPlaying { nowPlayingSession?.becomeActiveIfPossible(completion: { _ in }) }
         #endif
     }
 
@@ -159,7 +162,7 @@ final class AudioAVPlayerHost {
     func becomeActiveNowPlaying() {
         #if os(iOS) || os(tvOS) || os(visionOS)
         guard ownsNowPlaying else { return }
-        nowPlayingSession.becomeActiveIfPossible(completion: { _ in })
+        nowPlayingSession?.becomeActiveIfPossible(completion: { _ in })
         #endif
     }
 

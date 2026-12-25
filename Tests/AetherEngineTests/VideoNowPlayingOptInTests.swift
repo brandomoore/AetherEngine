@@ -1,4 +1,6 @@
 import Testing
+import Foundation
+import MediaPlayer
 @testable import AetherEngine
 
 /// #180: the native video path can own an `MPNowPlayingSession`, but only when the host asks for it.
@@ -33,6 +35,20 @@ struct VideoNowPlayingOptInTests {
     }
 
     #if os(iOS) || os(tvOS) || os(visionOS)
+    @Test("Native hosts bind their player only when the runtime provides sessions")
+    func nativeSessionAvailability() {
+        let audio = AudioAVPlayerHost(ownsNowPlaying: false)
+        let video = NativeAVPlayerHost(ownsNowPlayingSession: true)
+        if NSClassFromString("MPNowPlayingSession") == nil {
+            #expect(audio.nowPlayingSession == nil)
+            #expect(video.nowPlayingSession == nil)
+        } else {
+            #expect(audio.nowPlayingSession?.players.first === audio.avPlayer)
+            #expect(video.nowPlayingSession?.players.first === video.avPlayer)
+        }
+        #expect(NativeAVPlayerHost().nowPlayingSession == nil)
+    }
+
     @Test("The engine builds hosts carrying its current ownership choice")
     func engineThreadsTheChoiceIntoHosts() throws {
         let engine = try AetherEngine()

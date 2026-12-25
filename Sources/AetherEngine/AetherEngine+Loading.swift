@@ -3144,7 +3144,7 @@ extension AetherEngine {
         host.setExternalMetadata(pendingExternalMetadata)
         #if os(iOS) || os(tvOS) || os(visionOS)
         host.setNowPlayingInfo(pendingAudioNowPlayingInfo)
-        startNowPlayingPublisher(.audioAVPlayer, sessionCenter: host.nowPlayingSession.remoteCommandCenter)
+        startNowPlayingPublisher(.audioAVPlayer, sessionCenter: host.nowPlayingSession?.remoteCommandCenter)
         #else
         startNowPlayingPublisher(.audioAVPlayer, sessionCenter: nil)
         #endif
