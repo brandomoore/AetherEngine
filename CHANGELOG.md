@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- **Start untagged 10-bit HEVC without opening it twice.** A file that names no colour description and
+  has no Dolby Vision record is checked for a hidden Profile 5. That check opened the source again, about
+  a second on a remote server at every start. It now looks at the packets the first open already read.
+
 - **Let iPad apps launch on Macs without `MPNowPlayingSession`.** The native audio
   and video hosts now use the shared centers when the system lacks that class.
 

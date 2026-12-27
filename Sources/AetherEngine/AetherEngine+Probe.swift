@@ -348,11 +348,9 @@ extension AetherEngine {
     /// The profile's AVIO tuning is not read on this path at all: a controlled probe always opens
     /// through a reader, whose own transport settings live in `ProbeHTTPReader`.
     ///
-    /// The recordless Dolby Vision audit stays off, and that is a real gap rather than a tuning choice:
-    /// it opens the source a SECOND time by URL (`DolbyVisionRecordAudit.rpuProfileOfSource`), traffic
-    /// this probe's budget and cancellation do not reach, and `open(reader:)` clears `auditSource`
-    /// regardless. A controlled probe of an untagged 10-bit HEVC source therefore reports no Dolby
-    /// Vision record where an uncontrolled one does (AE#567).
+    /// The recordless Dolby Vision audit stays off: it runs for sources opened by URL, and a controlled
+    /// probe always opens through a reader. A controlled probe of an untagged 10-bit HEVC source
+    /// therefore reports no Dolby Vision record where an uncontrolled one does (AE#567).
     ///
     /// `LoadOptions.skipsContainerAttachments` applies to every probe open (AE#1029), controlled or not:
     /// a Matroska file's fonts otherwise cost the probe their whole size, which is more than any byte

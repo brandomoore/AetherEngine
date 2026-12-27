@@ -759,7 +759,7 @@ Such a source is served as what its RPU says, on every display, with no option t
 
 Such a source is given the record it should have carried. Some Matroska releases are Profile 5 with the `BlockAdditionMapping` dropped and a VUI that says nothing. Without the fix, the source loads as plain SDR and the IPT picture is decoded as YCbCr.
 
-**When it applies.** HEVC 10-bit 4:2:0 with no Dolby Vision record and `color_trc`, `color_space` and `color_primaries` all unspecified. For that pairing only, the demuxer reads the first RPU from a second open at the end of its probe.
+**When it applies.** HEVC 10-bit 4:2:0 with no Dolby Vision record and `color_trc`, `color_space` and `color_primaries` all unspecified. For that pairing only, the demuxer looks at the first video packets for an RPU at the end of its probe. It peeks on the connection it already has, so the check costs no second open and playback still gets every packet.
 
 **What happens.** If libdovi's `guessed_profile` says 5, the demuxer appends an `AV_PKT_DATA_DOVI_CONF` (profile 5, level 6, rpu 1, el 0, bl 1, compatibility 0) to the stream's `coded_side_data`. Because it lives on the demuxed stream, the load, the HLS producer's own open, display criteria, the segment muxer's `dvcC` and every reload see a genuine Profile 5 record: `dvh1` sample entry, `CODECS="dvh1.05.06"`, `VIDEO-RANGE=PQ`, and the #176 software-path refusal.
 
@@ -768,7 +768,7 @@ It is served the way a recorded Profile 5 is, including the `colr nclx` repair. 
 **Limits.**
 
 - A failed read, or an RPU that reads anything else, leaves the source as it was.
-- `.url` sources only (a custom reader has no second open). Live is skipped.
+- `.url` sources only. A custom reader, a disc, a DASH presentation and a live source are skipped.
 - `LoadOptions.dolbyVisionHandling = .baseLayerOnly` is unaffected, because a record with compatibility 0 has no base layer to present.
 
 #### AV1 Dolby Vision
