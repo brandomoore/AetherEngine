@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import AetherLibavcodec
 import AetherLibavutil
 
 /// Coded picture size plus sample aspect ratio, the geometry the upscale decision works from.
@@ -36,6 +37,12 @@ struct UpscalePlan: Hashable, Sendable {
     var scaler: UpscaleScaler = .automatic
     /// A `.lanczos` plan's EWA settings (`LoadOptions.ewaLanczos`); nil runs the separable Lanczos-3.
     var ewa: EWALanczosSettings?
+    /// The rung a `.lineArt` plan runs (`LoadOptions.lineArt`, AE#1317); ignored for every other scaler.
+    /// An overrun steps it down (`LineArtSettings.cheaper`).
+    var lineArt = LineArtSettings()
+    /// The part of the source this plan scales to the target, nil for all of it. Only a separable
+    /// `.lanczos` plan has one (`UpscaleRouteDecision.windowPlan`).
+    var window: UpscaleWindow?
 
     /// `settings` when this plan's ratio repeats (`EWATaps.repeats`), else nil: the separable Lanczos-3.
     func ewaIfRepeating(_ settings: EWALanczosSettings?) -> EWALanczosSettings? {
@@ -81,6 +88,27 @@ struct UpscalePlan: Hashable, Sendable {
     var scalesUpOnly: Bool { targetWidth >= sourceWidth && targetHeight >= sourceHeight }
 }
 
+/// The part of the source picture one upscale pass scales to its target, in source samples (coded, before
+/// the pixel aspect ratio), fractional. Set while the picture is zoomed (Fill or Fit past painted bars), so
+/// the visible part goes to the screen in one Lanczos pass instead of Lanczos for the whole frame and then
+/// the compositor's bilinear zoom on top (Sodalite#118 follow-up, `docs/measurements.md`).
+struct UpscaleWindow: Hashable, Sendable, CustomStringConvertible {
+    var x: Double
+    var y: Double
+    var width: Double
+    var height: Double
+
+    /// The window normalized to a `width` x `height` picture, the form the view lays its layer out from.
+    func normalized(toWidth width: Int, height: Int) -> CGRect {
+        CGRect(x: x / Double(width), y: y / Double(height),
+               width: self.width / Double(width), height: self.height / Double(height))
+    }
+
+    var description: String {
+        String(format: "%.1fx%.1f @ %.2f,%.2f", width, height, x, y)
+    }
+}
+
 /// Which scaler each source size gets from the two upscale options, for the load and for a mid-stream
 /// size change (an adaptive ladder, a live channel switching between 720p and 1080i).
 struct UpscaleSizePolicy: Equatable, Sendable {
@@ -90,18 +118,23 @@ struct UpscaleSizePolicy: Equatable, Sendable {
     var limitsTo720p: Bool
     /// What a Lanczos plan runs: EWA with these settings, or the separable Lanczos-3 when nil.
     var ewa: EWALanczosSettings?
+    /// What a line-art plan runs (`LoadOptions.lineArt`).
+    var lineArt: LineArtSettings
 
-    init(lowResolution: Bool, requested: UpscaleScaler, fullHD: Bool, limitsTo720p: Bool = false, ewa: EWALanczosSettings? = nil) {
+    init(lowResolution: Bool, requested: UpscaleScaler, fullHD: Bool, limitsTo720p: Bool = false,
+         ewa: EWALanczosSettings? = nil, lineArt: LineArtSettings = LineArtSettings()) {
         self.lowResolution = lowResolution
         self.requested = requested
         self.fullHD = fullHD
         self.limitsTo720p = limitsTo720p
         self.ewa = ewa
+        self.lineArt = lineArt
     }
 
     init(_ options: LoadOptions) {
         self.init(lowResolution: options.upscalesLowResolutionVideo, requested: options.upscaleScaler,
-                  fullHD: options.upscalesFullHDVideo, limitsTo720p: options.limitsUpscalingTo720p, ewa: options.ewaLanczos)
+                  fullHD: options.upscalesFullHDVideo, limitsTo720p: options.limitsUpscalingTo720p,
+                  ewa: options.ewaLanczos, lineArt: options.lineArt)
     }
 
     func exceedsLimit(width: Int, height: Int) -> Bool {
@@ -159,7 +192,24 @@ enum UpscaleRouteDecision: Equatable {
         case displayNotLarger
         case wirelessAirPlayRoute
         case demuxedAudioLive
+        /// `LoadOptions.upscaleYieldsToAtmos`: the native path sends this track to the receiver as Atmos.
+        case atmosOnNativePath
         case stageFailedEarlier
+    }
+
+    /// Whether an upscale would cost the title its Atmos (`LoadOptions.upscaleYieldsToAtmos`): the native
+    /// path would play it, on a platform whose software path decodes E-AC-3 JOC, `softwareRoute` is not the
+    /// decode into a bed, and nothing decodes the track on the native path either. The compressed route counts
+    /// as a loss: tvOS plays it silent (`ObjectAudioRendering.apac` asks for it). `profile` is the
+    /// probe's: only a decoded frame sets it, so a probe that ended before one leaves an Atmos track
+    /// unrecognised, and it is upscaled.
+    static func costsAtmos(
+        audioCodecID: AVCodecID, audioProfile: Int32, routedSoftware: Bool, shapingActive: Bool,
+        softwareRoute: SoftwareAtmosRoute, softwarePathDecodesJOC: Bool = SoftwareAtmosRoute.decodesJOCOnThisPlatform
+    ) -> Bool {
+        if case .decodedEAC3JOC = softwareRoute { return false }
+        return softwarePathDecodesJOC && !routedSoftware && !shapingActive
+            && audioCodecID == AV_CODEC_ID_EAC3 && audioProfile == 30
     }
 
     static func decide(
@@ -169,8 +219,8 @@ enum UpscaleRouteDecision: Equatable {
         mlScaleFactors: (Int, Int) -> [Float],
         scaler requested: UpscaleScaler = .automatic, isTenBit420: Bool = false, fullHD: Bool = false,
         limitsTo720p: Bool = false,
-        ewa: EWALanczosSettings? = nil,
-        stageFailedEarlier: (UpscalePlan) -> Bool = { _ in false }
+        ewa: EWALanczosSettings? = nil, lineArt: LineArtSettings = LineArtSettings(),
+        yieldsToAtmos: Bool = false, stageFailedEarlier: (UpscalePlan) -> Bool = { _ in false }
     ) -> UpscaleRouteDecision {
         guard preference || fullHD else { return .notTaken(.preferenceOff) }
         guard osSupportsStage else { return .notTaken(.unsupportedOS) }
@@ -192,11 +242,15 @@ enum UpscaleRouteDecision: Equatable {
               plan.scaler != .lanczos || plan.scalesUpOnly
         else { return .notTaken(.displayNotLarger) }
         plan.ewa = plan.ewaAboveSD(ewa)
+        // Only a line-art plan carries the rung: `UpscaleFailureMemory` matches plans by equality, and a
+        // remembered Lanczos failure must not stop matching because the host changed an unrelated option.
+        if plan.scaler == .lineArt { plan.lineArt = lineArt }
         guard scaler != .automatic || buildsAutomaticStage else { return .notTaken(.stageNotBuilt) }
         // Any wireless AirPlay route, not only a receiver that shows video: the stage moves a session the
         // native path would play onto the software path, and there the sound goes to the speakers alone.
         guard !wirelessAirPlayRoute else { return .notTaken(.wirelessAirPlayRoute) }
         guard !demuxedAudioLive else { return .notTaken(.demuxedAudioLive) }
+        guard !yieldsToAtmos else { return .notTaken(.atmosOnNativePath) }
         guard !stageFailedEarlier(plan) else { return .notTaken(.stageFailedEarlier) }
         return .taken(plan)
     }
@@ -333,6 +387,46 @@ enum UpscaleRouteDecision: Equatable {
 
     private static func even(_ value: Int) -> Int { value & ~1 }
 
+    /// The one-pass plan for a zoomed picture: separable Lanczos-3 from the part of the source that shows in
+    /// `box` straight to the screen pixels it covers. `area` and `scaling` are the engine's fill zoom
+    /// (`PictureFillGeometry`, with the source's presentation size as the plane and `box` as the bounds),
+    /// `box` the pixel size of the view the picture fills, at most the display. nil keeps the whole-frame
+    /// plan: the zoom changes nothing (the rule that greys out the host's menu), or the visible part would
+    /// have to shrink on an axis (a view smaller than the source).
+    ///
+    /// The target is the visible rectangle rounded to even pixels, and the window is sized from the target
+    /// so the ratio is exact; it stays centred where the zoom puts the screen's centre, moved back inside
+    /// the picture if rounding pushed it past an edge.
+    static func windowPlan(source: SourceGeometry, area: CGRect, scaling: PictureScaling, box: CGSize,
+                           display: CGSize) -> UpscalePlan? {
+        guard source.width > 0, source.height > 0, box.width >= 2, box.height >= 2 else { return nil }
+        let sar = source.effectiveSAR
+        let presentation = CGSize(width: Double(source.width * sar.num) / Double(sar.den), height: Double(source.height))
+        guard PictureFillGeometry.changesPicture(presentationSize: presentation, area: area, bounds: box,
+                                                 scaling: scaling) else { return nil }
+        let zoomed = PictureFillGeometry.planeRect(presentationSize: presentation, area: area, bounds: box,
+                                                   scaling: scaling)
+        let visible = zoomed.intersection(CGRect(origin: .zero, size: box))
+        guard !visible.isNull, visible.width >= 2, visible.height >= 2 else { return nil }
+        let targetW = even(Int(visible.width.rounded())), targetH = even(Int(visible.height.rounded()))
+        // Screen pixels per source sample on each axis.
+        let kx = Double(zoomed.width) / Double(source.width), ky = Double(zoomed.height) / Double(source.height)
+        guard targetW >= 2, targetH >= 2, kx >= 1, ky >= 1 else { return nil }
+        func span(centre: Double, target: Int, k: Double, extent: Int) -> (start: Double, length: Double) {
+            let length = min(Double(target) / k, Double(extent))
+            let start = min(max(centre - length / 2, 0), Double(extent) - length)
+            return (start, length)
+        }
+        let h = span(centre: Double(visible.midX - zoomed.minX) / kx, target: targetW, k: kx, extent: source.width)
+        let v = span(centre: Double(visible.midY - zoomed.minY) / ky, target: targetH, k: ky, extent: source.height)
+        let window = UpscaleWindow(x: h.start, y: v.start, width: h.length, height: v.length)
+        return UpscalePlan(
+            sourceWidth: source.width, sourceHeight: source.height, mlScale: nil,
+            mlOutputWidth: targetW, mlOutputHeight: targetH, targetWidth: targetW, targetHeight: targetH,
+            displayWidth: Int(display.width.rounded(.down)), displayHeight: Int(display.height.rounded(.down)),
+            scaler: .lanczos, ewa: nil, window: window)
+    }
+
     /// Only PQ and HLG count as HDR here; an unspecified or unknown transfer is treated as SDR.
     static func isSDR(colorTransfer: AVColorTransferCharacteristic) -> Bool {
         colorTransfer != AVCOL_TRC_SMPTE2084 && colorTransfer != AVCOL_TRC_ARIB_STD_B67
@@ -445,6 +539,7 @@ extension UpscaleRouteDecision.Reason {
         case .displayNotLarger: return "display is not larger than the source"
         case .wirelessAirPlayRoute: return "a wireless AirPlay receiver holds the audio route"
         case .demuxedAudioLive: return "live stream with demuxed audio"
+        case .atmosOnNativePath: return "the Dolby Digital Plus track carries Atmos, which only the native path would keep"
         case .stageFailedEarlier: return "the stage disabled itself for this plan earlier in this process"
         }
     }
@@ -464,12 +559,21 @@ enum UpscaleFailureMemory {
     nonisolated(unsafe) private static var failed: Set<Entry> = []
 
     static func record(_ plan: UpscalePlan, frameRate: Double?) {
-        lock.lock(); failed.insert(Entry(plan: plan, frameRate: frameRate)); lock.unlock()
+        lock.lock(); failed.insert(Entry(plan: key(plan), frameRate: frameRate)); lock.unlock()
+    }
+
+    /// The line-art rung is left out (AE#1317): a stage that failed on one rung fails on the others, and
+    /// the rung a session runs moves with its overruns, which `LineArtCostMemory` keeps.
+    private static func key(_ plan: UpscalePlan) -> UpscalePlan {
+        var key = plan
+        key.lineArt = LineArtSettings()
+        return key
     }
 
     /// 1% slack, so 23.976 counts as at least as fast as 24.
     static func contains(_ plan: UpscalePlan, frameRate: Double?) -> Bool {
         lock.lock(); defer { lock.unlock() }
+        let plan = key(plan)
         return failed.contains { entry in
             guard entry.plan == plan else { return false }
             guard let failedAt = entry.frameRate, let frameRate else { return true }
@@ -486,17 +590,16 @@ enum UpscaleFailureMemory {
 
 /// Here and not beside `FrameUpscaler` because the load reads it on every platform, the simulator included,
 /// where the stage itself is not built.
-/// Line-art overruns seen in this process, per rung: a later source at least as large, at a frame interval
-/// no longer, would overrun again. A restore overrun starts later stages without the restore pass, an
-/// upscale overrun makes the load decide for the automatic scaler instead (AE#1039).
+/// Line-art overruns seen in this process (AE#1039, AE#1317). Each one names the rung that overran by its
+/// cost (`LineArtSettings.multiplyAdds`), so it covers every rung at least as heavy, for a later source at
+/// least as large at a frame interval no longer. A stage starts on the first rung of its ladder no overrun
+/// covers (`startingRung`); when every rung is covered, the load decides for the fallback scaler instead.
 ///
 /// An overrun counts for later stages only once it happened twice (`strikesToRemember`). One window over
 /// budget can be the device rather than the stage: a GPU still clocked down after a pause, a burst of other
 /// GPU work, a thermal dip. That costs the stage it happened in, and the next stage tries again; a stage
 /// that cannot keep up overruns there too and is then remembered.
 enum LineArtCostMemory {
-    enum Rung: Sendable { case restore, upscale }
-
     /// Overruns of a stage this one covers before a later stage starts on the fallback.
     static let strikesToRemember = 2
 
@@ -504,62 +607,103 @@ enum LineArtCostMemory {
         var width: Int, height: Int
         var frameInterval: Double
         var meanMs: Double
+        /// The cost per pixel of what overran: a line-art rung's multiply-adds. 0 for a ledger whose
+        /// entries all cost the same per pixel (`EWACostMemory` folds its cost into the pixels).
+        var work = 0
         /// How often an overrun this entry stands for was recorded.
         var strikes = 1
         var pixels: Int { width * height }
 
+        init(width: Int, height: Int, frameInterval: Double, meanMs: Double, work: Int = 0, strikes: Int = 1) {
+            self.width = width
+            self.height = height
+            self.frameInterval = frameInterval
+            self.meanMs = meanMs
+            self.work = work
+            self.strikes = strikes
+        }
+
         /// 1% slack, so 24 fps counts as at least as fast as 23.976.
-        func covers(pixels other: Int, frameInterval interval: Double) -> Bool {
-            other >= pixels && interval <= frameInterval * 1.01
+        func covers(pixels other: Int, frameInterval interval: Double, work otherWork: Int = 0) -> Bool {
+            other >= pixels && interval <= frameInterval * 1.01 && otherWork >= work
+        }
+
+        /// This entry takes `other`'s strike: the same work, on at most as many pixels at an interval at
+        /// least as long. Strikes stay per work level, as they were per rung: a stage that walks down its
+        /// whole ladder in one session is one strike on each rung, not several on the lowest.
+        func standsFor(_ other: Overrun) -> Bool {
+            pixels <= other.pixels && frameInterval >= other.frameInterval && work == other.work
         }
     }
 
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var overruns: [Rung: [Overrun]] = [:]
+    final class Ledger: @unchecked Sendable {
+        private let lock = NSLock()
+        private var overruns: [Overrun] = []
 
-    static func record(_ overrun: Overrun, rung: Rung) {
-        lock.lock(); defer { lock.unlock() }
-        var list = overruns[rung] ?? []
-        record(overrun, into: &list)
-        overruns[rung] = list
+        func withOverruns<T>(_ body: (inout [Overrun]) -> T) -> T {
+            lock.lock(); defer { lock.unlock() }
+            return body(&overruns)
+        }
+    }
+
+    /// One for the process. A test binds its own, so a parallel test's reset cannot empty it.
+    @TaskLocal static var ledger = Ledger()
+
+    /// `rung` overran on `plan`'s source at `frameInterval`.
+    static func record(plan: UpscalePlan, rung: LineArtSettings, frameInterval: Double, meanMs: Double) {
+        let overrun = Overrun(width: plan.sourceWidth, height: plan.sourceHeight, frameInterval: frameInterval,
+                              meanMs: meanMs, work: rung.multiplyAdds)
+        ledger.withOverruns { record(overrun, into: &$0) }
     }
 
     /// The strike rule every overrun ledger shares (this one and `EWACostMemory`).
     static func record(_ overrun: Overrun, into list: inout [Overrun]) {
         // One already standing for this one (as light and as slow, or lighter and slower) takes the strike.
-        if let i = list.firstIndex(where: { $0.pixels <= overrun.pixels && $0.frameInterval >= overrun.frameInterval }) {
+        if let i = list.firstIndex(where: { $0.standsFor(overrun) }) {
             list[i].strikes += 1
             return
         }
         // Entries this one stands for give it their strikes.
-        let carried = list.filter { $0.pixels >= overrun.pixels && $0.frameInterval <= overrun.frameInterval }
-            .reduce(0) { $0 + $1.strikes }
-        list.removeAll { $0.pixels >= overrun.pixels && $0.frameInterval <= overrun.frameInterval }
+        let carried = list.filter { overrun.standsFor($0) }.reduce(0) { $0 + $1.strikes }
+        list.removeAll { overrun.standsFor($0) }
         var entry = overrun
         entry.strikes = max(overrun.strikes, 1) + carried
         list.append(entry)
     }
 
-    /// The remembered entry of `list` covering `pixels` at `frameInterval` (unknown counts as covered by any
-    /// rate, like `UpscaleFailureMemory`).
-    static func remembered(in list: [Overrun], pixels: Int, frameInterval: Double?) -> Overrun? {
+    /// The remembered entry of `list` covering `pixels` of `work` at `frameInterval` (unknown counts as
+    /// covered by any rate, like `UpscaleFailureMemory`).
+    static func remembered(in list: [Overrun], pixels: Int, frameInterval: Double?, work: Int = 0) -> Overrun? {
         list.first { o in
             guard o.strikes >= strikesToRemember else { return false }
-            guard let frameInterval else { return pixels >= o.pixels }
-            return o.covers(pixels: pixels, frameInterval: frameInterval)
+            guard let frameInterval else { return pixels >= o.pixels && work >= o.work }
+            return o.covers(pixels: pixels, frameInterval: frameInterval, work: work)
         }
     }
 
-    /// The overrun of `rung` covering a line-art plan for this source at `frameInterval` (unknown counts as
-    /// covered by any rate, like `UpscaleFailureMemory`).
-    static func overrun(covering plan: UpscalePlan, frameInterval: Double?, rung: Rung) -> Overrun? {
-        lock.lock(); defer { lock.unlock() }
-        return remembered(in: overruns[rung] ?? [], pixels: plan.sourceWidth * plan.sourceHeight,
-                          frameInterval: frameInterval)
+    /// The overrun covering `rung` on `plan`'s source at `frameInterval`, nil when it may run.
+    static func overrun(covering plan: UpscalePlan, rung: LineArtSettings, frameInterval: Double?) -> Overrun? {
+        ledger.withOverruns {
+            remembered(in: $0, pixels: plan.sourceWidth * plan.sourceHeight, frameInterval: frameInterval,
+                       work: rung.multiplyAdds)
+        }
+    }
+
+    /// The first rung of `plan.lineArt`'s ladder no overrun covers, nil when every rung is (the load then
+    /// falls back), and the overrun that moved it below the requested rung, if one did.
+    static func startingRung(for plan: UpscalePlan, frameInterval: Double?) -> (rung: LineArtSettings?, overrun: Overrun?) {
+        var moved: Overrun?
+        for rung in plan.lineArt.ladder {
+            guard let overrun = overrun(covering: plan, rung: rung, frameInterval: frameInterval) else {
+                return (rung, moved)
+            }
+            moved = moved ?? overrun
+        }
+        return (nil, moved)
     }
 
     static func reset() {
-        lock.lock(); overruns.removeAll(); lock.unlock()
+        ledger.withOverruns { $0.removeAll() }
     }
 }
 

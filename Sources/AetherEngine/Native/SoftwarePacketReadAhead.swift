@@ -154,6 +154,11 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
     /// keyframe only made dav1d decode a whole GOP more: on an Apple TV 4K (A15) a hit onto a
     /// keyframe of 4K AV1 held the clock 1.8 to 2.5 s, and 0.13 to 0.18 s restored to that keyframe.
     private let anchorsOnLastKeyframe: Bool
+    /// AE#1422: how far behind the target a keyframe may lie and still be the one at it: half a Matroska tick. A snapped
+    /// target is a keyframe's own time carried to the session axis and back, which can leave it one bit
+    /// short (660 + 660.66 - 660 is 660.6599999999999). Compared exactly, the hit restored to the
+    /// keyframe before it.
+    static let keyframeToleranceSeconds: Double = 0.0005
     private var calibrationPressure = false
 
     /// Construct only off-main: creating the FIFO touches the temporary volume.
@@ -338,7 +343,7 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         applyCacheTimingLocked()
         let hasCoverage = !sourceRepositioning && !resetPending && retainedPacketsUsableLocked
             && seconds.isFinite && (frontierLocked(at: seconds).map { $0 > seconds } ?? false)
-        let candidates = hasCoverage ? keyframes.filter { $0.seconds <= seconds }
+        let candidates = hasCoverage ? keyframes.filter { $0.seconds <= seconds + Self.keyframeToleranceSeconds }
             .sorted { $0.seconds < $1.seconds } : []
         // A previous recovery/key picture supplies open-GOP/audio preroll when still retained, except
         // where a keyframe needs none (`anchorsOnLastKeyframe`).
@@ -487,16 +492,25 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         if needsCleanup { DispatchQueue.global(qos: .utility).async { try? self.fifo.close() } }
     }
 
+    /// Lets a consumer waiting on an empty queue ask `keepsWaiting` again.
+    func wakeConsumer() {
+        condition.lock()
+        condition.broadcast()
+        condition.unlock()
+    }
+
     /// Consumes one packet on the consumer thread; only source EOF returns nil.
     ///
     /// - Parameters:
     ///   - isCurrent: Admission for the host generation that requested this packet.
     ///   - maximumWait: Optional empty-queue wait in seconds. Zero polls without waiting.
-    /// - Throws: `ReadError.idle` when the wait expires before a packet arrives, without popping
+    ///   - keepsWaiting: Asked only while the queue is empty, so ending the wait never costs a packet.
+    /// - Throws: `ReadError.idle` when the wait expires or `keepsWaiting` ends it before a packet arrives, without popping
     ///   the FIFO. Cancellation, seeks, closure and source failures remain distinct from idle.
     func read(
         isCurrent: @Sendable () -> Bool = { true },
-        maximumWait: TimeInterval? = nil
+        maximumWait: TimeInterval? = nil,
+        keepsWaiting: @Sendable () -> Bool = { true }
     ) throws -> SoftwareStoredPacket? {
         condition.lock()
         let token = generation
@@ -506,6 +520,10 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         var waitExpired = false
         while count == 0, !ended, failure == nil, !closed, !seeking,
               token == generation, isCurrent() {
+            guard keepsWaiting() else {
+                waitExpired = true
+                break
+            }
             if waitStart == nil {
                 waitStart = .now()
                 waitingConsumers += 1

@@ -56,10 +56,11 @@ extension AetherEngine {
             return
         }
         bitstreamReconcileOwed = false
+        if playbackBackend == .software { updateUpscalerHoldsSoftwarePath() }
         let sends = sessionSendsBitstream
         let candidate = bitstreamPassthroughCandidate()
         let stop = sends && (bitstreamWaitingForHDMI || !candidate)
-        let returning = bitstreamWaitingForHDMI && takeBitstreamReturn(hdmiOnly: BitstreamOutput.hdmiOnly)
+        let returning = bitstreamWaitingForHDMI && takeBitstreamReturn(hdmiOnly: BitstreamOutput.lastKnownHDMIOnly)
         let start = returning || (!sends && bitstreamYieldedToSpeed && (desiredRate ?? 1) == 1)
         let retransport = sends && candidate && bitstreamTransportChangedUnderHost
         guard stop || start || retransport else { return }
@@ -75,16 +76,18 @@ extension AetherEngine {
         bitstreamStepDownRefusals = []
         let generation = loadGeneration
         bitstreamReanchorInFlight = true
-        EngineLog.emit("[Passthrough] \(reason): rebuilding at the playhead to \(stop ? "decode" : "send bursts")",
-                       category: .engine)
+        let goal = stop ? "decode" : retransport ? "send bursts on another transport" : "send bursts"
+        EngineLog.emit("[Passthrough] \(reason): rebuilding at the playhead to \(goal)", category: .engine)
         Task { @MainActor in
             defer {
                 self.bitstreamRefusedForRebuild = []
                 self.bitstreamReanchorInFlight = false
                 if self.bitstreamReconcileOwed { self.reconcileBitstreamRoute(reason: "after the rebuild") }
             }
-            guard generation == self.loadGeneration,
-                  Self.audioDelayRecutIsPossible(state: self.state, isLive: self.isLive, liveWindow: self.liveWindow)
+            // Building an item before the audio server recovered failed instead of decoding (AE#1302).
+            guard await self.waitForMediaServices(generation: generation), generation == self.loadGeneration,
+                  Self.audioDelayRecutIsPossible(state: self.state, isLive: self.isLive, liveWindow: self.liveWindow),
+                  self.sessionReloadRefusal == nil
             else { return }
             if returning {
                 self.bitstreamCheckedTransports.removeAll()
@@ -96,6 +99,8 @@ extension AetherEngine {
                                                   sourceSampleRate: track.sampleRate > 0 ? track.sampleRate : 48_000)
                 guard generation == self.loadGeneration, self.bitstreamPassthroughCandidate() else { return }
             }
+            // The dying Remote IO may have asked for this same rebuild meanwhile.
+            self.bitstreamTransportChangedUnderHost = false
             self.bitstreamRefusedForRebuild = refused
             do {
                 if returning, self.isCustomSource, self.videoRoute == .loopback {
@@ -125,8 +130,10 @@ extension AetherEngine {
     /// asked, so the probe's session calls do not land under audio that is still playing.
     func audioSwitchTakesBitstream(to streamIndex: Int32?, onNativeVideoHost: Bool, transcodes: Bool) async -> Bool {
         guard onNativeVideoHost, !transcodes, loadedOptions.sendsAnyBitstream, !loadedOptions.isLive,
-              let streamIndex, let track = audioTracks.first(where: { $0.id == Int(streamIndex) }),
-              bitstreamPolicy.candidate(for: track) != nil else { return false }
+              let streamIndex, let track = audioTracks.first(where: { $0.id == Int(streamIndex) }) else { return false }
+        let generation = loadGeneration
+        await BitstreamOutput.refreshRoute()
+        guard loadGeneration == generation, bitstreamPolicy.candidate(for: track) != nil else { return false }
         guard !VideoRoutingPolicy.softwarePathCannotRepresent(
             codecID: lastDetectedVideoCodec, dvProfile: routedDVProfile, dvBlCompatID: sourceDVBLCompatID,
             presentsDolbyVisionBaseLayer: false, opensProfile5: sourceOpensProfile5InSoftware) else {
@@ -138,18 +145,18 @@ extension AetherEngine {
         // The load's answer stands: a paused AVPlayer can still hold its MAT link, which reads like the
         // setting, so asking again here would keep the AE#1302 case native.
         if bitstreamContinuousAudio == nil { await resolveBitstreamContinuousAudio() }
+        guard loadGeneration == generation else { return false }
         await checkBitstreamTransport(for: bitstreamPolicy.candidate(for: track),
                                       sourceSampleRate: track.sampleRate > 0 ? track.sampleRate : 48_000)
-        guard let codec = bitstreamPolicy.codec(for: track) else { return false }
+        guard loadGeneration == generation, let codec = bitstreamPolicy.codec(for: track) else { return false }
         EngineLog.emit("[AetherEngine] bitstream passthrough: track \(streamIndex) goes as \(codec), the switch "
                        + "takes the software host (AE#1338)", category: .engine)
         return true
     }
 
-    /// Remote IO did not start or went away. The first time a source sees it, the session rebuilds at the playhead and the
-    /// bursts get a fresh Remote IO. The second time, the source decodes. An interruption counts as
-    /// neither: its end rebuilds (`bitstreamRemoteIORetryOwed`). A media services reset rebuilds without
-    /// counting. Reports from a host that is no longer the session's are dropped.
+    /// The first Remote IO failure rebuilds at the playhead; the second decodes this source.
+    /// An interruption rebuilds when it ends. A reset or failure while media services are down
+    /// rebuilds without counting. Reports from a retired host are dropped.
     func bitstreamOutputFailureReporter(for host: AnyObject) -> @Sendable (BurstOutputFailure) -> Void {
         let id = ObjectIdentifier(host)
         return { [weak self] failure in
@@ -165,7 +172,7 @@ extension AetherEngine {
             EngineLog.emit("[Passthrough] \(failure.reason); rebuilding when it ends", category: .engine)
             return
         }
-        guard failure.counts else {
+        guard failure.counts, !mediaServicesAreDown else {
             bitstreamTransportChangedUnderHost = true
             reconcileBitstreamRoute(reason: "\(failure.reason), rebuilding")
             return

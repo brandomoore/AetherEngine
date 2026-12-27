@@ -67,7 +67,7 @@ func printUsage() {
 
     Usage:
       aetherctl probe [--title N | --playlist NAME] [--untagged-color hdr10|hlg] [--detect-hdr10plus] [--detect-hdr-vivid] [--detect-dv-el] [--detect-atmos] <url>
-      aetherctl serve [--no-dv] [--force-dv] [--dv-base-layer] [--untagged-color hdr10|hlg] [--start-position S] [--iframes] [--atmos-bed 7.1.4 [--bed-format apac|lpcm|auto]] [--audio-index N] [--stereo auto|mono|sbs|ou] [--picture-area x,y,w,h] <url>
+      aetherctl serve [--no-dv] [--force-dv] [--dv-base-layer] [--untagged-color hdr10|hlg] [--start-position S] [--iframes] [--atmos-bed 7.1.4 [--bed-format apac|lpcm|auto]] [--audio-index N] [--stereo auto|mono|sbs|ou] [--picture-area x,y,w,h | --detect-picture-area [--picture-area-budget S]] <url>
       aetherctl validate [--no-dv] [--force-dv] [--dv-base-layer] <url>
       aetherctl swdecode [--frames N] <url>
       aetherctl bench [--iterations N] [--json out.json] [--baseline base.json] [--tolerance PCT]
@@ -75,7 +75,7 @@ func printUsage() {
       aetherctl play [--fel [--fel-output]] [--upscale [--line-art]] [--upscale-fullhd] [--ewa-lanczos SPEC] [--tone-map NITS] [--surface | --window] [--cycle-el SECONDS] [--dv-pin SPEC] [--seconds N] [--live] [--no-sw-escalation] [--standard-join] [--live-start-immediately] [--live-rebuffer-resume SECONDS] [--live-cushion SECONDS] [--live-join-at-start] [--dvr-window N] [--subs <codec-or-lang>]
                  [--assert-dv] [--dv-base-layer | --dv-base-layer-p7]
                  [--start-position S] [--switch-audio <index>[@ms]] [--live-reopen-param NAME]
-                 [--teletext-page N] [--switch-teletext-page <page|auto>[@ms]]
+                 [--teletext-page N] [--switch-teletext-page <page|auto>[@ms]] [--cc 608|708|both]
                  [--subtitle-offset-reach SECONDS] [--subtitle-delay-reach SECONDS] [--subtitle-advance-reach SECONDS]
                  [--audio-delay <ms>] [--switch-audio-delay <ms>[@ms]]... [--paused] [--timeline-origin S]
                  [--decryption-key [KID:]KEY]...
@@ -84,7 +84,7 @@ func printUsage() {
                  [--drop-audio]
                  [--sequential-origin] [--declared-duration S]
              [--max-concurrent-requests N] [--atmos-bed 7.1.4 [--bed-format apac|lpcm|auto] [--no-dtsx-objects]]
-                     [--audio-stats] [--host-calls play,extractor,setrate,pausestart,reloadlive,seekback,seekfar,pauseseek,pausereload,playreload,extplayreload,reloadnext,subsatload,stopreopen@N[:off]] <url>
+                     [--audio-stats] [--frame-tap] [--host-calls play,extractor,setrate,pausestart,reloadlive,seekback,seekfar,pauseseek,pausereload,playreload,extplayreload,reloadnext,subsatload,stopreopen@N[:off]] <url>
                      (full load+play session smoke test; --fel opts into the Profile 7
                       FEL dual-layer route (off by default, as in the engine, and only in
                       a build with the DualLayerDolbyVision trait); --upscale opts into
@@ -101,6 +101,8 @@ func printUsage() {
                       into a window; --cycle-el S flips the FEL residual every S
                       seconds, which needs --fel and a surface; --subs activates the first
                       matching embedded subtitle track and logs overlay cues;
+                      --frame-tap installs the video frame tap and prints its
+                      frames per second, mean colour and lag;
                       --audio-stats taps decoded PCM and prints per-second audio lead
                       plus PTS-continuity gaps; seekback rewinds 20 s at t=15 and
                       returns to the live edge at t=30; seekfar (or seekfar@N)
@@ -108,7 +110,9 @@ func printUsage() {
                       needs a producer restart; --switch-audio replays a host
                       applying a language preference just after play, default +20 ms;
                       --teletext-page fixes the caption page at load, while
-                      --switch-teletext-page changes it on the playing channel
+                      --switch-teletext-page changes it on the playing channel;
+                      --cc picks the closed-caption format read from the video
+                      (708 with 608 as fallback, 608 only, or both as two tracks)
                       --drop-audio forces the audio pipeline to fail (AE#462), so
                       the video-only drop and its published audioDelivery can be
                       observed without a source this build cannot decode
@@ -116,7 +120,7 @@ func printUsage() {
                       --reload-applying corrects a LoadOption on the playing
                       session through #460's session-preserving reload, repeatable;
                       keys header.<Name>, audio-bridge, preferred-audio,
-                      decode-path, dolby-vision, untagged-color, prefer-dual-layer-dv, is-live
+                      decode-path, dolby-vision, untagged-color, prefer-dual-layer-dv, cc, is-live
                       (is-live is there to show the refusal: a field that names the
                       session is refused, not silently ignored), default +20 s;
                       --sequential-origin declares a fake-range origin (one unranged
@@ -236,6 +240,9 @@ func printUsage() {
                      Warm N bytes instead. Measure this against a REAL
                      origin: on loopback the round trip it removes costs
                      nothing, which is the trap #281 was built out of.
+      --prewarm-start
+                     Also warm the bytes at --start-position, the way a
+                     host warms a film the viewer will resume.
 
     Flags (serve / seektest):
       --throttle-kbps N
@@ -982,6 +989,7 @@ if first == "play" {
         exit(64)
     }
     let audioStats = takeFlag("--audio-stats", from: &rest)
+    let frameTap = takeFlag("--frame-tap", from: &rest)
     // AE#1100: answers `liveReopenURL` by rewriting this query parameter to a fresh value per reopen,
     // the way a host mints a new HDHomeRun SessionID.
     let liveReopenParameter = takeStringFlag("--live-reopen-param", from: &rest)
@@ -1028,7 +1036,19 @@ if first == "play" {
     let playFelOutput = takeFlag("--fel-output", from: &rest)
     // #846: `LoadOptions.upscalesLowResolutionVideo`, off by default as in the engine.
     // AE#1039: `LoadOptions.upscaleScaler = .lineArt`; implies --upscale.
-    let playLineArt = takeFlag("--line-art", from: &rest)
+    // AE#1317: `LoadOptions.lineArt` as `MODE[,SIZE]` (restore, restoreSoft, denoise, upscaleOnly; small,
+    // medium, large); implies --line-art.
+    var playLineArtSettings = LineArtSettings()
+    let lineArtSpec = takeStringFlag("--line-art-preset", from: &rest)
+    if let spec = lineArtSpec {
+        guard let settings = LineArtSettings(aetherctlSpec: spec) else {
+            print("ERROR: --line-art-preset takes restore, restoreSoft, denoise or upscaleOnly, then optionally "
+                  + ",small, ,medium or ,large; got '\(spec)'")
+            exit(64)
+        }
+        playLineArtSettings = settings
+    }
+    let playLineArt = takeFlag("--line-art", from: &rest) || lineArtSpec != nil
     let playUpscale = takeFlag("--upscale", from: &rest) || playLineArt
     // `LoadOptions.upscalesFullHDVideo`: Lanczos for 1080p sources, off by default as in the engine.
     let playUpscaleFullHD = takeFlag("--upscale-fullhd", from: &rest)
@@ -1119,8 +1139,8 @@ if first == "play" {
     }
     // AE#1230: `LoadOptions.deinterlaceDecomb`, bwdecomb_videotoolbox in bwdif_videotoolbox's place.
     let playDecomb = takeFlag("--deinterlace-decomb", from: &rest)
-    // #853: `LoadOptions.inverseTelecine`. `.auto` samples SD NTSC MPEG-2 at load and matches fields on
-    // film; `off` is the deinterlacer alone; `force` matches fields without the sample.
+    // #853: `LoadOptions.inverseTelecine`. `.auto` samples interlaced NTSC-rate sources at load and matches
+    // fields on film; `off` is the deinterlacer alone; `force` matches fields whatever the sample says.
     let playInverseTelecineSpec = takeStringFlag("--inverse-telecine", from: &rest)
     let playInverseTelecine: InverseTelecineMode
     if let playInverseTelecineSpec {
@@ -1176,6 +1196,11 @@ if first == "play" {
     PlayStartOverrides.sourceTailPrefetchBytes = takeIntFlag("--tail-prefetch-kb", in: 0...1_048_576, from: &rest)
         .map { $0 << 10 }
     PlayStartOverrides.boundsResumedHeadFetch = takeFlag("--bound-resumed-head", from: &rest)
+    // LoadOptions.sharesSourceBytes: every reader shares the session's fetched bytes. The tick's
+    // bytes= field and the end summary count what each reader fetched and read from the store.
+    PlayStartOverrides.sharesSourceBytes = takeFlag("--shares-source-bytes", from: &rest)
+    PlayStartOverrides.sourceByteStoreMemoryBytes = takeIntFlag("--source-store-mb", in: 4...4096, from: &rest)
+        .map { $0 << 20 }
     // #731: TrueHD Atmos or DTS:X rendered into a bed as APAC; the 1 Hz line then reports its objects.
     let playObjectAudio = objectAudioRendering(
         takeStringFlag("--atmos-bed", from: &rest), format: takeStringFlag("--bed-format", from: &rest))
@@ -1220,6 +1245,15 @@ if first == "play" {
                                   delayMilliseconds: parts.count == 2 ? (Int(parts[1]) ?? 20) : 20)
     }
     let teletextPage = takeIntFlag("--teletext-page", from: &rest)
+    // LoadOptions.embeddedClosedCaptionPreference: which caption format is read from A/53 data in the video.
+    let closedCaptionValues: [String: EmbeddedClosedCaptionPreference] = ["608": .prefer608, "708": .prefer708, "both": .both]
+    let closedCaptions: EmbeddedClosedCaptionPreference? = takeStringFlag("--cc", from: &rest).map { value in
+        guard let preference = closedCaptionValues[value.lowercased()] else {
+            FileHandle.standardError.write(Data("--cc takes 608, 708 or both\n".utf8))
+            exit(64)
+        }
+        return preference
+    }
     // AE#1031: the two directions can be set apart; a direction left out keeps the offset reach.
     let subtitleReach = SubtitleReachRequest(
         offset: takeDoubleFlag("--subtitle-offset-reach", in: 0...600, from: &rest),
@@ -1360,8 +1394,14 @@ if first == "play" {
                 exit(64)
             }
             optionChanges.append(.autoplay(flag))
+        } else if key == "cc" {
+            guard let preference = closedCaptionValues[value.lowercased()] else {
+                print("ERROR: --reload-applying cc takes 608|708|both, got '\(value)'")
+                exit(64)
+            }
+            optionChanges.append(.closedCaptions(preference))
         } else {
-            print("ERROR: --reload-applying key '\(key)' is not one of header.<Name>, audio-bridge, preferred-audio, decode-path, dolby-vision, prefer-dual-layer-dv, fel-mode, is-live, autoplay")
+            print("ERROR: --reload-applying key '\(key)' is not one of header.<Name>, audio-bridge, preferred-audio, decode-path, dolby-vision, prefer-dual-layer-dv, fel-mode, is-live, autoplay, cc")
             exit(64)
         }
     }
@@ -1422,6 +1462,7 @@ if first == "play" {
     // with, which is the trap #281 was built out of.
     let prewarmRequested = takeFlag("--prewarm", from: &rest)
     let prewarmBytes = takeIntFlag("--prewarm-bytes", from: &rest)
+    let prewarmStart = takeFlag("--prewarm-start", from: &rest)
     rejectStrayFlags(rest, subcommand: "play")
     if let playThrottleKbps {
         AetherEngine.setSourceThrottleKbpsForTesting(playThrottleKbps)
@@ -1446,7 +1487,7 @@ if first == "play" {
         EngineNetwork.proxyConfigurations = [configuration]
         print("[aetherctl] AE#1196: every engine request goes through the SOCKS5 proxy at \(socks5Proxy)")
     }
-    if prewarmRequested || prewarmBytes != nil {
+    if prewarmRequested || prewarmBytes != nil || prewarmStart {
         let target = parseSourceURL(urlArg)
         let budget = prewarmBytes ?? AetherEngine.defaultPrewarmByteBudget
         let started = Date()
@@ -1456,22 +1497,25 @@ if first == "play" {
         // and the warm never starts. That deadlock is why this flag measured nothing (#551).
         Task.detached {
             let report = await AetherEngine.prewarm(url: target, httpHeaders: playHeaders,
-                                                    byteBudget: budget)
+                                                    byteBudget: budget,
+                                                    startPosition: prewarmStart ? playStartPosition : nil,
+                                                    vodSegmentDuration: PlayStartOverrides.vodSegmentDuration)
             let ms = Int(Date().timeIntervalSince(started) * 1000)
             if let declined = report.declined {
                 print("[aetherctl] prewarm declined after \(ms)ms: \(declined)")
             } else {
                 print("[aetherctl] prewarm retained \(report.retainedBytes)B of "
-                      + "\(report.contentLength.map(String.init) ?? "?")B in \(ms)ms")
+                      + "\(report.contentLength.map(String.init) ?? "?")B in \(ms)ms"
+                      + (prewarmStart ? ", \(report.startPositionBytes)B of it at the start position" : ""))
             }
             done.signal()
         }
         done.wait()
     }
-    exit(runPlay(url: parseSourceURL(urlArg), seconds: seconds, live: live, nativeHLS: nativeHLS, liveIngest: liveIngest, fastZap: playFastZap, liveStartImmediately: liveStartImmediately, liveRebufferResume: liveRebufferResume, liveCushion: liveCushion, liveJoinAtStart: liveJoinAtStart, dvrWindow: dvrWindow, subsPick: subsPick, hostCalls: hostCalls, audioStats: audioStats, liveReopenParameter: liveReopenParameter, seekEvery: seekEvery, seekPattern: seekPattern, seekCount: seekCount, seekAfter: seekAfter, startPosition: playStartPosition, mallocCensus: mallocCensus, forceSoftware: playForceSW, softwareEscalation: playSoftwareEscalation,
+    exit(runPlay(url: parseSourceURL(urlArg), seconds: seconds, live: live, nativeHLS: nativeHLS, liveIngest: liveIngest, fastZap: playFastZap, liveStartImmediately: liveStartImmediately, liveRebufferResume: liveRebufferResume, liveCushion: liveCushion, liveJoinAtStart: liveJoinAtStart, dvrWindow: dvrWindow, subsPick: subsPick, hostCalls: hostCalls, audioStats: audioStats, frameTap: frameTap, liveReopenParameter: liveReopenParameter, seekEvery: seekEvery, seekPattern: seekPattern, seekCount: seekCount, seekAfter: seekAfter, startPosition: playStartPosition, mallocCensus: mallocCensus, forceSoftware: playForceSW, softwareEscalation: playSoftwareEscalation,
                  censusThresholdMB: censusThresholdMB, censusHz: censusHz, frameTimes: frameTimes, presentTimes: presentTimes, servedURL: servedURL, pictureProbe: pictureProbe, pictureOrigin: pictureOrigin, nativeVideoFrameDiagnostics: nativeVideoFrameDiagnostics, nativeVideoFrameRecovery: nativeVideoFrameRecovery, sidecars: sidecars,
                  audioSwitch: audioSwitch,
-                 teletextPage: teletextPage, teletextSwitch: teletextSwitch,
+                 teletextPage: teletextPage, closedCaptions: closedCaptions, teletextSwitch: teletextSwitch,
                  subtitleReach: subtitleReach,
                  audioDelayMs: audioDelayMs, audioDelaySwitches: audioDelaySwitches,
                  audioShaping: audioShaping, audioShapingSwitches: audioShapingSwitches,
@@ -1502,6 +1546,7 @@ if first == "play" {
                  upscaleScaler: playLineArt ? .lineArt : .automatic,
                  upscalesFullHDVideo: playUpscaleFullHD,
                  ewaLanczos: playEWALanczos,
+                 lineArt: playLineArtSettings,
                  videoProcessing: playVideoProcessing,
                  attachSurface: playAttachSurface,
                  record: playRecord,
@@ -1572,6 +1617,9 @@ if ["probe", "serve", "validate", "swdecode", "extract", "audio", "customio"].co
         }
         return CGRect(x: parts[0], y: parts[1], width: parts[2], height: parts[3])
     }
+    // AE#1260: `--detect-picture-area` surveys the source first, like LoadOptions.declaresDetectedPictureArea.
+    let serveDetectsPictureArea = takeFlag("--detect-picture-area", from: &rest)
+    let servePictureAreaBudget = takeDoubleFlag("--picture-area-budget", from: &rest) ?? 3
     let audioOnlyFlag = takeFlag("--audio-only", from: &rest)
     // AE#445: the custom-source live shape had no harness at all, so a retention question about it
     // could only be reasoned about. These four flags are the reporter's reader in parameters.
@@ -1679,7 +1727,8 @@ if ["probe", "serve", "validate", "swdecode", "extract", "audio", "customio"].co
                  objectAudioRendering: serveObjectAudioRendering,
                  // `--audio-index` (parsed once above, shared with customio): serve that source stream.
                  audioStreamIndex: customAudioIndex, stereo: serveStereo, untaggedColor: untaggedColor,
-                 pictureArea: servePictureArea)
+                 pictureArea: servePictureArea ?? (serveDetectsPictureArea
+                     ? surveyPictureArea(url: url, budgetSeconds: servePictureAreaBudget) : nil))
     case "validate":
         exit(runValidate(url: url, dvModeAvailable: dvModeAvailable, forceDVWithoutDisplay: forceDV,
                          dolbyVisionHandling: dvHandling))

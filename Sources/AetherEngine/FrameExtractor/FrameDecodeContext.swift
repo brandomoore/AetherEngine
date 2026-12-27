@@ -36,6 +36,9 @@ final class FrameDecodeContext: @unchecked Sendable {
     /// `LoadOptions.decryption` of the session this extractor reads for (AE#1180). Nil for a host's
     /// own extractor, which then refuses an encrypted source rather than decode ciphertext.
     private let decryption: ClearKeyDecryption?
+    /// Shared source bytes: the session's store, for an extractor over the session's own
+    /// URL. Keyframes the session already fetched are store hits. Nil for every other extractor.
+    private let sourceByteStore: SourceByteStore?
     /// Keeps the HDR tone-map graph between stills. A context makes its own and frees the graph in
     /// `close()`; one handed in at init is shared with other contexts and outlives this one.
     private let toneMapper: HDRToneMapper
@@ -57,6 +60,8 @@ final class FrameDecodeContext: @unchecked Sendable {
     /// sources (NTSC/PAL DVD, anamorphic Blu-ray) store non-square pixels; without
     /// this the thumbnail draws square-pixel and looks stretched. Defaults 1:1.
     private var streamSAR = AVRational(num: 1, den: 1)
+    /// See `X264BuildTag`. Read from the head at open.
+    private var x264Build: Int?
     private(set) var isOpen = false
     /// Where the last frame-accurate decode left the decoder (AetherPlayer#21). A slow swipe asks for
     /// one frame after another; re-seeking to the keyframe for each step re-decoded the whole GOP every
@@ -172,8 +177,9 @@ final class FrameDecodeContext: @unchecked Sendable {
 
     init(url: URL, httpHeaders: [String: String], selectTitleID: Int? = nil,
          allowsHardwareDecode: Bool = false, requestHeaderStore: RequestHeaderStore? = nil,
-         decryption: ClearKeyDecryption? = nil) {
+         decryption: ClearKeyDecryption? = nil, sourceByteStore: SourceByteStore? = nil) {
         self.url = url
+        self.sourceByteStore = sourceByteStore
         self.openedHTTPHeaders = httpHeaders
         self.requestHeaderStore = requestHeaderStore
         self.reader = nil
@@ -193,6 +199,7 @@ final class FrameDecodeContext: @unchecked Sendable {
         self.url = URL(string: "aether-custom://frame-extractor")!
         self.openedHTTPHeaders = [:]
         self.requestHeaderStore = nil
+        self.sourceByteStore = nil
         self.reader = reader
         self.formatHint = formatHint
         self.selectTitleID = selectTitleID
@@ -329,7 +336,8 @@ final class FrameDecodeContext: @unchecked Sendable {
                              selectTitleID: selectTitleID)
         } else {
             try demuxer.open(url: url, extraHeaders: httpHeaders,
-                             profile: profile.withRequestHeaders(requestHeaderStore),
+                             profile: profile.withRequestHeaders(requestHeaderStore)
+                                .withSourceByteStore(sourceByteStore),
                              selectTitleID: selectTitleID)
         }
         self.demuxer = demuxer
@@ -366,6 +374,8 @@ final class FrameDecodeContext: @unchecked Sendable {
         guard let codec = avcodec_find_decoder(codecpar.pointee.codec_id) else {
             throw Self.sourceFailure(.unsupportedCodec, probe: demuxer.probeReport)
         }
+        // A still is decoded from the keyframe before it, so the first picture is not seen otherwise.
+        x264Build = demuxer.x264BuildOfFirstPicture(streamIndex: videoIdx)
         var openedWithHardware = false
         if Self.stillUsesHardware(allows: allowsHardwareDecode, disabled: hardwareDecodeDisabled,
                                   dvNoBaseLayer: isDolbyVisionNoBaseLayer) {
@@ -401,11 +411,14 @@ final class FrameDecodeContext: @unchecked Sendable {
         useHardware: Bool
     ) throws -> UnsafeMutablePointer<AVCodecContext> {
         let hardwareDevice = useHardware ? hardwareDeviceContext : nil
+        // Belt-and-suspenders with the software get_format callback.
+        var options: [String: String] = useHardware ? [:] : ["hwaccel": "none"]
+        options[X264BuildTag.decoderOptionName] = X264BuildTag.decoderOption(
+            codecID: codecpar.pointee.codec_id, build: x264Build)
         do {
             return try FFmpegDecoderContext.open(
                 codec: codec, codecpar: codecpar, maxPixels: FFmpegDecoderContext.maxVideoPixels,
-                // Belt-and-suspenders with the software get_format callback.
-                options: useHardware ? [:] : ["hwaccel": "none"]
+                options: options
             ) { ctx in
                 if let hardwareDevice {
                     ctx.pointee.hw_device_ctx = av_buffer_ref(hardwareDevice)

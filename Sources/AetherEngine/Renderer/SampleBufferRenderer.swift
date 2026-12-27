@@ -286,6 +286,25 @@ final class SampleBufferRenderer: @unchecked Sendable {
         reorderLock.unlock()
     }
 
+    /// AE#1383: the video frame tap, given every accepted frame before subtitles are drawn on it.
+    /// Same locking as the observer.
+    private var _videoFrameTap: VideoFrameTapWorker?
+    func setVideoFrameTap(_ tap: VideoFrameTapWorker?) {
+        reorderLock.lock()
+        _videoFrameTap = tap
+        reorderLock.unlock()
+    }
+
+    /// The master clock on the source axis, nil while it stands.
+    var runningClockSeconds: Double? {
+        reorderLock.lock()
+        let timeline = _timeline
+        reorderLock.unlock()
+        guard let timebase = videoRenderer.timebase as CMTimebase?, CMTimebaseGetRate(timebase) > 0 else { return nil }
+        let seconds = CMTimeGetSeconds(CMTimebaseGetTime(timebase))
+        return timeline?.sourceSeconds(forRenderer: seconds) ?? seconds
+    }
+
     /// AE#395: the session's renderer axis, shared with the `AudioOutput` whose synchronizer this
     /// renderer runs on. Only the stamp on the sample buffer moves onto it; the reorder buffer, the
     /// frontier and the frame-time reports stay on the source axis. Guarded by `reorderLock`.
@@ -434,7 +453,56 @@ final class SampleBufferRenderer: @unchecked Sendable {
         if let settled { observer?(settled) }
     }
 
-    private var dolbyVisionBySurface: [(surface: IOSurfaceID, dolbyVision: CFDictionary)] = []
+    // MARK: - Upscale window (Sodalite#118 follow-up)
+
+    /// A change of the window the frames show (`UpscaleWindowTag`), at the first frame it applies to.
+    struct WindowTransition: Equatable, Sendable {
+        var ptsSeconds: Double
+        /// Normalized to the picture; nil for a whole frame.
+        var window: CGRect?
+    }
+
+    /// The window of the last frame handed to the layer; `.none` after a flush, so the next frame records
+    /// its window whatever it is. Guarded by `reorderLock`.
+    private var _lastHandedWindow: CGRect?? = .none
+    /// Transitions handed to the layer whose time the view has not taken yet, oldest first. Guarded by
+    /// `reorderLock`.
+    private var _windowTransitions: [WindowTransition] = []
+    private var _windowTransitionObserver: (@Sendable () -> Void)?
+    /// The window of each recently enqueued frame by its IOSurface, newest last. The layer's readback of
+    /// the shown frame drops buffer attachments, so the tag cannot be read off it; the surface is the same
+    /// one. Pools reuse surfaces, and a reused one is recorded again at its next enqueue. Guarded by
+    /// `reorderLock`.
+    /// `format` is the sample buffer's description, which carries the colour and aspect the readback
+    /// drops (AE#1318); it is the cached one `createSampleBuffer` reuses, so keeping it costs nothing.
+    private var _windowBySurface: [(surface: IOSurfaceID, generation: UInt64, tag: UpscaleWindowTag?, ptsSeconds: Double,
+                                    format: CMFormatDescription?, dolbyVision: CFDictionary?)] = []
+    private static let windowBySurfaceCapacity = 32
+
+    /// The window of `shown`, a frame the layer read back, nil inside for a whole frame. `.none` when the
+    /// frame is not one this renderer enqueued recently. A windowed frame gets its tag back, so a still made
+    /// from it is laid out as its window.
+    func window(ofShown shown: CVPixelBuffer) -> CGRect?? {
+        if let tag = UpscaleWindowTag.read(from: shown) { return .some(tag.window) }
+        guard let surface = CVPixelBufferGetIOSurface(shown)?.takeUnretainedValue() else { return .none }
+        let id = IOSurfaceGetID(surface)
+        reorderLock.lock()
+        let entry = _windowBySurface.last { $0.surface == id && $0.generation == _flushGeneration }
+        reorderLock.unlock()
+        guard let entry else { return .none }
+        entry.tag?.attach(to: shown)
+        return .some(entry.tag?.window)
+    }
+
+    /// The format description `shown` was enqueued with, found by its IOSurface like `window(ofShown:)`.
+    /// nil when the frame is not one this renderer enqueued recently.
+    func formatDescription(ofShown shown: CVPixelBuffer) -> CMFormatDescription? {
+        guard let surface = CVPixelBufferGetIOSurface(shown)?.takeUnretainedValue() else { return nil }
+        let id = IOSurfaceGetID(surface)
+        reorderLock.lock()
+        defer { reorderLock.unlock() }
+        return _windowBySurface.last { $0.surface == id && $0.generation == _flushGeneration }?.format
+    }
 
     /// Puts back on `shown` what the readback dropped of a Dolby Vision frame: its RPU and its colour tags.
     /// A Profile 5 still without them is shown as YCbCr, green and purple.
@@ -442,7 +510,7 @@ final class SampleBufferRenderer: @unchecked Sendable {
         guard let surface = CVPixelBufferGetIOSurface(shown)?.takeUnretainedValue() else { return }
         let id = IOSurfaceGetID(surface)
         reorderLock.lock()
-        let attachments = dolbyVisionBySurface.last { $0.surface == id }?.dolbyVision
+        let attachments = _windowBySurface.last { $0.surface == id }?.dolbyVision
         reorderLock.unlock()
         if let attachments { CVBufferSetAttachments(shown, attachments, .shouldPropagate) }
     }
@@ -451,6 +519,77 @@ final class SampleBufferRenderer: @unchecked Sendable {
     static func dolbyVisionAttachments(of buffer: CVPixelBuffer) -> CFDictionary? {
         guard CVBufferCopyAttachment(buffer, DoviDisplayMetadata.rpuDataKey as CFString, nil) != nil else { return nil }
         return CVBufferCopyAttachments(buffer, .shouldPropagate)
+    }
+
+    /// Told, off-main and with no lock held, when a frame with another window than the one before it went
+    /// to the layer.
+    func setWindowTransitionObserver(_ observer: (@Sendable () -> Void)?) {
+        reorderLock.lock()
+        _windowTransitionObserver = observer
+        reorderLock.unlock()
+    }
+
+    /// The window the layer shows by `seconds` (source time): the newest transition at or before it, which
+    /// is taken out with the older ones. `.none` when no transition is due.
+    func takeWindowTransition(through seconds: Double) -> CGRect?? {
+        reorderLock.lock()
+        defer { reorderLock.unlock() }
+        let due = _windowTransitions.prefix { $0.ptsSeconds <= seconds }
+        guard let newest = due.last else { return .none }
+        _windowTransitions.removeFirst(due.count)
+        return .some(newest.window)
+    }
+
+    /// The window the layer shows with `shown`, a frame it read back: the transitions due by that frame's
+    /// own time are taken, and the newest of them is returned when it is that frame's window. `.none`,
+    /// with nothing taken, for a frame from before the next transition (a later one may go back to the
+    /// window on screen) or one this renderer does not know.
+    func takeWindowTransition(reachingShown shown: CVPixelBuffer) -> CGRect?? {
+        guard let surface = CVPixelBufferGetIOSurface(shown)?.takeUnretainedValue() else { return .none }
+        let id = IOSurfaceGetID(surface)
+        reorderLock.lock()
+        defer { reorderLock.unlock() }
+        guard let entry = _windowBySurface.last(where: { $0.surface == id && $0.generation == _flushGeneration }) else { return .none }
+        let due = _windowTransitions.prefix { $0.ptsSeconds <= entry.ptsSeconds + 1e-6 }
+        guard let newest = due.last, newest.window == entry.tag?.window else { return .none }
+        _windowTransitions.removeFirst(due.count)
+        return .some(newest.window)
+    }
+
+    /// The window of the next transition the view has not taken, `.none` when none waits.
+    var nextWindowTransitionWindow: CGRect?? {
+        reorderLock.lock()
+        defer { reorderLock.unlock() }
+        return _windowTransitions.first.map { .some($0.window) } ?? .none
+    }
+
+    /// The time of the next transition the view has not taken, nil when none waits.
+    var nextWindowTransitionSeconds: Double? {
+        reorderLock.lock()
+        defer { reorderLock.unlock() }
+        return _windowTransitions.first?.ptsSeconds
+    }
+
+    /// The layer's clock in source seconds and its rate, nil before it has a timebase.
+    var sourceClock: (seconds: Double, rate: Double)? {
+        guard let timebase = videoRenderer.timebase as CMTimebase? else { return nil }
+        let rendererSeconds = CMTimeGetSeconds(CMTimebaseGetTime(timebase))
+        guard rendererSeconds.isFinite else { return nil }
+        reorderLock.lock()
+        let timeline = _timeline
+        reorderLock.unlock()
+        return (timeline?.sourceSeconds(forRenderer: rendererSeconds) ?? rendererSeconds, CMTimebaseGetRate(timebase))
+    }
+
+    /// Records the frame's window if it changed. With `reorderLock` held; true when the observer is due.
+    private func noteWindow(_ window: CGRect?, ptsSeconds: Double) -> Bool {
+        if case let .some(last) = _lastHandedWindow, last == window { return false }
+        _lastHandedWindow = .some(window)
+        let transition = WindowTransition(ptsSeconds: ptsSeconds, window: window)
+        // Frames go out in display order; a late one is kept in order all the same.
+        let index = _windowTransitions.lastIndex { $0.ptsSeconds <= ptsSeconds }.map { $0 + 1 } ?? 0
+        _windowTransitions.insert(transition, at: index)
+        return true
     }
 
     /// #489: the gravity is a construction parameter, not something a caller assigns afterwards.
@@ -1075,10 +1214,15 @@ final class SampleBufferRenderer: @unchecked Sendable {
         _pendingPresentation.removeAll()
         if removingDisplayedImage {
             _lastEnqueuedFrame = nil
-            dolbyVisionBySurface.removeAll(keepingCapacity: true)
+            _windowBySurface.removeAll()
+        } else {
+            // The held image can still need its Dolby Vision attachments after the seek.
+            _windowBySurface.removeAll { $0.dolbyVision == nil }
         }
         _activePictureFrame = nil
         activePictureTimeline.invalidate()
+        _windowTransitions.removeAll()
+        _lastHandedWindow = .none
         // #407: the next frame handed over will not follow the last one, so the gap between them is
         // not a cadence measurement. Left standing, every seek would report one enormous interval.
         _lastHandedPtsSeconds = nil
@@ -1148,12 +1292,13 @@ final class SampleBufferRenderer: @unchecked Sendable {
         beforeActivePictureHandoverForTesting?()
         #endif
         let outputBuffer = subtitleCompositor.composite(pixelBuffer, ptsSeconds: pts.seconds)
+        let windowTag = UpscaleWindowTag.read(from: pixelBuffer)
         reorderLock.lock()
         let timeline = _timeline
         reorderLock.unlock()
         guard let sampleBuffer = createSampleBuffer(
             from: outputBuffer, pts: timeline?.rendererTime(forSource: pts) ?? pts,
-            duration: Self.frameDuration(from: pts, to: nextPTS)) else {
+            duration: Self.frameDuration(from: pts, to: nextPTS), presentedSize: windowTag?.logicalSize) else {
             // #407: a frame the decoder produced and the layer never saw. Counted, because the
             // per-second frame count is taken on the decoder's side of this line.
             reorderLock.lock()
@@ -1205,13 +1350,15 @@ final class SampleBufferRenderer: @unchecked Sendable {
         target.enqueue(sampleBuffer)
         let accepted = queueFlushReasonNow() == nil
         reorderLock.lock()
+        let windowObserver = pts.isNumeric && noteWindow(windowTag?.window, ptsSeconds: CMTimeGetSeconds(pts))
+            ? _windowTransitionObserver : nil
         if let surface = CVPixelBufferGetIOSurface(outputBuffer)?.takeUnretainedValue() {
             let id = IOSurfaceGetID(surface)
-            dolbyVisionBySurface.removeAll { $0.surface == id }
-            if let attachments = Self.dolbyVisionAttachments(of: outputBuffer) {
-                dolbyVisionBySurface.append((id, attachments))
-                if dolbyVisionBySurface.count > 32 { dolbyVisionBySurface.removeFirst() }
-            }
+            _windowBySurface.removeAll { $0.surface == id }
+            _windowBySurface.append((id, _flushGeneration, windowTag, pts.isNumeric ? CMTimeGetSeconds(pts) : -.infinity,
+                                     CMSampleBufferGetFormatDescription(sampleBuffer),
+                                     Self.dolbyVisionAttachments(of: outputBuffer)))
+            if _windowBySurface.count > Self.windowBySurfaceCapacity { _windowBySurface.removeFirst() }
         }
         _lastEnqueuedFrame = pixelBuffer
         if accepted, let analysisGeneration,
@@ -1232,6 +1379,7 @@ final class SampleBufferRenderer: @unchecked Sendable {
             }
         }
         reorderLock.unlock()
+        windowObserver?()
 
         // #311: reported here rather than at admission, so it describes frames the compositor has
         // been given. A frame refused for an unschedulable timestamp, skipped after a seek, or lost
@@ -1240,9 +1388,11 @@ final class SampleBufferRenderer: @unchecked Sendable {
         let observer = _frameEnqueuedObserver
         let generation = _flushGeneration
         let handoverHook = accepted ? _handoverHook : nil
+        let videoFrameTap = accepted ? _videoFrameTap : nil
         reorderLock.unlock()
         observer?(SoftwareVideoFrameTime(presentation: pts, generation: generation))
         if let handoverHook, pts.isNumeric { handoverHook(CMTimeGetSeconds(pts)) }
+        videoFrameTap?.offer(pixelBuffer, sourceSeconds: CMTimeGetSeconds(pts), generation: generation)
 
         reorderLock.lock()
         enqueueCount += 1
@@ -1299,8 +1449,10 @@ final class SampleBufferRenderer: @unchecked Sendable {
     }
 
     /// Internal (not private) for #177 regression tests: the PAR-keyed cache behavior is the fix.
+    /// `presentedSize` stands in for the buffer's own size in the settled display size: a windowed
+    /// upscale frame reports the whole picture's (`UpscaleWindowTag.logicalSize`).
     func createSampleBuffer(from pixelBuffer: CVPixelBuffer, pts: CMTime,
-                            duration: CMTime = .invalid) -> CMSampleBuffer? {
+                            duration: CMTime = .invalid, presentedSize: CGSize? = nil) -> CMSampleBuffer? {
         // Cache hit avoids CMVideoFormatDescriptionCreateForImageBuffer allocation + CF refcount churn on every frame.
         let par = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferPixelAspectRatioKey, nil) as? NSDictionary
         let key = FormatDescriptionKey(
@@ -1335,7 +1487,7 @@ final class SampleBufferRenderer: @unchecked Sendable {
             guard status == noErr, let new = formatDesc else { return nil }
             // #353: a new description is the only moment the picture can change shape, so the
             // settled size is taken here and reported outside the lock.
-            let settled = Self.presentationSize(of: new)
+            let settled = presentedSize ?? Self.presentationSize(of: new)
             reorderLock.lock()
             cachedFormatDesc = new
             cachedFormatKey = key

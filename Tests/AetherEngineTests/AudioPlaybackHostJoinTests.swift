@@ -24,9 +24,9 @@ struct AudioPlaybackHostJoinTests {
         var all: [Entry] { lock.lock(); defer { lock.unlock() }; return entries }
     }
 
-    private func openFLAC(seconds: Double) throws -> Demuxer {
+    private func openFLAC(seconds: Double, silent: Bool = false) throws -> Demuxer {
         let demuxer = Demuxer()
-        try demuxer.open(url: try GaplessAudioFixture.writeFLAC(seconds: seconds))
+        try demuxer.open(url: try GaplessAudioFixture.writeFLAC(seconds: seconds, silent: silent))
         return demuxer
     }
 
@@ -44,7 +44,8 @@ struct AudioPlaybackHostJoinTests {
                                audioStreamIndex: 0, normalizationGainDB: nil)
             return host
         }
-        let next = try openFLAC(seconds: nextSeconds)
+        // A long item is silent, which is the cheap kind to write.
+        let next = try openFLAC(seconds: nextSeconds, silent: nextSeconds > 10)
         host.setNextSource(demuxer: next, audioStreamIndex: next.audioStreamIndex, normalizationGainDB: nil)
         // An open item's producer is built ahead of the join, on the main actor.
         try await waitFor { host.pendingNextIsBuiltForTesting }
@@ -79,10 +80,11 @@ struct AudioPlaybackHostJoinTests {
 
     @Test("joinPublishesNoEnd: no end at the boundary, one crossing", .timeLimit(.minutes(3)))
     func joinPublishesNoEnd() async throws {
-        // An 8 s second item, so a crossing the 250 ms tick makes late still comes well before the one
+        // A 60 s second item, so a crossing the 250 ms tick makes late still comes well before the one
         // the end path forces at item 2's end. Behind a 1.5 s item the main actor was held past it on CI
-        // (crossed 1.58 s after the boundary, prep commit ebb77cd45).
-        let (host, crossings, cancellables) = try await makeHost(nextSeconds: 8)
+        // (crossed 1.58 s after the boundary, prep commit ebb77cd45), and behind an 8 s one a full run
+        // crossed 7.04 s late. The test seeks to the end instead of playing up to it.
+        let (host, crossings, cancellables) = try await makeHost(nextSeconds: 60)
         defer { host.stop(); _ = cancellables }
         var endSeenBeforeCrossing = false
         host.play()
@@ -94,11 +96,11 @@ struct AudioPlaybackHostJoinTests {
         #expect(crossings.value == 1)
         // At item 1's boundary, not at item 2's end, where the end path forces a crossing of its own.
         // Read at the crossing, not here: on the one-thread CI pool the test resumed after the second
-        // item had ended too (main d954705f8). 6 s leaves the tick that much room and still sits under
-        // item 2's 8 s.
+        // item had ended too (main d954705f8). The end path crosses at item 2's end, 60 s on.
         let boundary = try #require(host.joinTimelineForTesting).boundarySeconds
         let clock = try #require(crossings.clockAtCrossing)
-        #expect(clock - boundary < 6.0, "crossed \(clock - boundary) s after the boundary")
+        #expect(clock - boundary < 50, "crossed \(clock - boundary) s after the boundary")
+        await host.seek(to: 59)
         try await waitFor { host.didReachEnd }
         #expect(crossings.value == 1)
     }
@@ -378,6 +380,41 @@ struct AudioPlaybackHostJoinTests {
         try await waitFor { host.currentTime > target + 0.3 || host.didReachEnd }
         #expect(host.currentTime < 4.2)
         #expect(crossings.value == 1)
+    }
+
+    /// The renderer clock runs on past the last sample until the end parks it. With the main actor held
+    /// past the end, it published 4.5 s into a 1.6 s item (2.5 s for a joined one), and a CI run of
+    /// `seekAfterCrossing` saw more than 4.2 s of a 4.1 s item the same way. The first item is shorter
+    /// than the joined one, so no item-1 time can exceed the duration checked at the end.
+    @Test("endHoldsPublishedTime: a main actor held past the end never publishes beyond the last sample",
+          .timeLimit(.minutes(3)), arguments: [true, false])
+    @MainActor func endHoldsPublishedTime(joined: Bool) async throws {
+        let host: AudioPlaybackHost
+        let crossings: Counter
+        var cancellables = Set<AnyCancellable>()
+        if joined {
+            let made = try await makeHost(firstSeconds: 1, nextSeconds: 1.5)
+            host = made.0; crossings = made.1; cancellables = made.2
+        } else {
+            host = AudioPlaybackHost()
+            try await host.load(demuxer: try openFLAC(seconds: 1.5), startPosition: nil, audioSourceStreamIndex: nil)
+            crossings = Counter()
+        }
+        defer { host.stop(); _ = cancellables }
+        var peak = 0.0
+        host.$currentTime.sink { peak = max(peak, $0) }.store(in: &cancellables)
+        host.play()
+        try await waitFor { (host.clockSecondsForTesting ?? 0) > 0.5 }
+        // Just past every end (about 0.5 s left of item 1 plus the 1.6 s item 2, or 1.1 s of the only
+        // item). Kept short: the hold starves every suite running in parallel.
+        usleep(joined ? 2_600_000 : 1_600_000)
+        try await waitFor { host.didReachEnd }
+        try await Task.sleep(for: .milliseconds(600))
+        if joined {
+            #expect(crossings.value == 1)
+            #expect(try #require(crossings.timeAtCrossing) <= host.duration + 1.0 / 44100)
+        }
+        #expect(peak <= host.duration + 1.0 / 44100, "published \(peak) s of a \(host.duration) s item")
     }
 
     @Test("pauseAcrossBoundary: a pause just before the boundary, then resume, crosses once", .timeLimit(.minutes(3)))

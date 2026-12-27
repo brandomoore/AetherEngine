@@ -187,8 +187,18 @@ protocol HLSSegmentProvider: AnyObject {
 
     /// AE#446 round 5: tell the provider which segment this build listed first, so the item loading it
     /// gets its axis from the manifest that placed it rather than from a later reconstruction. Every
-    /// live build, not only the ones that also carry a rejoin placement.
+    /// live build, not only the ones that also carry a rejoin placement, except while the item waits
+    /// on its placement: its axis then comes with the response that places it
+    /// (`publishFirstLiveWindow`).
     func noteServedLiveItemAxis(firstVisible: Int)
+
+    /// The attach whose item waits on its live placement
+    /// (`VideoSegmentProvider.requestFirstLiveWindowPlacement`), nil when no item does.
+    var firstLiveWindowAttach: Int? { get }
+
+    /// A video media playlist response for that item has been written in full: publish what it listed
+    /// as the item's placement and axis.
+    func publishFirstLiveWindow(_ candidate: FirstLiveWindowCandidate)
 
     /// Upper bound on how long a blocking reload may hold before the 503. Production providers derive
     /// it from the sealed TARGETDURATION (3 x TD, the HOLD-BACK depth) so a fastZap session (TD=2)
@@ -247,6 +257,8 @@ extension HLSSegmentProvider {
     var liveRejoinStart: (segmentIndex: Int, secondsIntoSegment: Double)? { nil }
     func noteServedLiveRejoinPlacement(timeOffset: Double, firstVisible: Int) {}
     func noteServedLiveItemAxis(firstVisible: Int) {}
+    var firstLiveWindowAttach: Int? { nil }
+    func publishFirstLiveWindow(_ candidate: FirstLiveWindowCandidate) {}
     var liveBlockingReloadEnabled: Bool { true }
     var liveTargetDurationFloorSeconds: Double? { nil }
     func liveTargetDurationSeconds(maxSegmentDuration: Double) -> Int {
@@ -889,11 +901,25 @@ final class HLSLocalServer: @unchecked Sendable {
     func ensureListening() -> Bool {
         stateLock.lock()
         if shouldStop || port == 0 { stateLock.unlock(); return false }
+        let probedPort = port
+        let probedGeneration = listenGeneration
         // Probed under the lock: the accept loop marks the loss under it before it closes the fd, so the
         // number cannot belong to another socket while it is read here.
-        let lost = listenerLost || !Self.stillBound(listenFd, port: port)
+        var lost = listenerLost || !Self.stillBound(listenFd, port: port)
+        if !lost {
+            // The connect names no fd of ours, so it needs no lock.
+            stateLock.unlock()
+            let refused = Self.refusesConnections(port: probedPort)
+            stateLock.lock()
+            if shouldStop || port == 0 { stateLock.unlock(); return false }
+            // Another caller may have bound the port again meanwhile; the answer was about the old one.
+            lost = listenerLost || (refused && listenGeneration == probedGeneration)
+        }
         let oldPort = port
         if lost {
+            // The dead socket lets go of the port here, the number stays the accept loop's to close. Only
+            // while it still names our port: a reclaimed number may already be someone else's file.
+            if !listenerLost, Self.stillBound(listenFd, port: port) { Self.detachSocket(listenFd) }
             listenerLost = true
             // The old loop leaves at its next generation check and closes its own fd.
             listenGeneration &+= 1
@@ -919,9 +945,10 @@ final class HLSLocalServer: @unchecked Sendable {
         }
     }
 
-    /// Whether `fd` is still the socket bound to `port`. A reclaimed socket fails every socket call with
-    /// EBADF (TN2277). `SO_ACCEPTCONN` would be the direct question, but Darwin answers it with
-    /// ENOPROTOOPT for every socket, live ones included.
+    /// Whether `fd` is still the socket bound to `port`. Not enough to call it alive: a listener the
+    /// kernel shut down for a suspended app keeps its descriptor and still names its port (AE#1373), so
+    /// `refusesConnections` asks too. `SO_ACCEPTCONN` would be the direct question, but Darwin answers
+    /// it with ENOPROTOOPT for every socket, live ones included.
     static func stillBound(_ fd: Int32, port: UInt16) -> Bool {
         guard fd >= 0 else { return false }
         var address = sockaddr_in()
@@ -931,6 +958,44 @@ final class HLSLocalServer: @unchecked Sendable {
         }
         return result == 0 && address.sin_family == sa_family_t(AF_INET)
             && UInt16(bigEndian: address.sin_port) == port
+    }
+
+    /// AE#1373: whether nothing listens on `port` any more, asked with a connect over loopback. Only a
+    /// refusal counts. A full backlog or a process out of descriptors says nothing about the listener.
+    static func refusesConnections(port: UInt16) -> Bool {
+        let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { return false }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = port.bigEndian
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let result = withUnsafePointer(to: &address) { ptr -> Int32 in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        let err = errno
+        if result == 0 { return false }
+        if err != EINPROGRESS { return err == ECONNREFUSED }
+        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        guard poll(&pfd, 1, connectProbeMilliseconds) > 0 else { return false }
+        var failure: Int32 = 0
+        var length = socklen_t(MemoryLayout<Int32>.size)
+        return getsockopt(fd, SOL_SOCKET, SO_ERROR, &failure, &length) == 0 && failure == ECONNREFUSED
+    }
+
+    /// The probe can run on the main thread. Loopback answers within the connect call or right after it.
+    private static let connectProbeMilliseconds: Int32 = 100
+
+    /// Closes the socket behind `fd` and keeps the number allocated, so its owner can still close it.
+    private static func detachSocket(_ fd: Int32) {
+        let null = open("/dev/null", O_RDONLY)
+        guard null >= 0 else { return }
+        _ = dup2(null, fd)
+        close(null)
     }
 
     private func currentPort() -> UInt16 {
@@ -951,6 +1016,17 @@ final class HLSLocalServer: @unchecked Sendable {
     }
 
     #if DEBUG
+    /// A media playlist write as a test sees it: the accepted socket, the request line (`GET /media.m3u8`)
+    /// and the write itself, whose result the seam returns.
+    typealias MediaPlaylistWrite = @Sendable (_ fd: Int32, _ request: String, _ write: () -> Bool) -> Bool
+    private var _mediaPlaylistWriteForTesting: MediaPlaylistWrite?
+    /// TEST-ONLY: wraps every media playlist write (video and audio, GET and HEAD) on the connection's
+    /// thread, so a test can hold one write and read each one's result. Nil unless a test sets it.
+    var mediaPlaylistWriteForTesting: MediaPlaylistWrite? {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _mediaPlaylistWriteForTesting }
+        set { stateLock.lock(); _mediaPlaylistWriteForTesting = newValue; stateLock.unlock() }
+    }
+
     /// TEST-ONLY: close the listener behind the accept loop, as iOS does to a suspended app.
     func reclaimListenerForTesting() {
         stateLock.lock()
@@ -959,8 +1035,34 @@ final class HLSLocalServer: @unchecked Sendable {
         // The number stays allocated but no longer names the listening socket, which closes and frees
         // the port: what a reclaimed listener looks like from here.
         guard fd >= 0 else { return }
-        let null = open("/dev/null", O_RDONLY)
-        if null >= 0 { _ = dup2(null, fd); close(null) }
+        Self.detachSocket(fd)
+    }
+
+    /// TEST-ONLY: leave the server as a suspension leaves it on a device (AE#1373): the descriptor still
+    /// names its port, nothing listens there, and no accept loop reports a loss. A UDP socket on
+    /// the same number stands in for the one the kernel shut down: TCP connects are refused, where a
+    /// bound TCP socket that never listens would swallow them.
+    func defunctListenerForTesting() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard listenFd >= 0 else { return false }
+        listenGeneration &+= 1   // the accept loop leaves without a word
+        Self.detachSocket(listenFd)
+        listenFd = -1
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return false }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = port.bigEndian
+        let bound = withUnsafePointer(to: &address) { ptr -> Int32 in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0 else { close(fd); return false }
+        listenFd = fd
+        return true
     }
     #endif
 
@@ -1031,7 +1133,8 @@ final class HLSLocalServer: @unchecked Sendable {
             }
             if clientFd < 0 {
                 let err = errno
-                if err == EBADF || err == EINVAL {
+                // ENOTSOCK: `ensureListening()` detached the dead socket from this number.
+                if err == EBADF || err == EINVAL || err == ENOTSOCK {
                     noteListenerLost(generation: generation, errno: err)
                     return
                 }
@@ -1353,22 +1456,27 @@ final class HLSLocalServer: @unchecked Sendable {
         // AE#446: the fd is what says whether a blocking-reload hold is parking the connection the
         // next segment request needs. Same fd on both, and the segment could not be read until the
         // hold returned; different fds, and the client chose not to fetch.
-        EngineLog.emit("[HLSLocalServer] \(loggedRequest) fd=\(fd)", category: .hlsServer)
+        // AE#1356: a request from an AirPlay receiver names it, or its playlist fetches read like the sender's.
+        let peer = Self.peerAddress(of: fd)
+        let isReceiver = peer.map { Self.isReceiverPeer($0, ownAddresses: Self.ownIPAddresses()) } ?? false
+        EngineLog.emit("[HLSLocalServer] \(loggedRequest) fd=\(fd)"
+                       + (isReceiver ? " receiver=\(peer ?? "?")" : ""), category: .hlsServer)
         // #227 diag: name each distinct client once, so an AirPlay session shows whether the receiver fetches
         // for itself (its own LAN address appears) or the sender pulls everything (only 127.0.0.1 / own IP).
-        let peer = Self.peerAddress(of: fd)
+        var isNewReceiver = false
         if let peer {
             stateLock.lock()
             let isNewPeer = loggedPeers.insert(peer).inserted
             stateLock.unlock()
+            isNewReceiver = isNewPeer && isReceiver
             if isNewPeer {
                 EngineLog.emit("[HLSLocalServer] #227 client \(peer) first request: \(loggedRequest)", category: .hlsServer)
             }
         }
-        // Dump request headers once per session; AVPlayer capability headers (Accept, Range, X-Playback-Session-Id) can influence silent variant rejection.
+        // Dump request headers once per session, and once per receiver (AE#1356); AVPlayer capability headers (Accept, Range, X-Playback-Session-Id) can influence silent variant rejection.
         stateLock.lock()
-        let dumpHeaders = !loggedRequestHeaders
-        if dumpHeaders { loggedRequestHeaders = true }
+        let dumpHeaders = !loggedRequestHeaders || isNewReceiver
+        loggedRequestHeaders = true
         stateLock.unlock()
         if dumpHeaders {
             let allLines = text.components(separatedBy: "\r\n")
@@ -1494,7 +1602,10 @@ final class HLSLocalServer: @unchecked Sendable {
                 // surfaces the failure instead of hanging).
                 _ = p.waitForSequentialStartupSegments(timeout: 30.0)
             }
-            let body = buildMediaPlaylist(generation: route.generation)
+            // The audio rendition is the same list, and only the video playlist places the item.
+            let response = buildMediaPlaylist(generation: route.generation,
+                                              placesItem: route.path != "/audio.m3u8")
+            let body = response.text
             stateLock.lock()
             let firstTime = !loggedMediaPlaylist
             if firstTime { loggedMediaPlaylist = true }
@@ -1511,9 +1622,22 @@ final class HLSLocalServer: @unchecked Sendable {
                 EngineLog.emit("[HLSLocalServer] media.m3u8 tail:\n\(tail)",
                                category: .hlsServer, level: .verbose)
             }
-            return send200(fd: fd, path: normalizedPath,
-                           data: Data(body.utf8),
-                           contentType: "application/vnd.apple.mpegurl")
+            // AVPlayer placed its item against the playlist it received, so the placement is published
+            // only once a GET has written it whole. A write that failed, or a HEAD, leaves the request
+            // armed for the next response.
+            let placing = parts[0] == "GET" ? response.firstLiveWindow : nil
+            let write = {
+                guard let placing else {
+                    return self.send200(fd: fd, path: normalizedPath, data: Data(body.utf8),
+                                        contentType: "application/vnd.apple.mpegurl")
+                }
+                return self.sendPlacingPlaylist(fd: fd, path: normalizedPath, body: body, candidate: placing)
+            }
+            #if DEBUG
+            return mediaPlaylistWriteForTesting.map { $0(fd, "\(parts[0]) \(route.path)", write) } ?? write()
+            #else
+            return write()
+            #endif
 
         case let p where p.hasPrefix("/subs_") && p.hasSuffix(".m3u8"):
             // #15: windowed subtitle media playlist, one WebVTT segment per video segment.
@@ -1909,6 +2033,79 @@ final class HLSLocalServer: @unchecked Sendable {
         }
     }
 
+    /// Two connections can each write a playlist that would place the item. The one whose last byte
+    /// reached the socket first is the one AVPlayer received first, so its last byte and its publish
+    /// happen together under this lock (PR #1289 review). Without it, a thread could pause between its
+    /// write and its publish while the other connection wrote and published a different window.
+    private let placingPlaylistLock = NSLock()
+
+    #if DEBUG
+    private var _placingPlaylistWrittenForTesting: (@Sendable () -> Void)?
+    /// TEST-ONLY: runs after a placing playlist's last byte, before its publish, with
+    /// `placingPlaylistLock` held, so a test can pause there and race a second write against it.
+    var placingPlaylistWrittenForTesting: (@Sendable () -> Void)? {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _placingPlaylistWrittenForTesting }
+        set { stateLock.lock(); _placingPlaylistWrittenForTesting = newValue; stateLock.unlock() }
+    }
+    #endif
+
+    /// `send200` for a playlist that can place the item, publishing it once it is written whole. Every
+    /// send is nonblocking and made under `placingPlaylistLock`. A full socket buffer releases the lock
+    /// and waits for room outside it, so a client that stops reading never holds up another connection.
+    private func sendPlacingPlaylist(fd: Int32, path: String, body: String,
+                                     candidate: FirstLiveWindowCandidate) -> Bool {
+        let bodyData = Data(body.utf8)
+        var data = Self.responseHeader(status: "200 OK", contentLength: bodyData.count,
+                                       contentType: "application/vnd.apple.mpegurl")
+        data.append(bodyData)
+        EngineLog.emit("[HLSLocalServer] -> 200 \(path) bytes=\(bodyData.count) type=application/vnd.apple.mpegurl",
+                       category: .hlsServer, level: .verbose)
+        #if DEBUG
+        let writtenHook = placingPlaylistWrittenForTesting
+        #endif
+        let total = data.count
+        var written = 0
+        while true {
+            placingPlaylistLock.lock()
+            let n = data.withUnsafeBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return send(fd, base.advanced(by: written), total - written, MSG_DONTWAIT)
+            }
+            let err = n < 0 ? errno : 0
+            if n > 0 {
+                written += n
+                if written == total {
+                    #if DEBUG
+                    writtenHook?()
+                    #endif
+                    provider?.publishFirstLiveWindow(candidate)
+                    placingPlaylistLock.unlock()
+                    bumpBytesSent(total)
+                    return true
+                }
+                placingPlaylistLock.unlock()
+                continue
+            }
+            placingPlaylistLock.unlock()
+            if n < 0, err == EINTR { continue }
+            if n < 0, err == EAGAIN || err == EWOULDBLOCK {
+                var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                if poll(&pfd, 1, -1) < 0 {
+                    let pollErr = errno
+                    if pollErr == EINTR { continue }
+                    EngineLog.emit("[HLSLocalServer] poll failed for \(path): errno=\(pollErr)",
+                                   category: .hlsServer)
+                    return false
+                }
+                continue
+            }
+            EngineLog.emit(n == 0 ? "[HLSLocalServer] send returned 0 for \(path)"
+                                  : "[HLSLocalServer] send failed for \(path): errno=\(err)",
+                           category: .hlsServer)
+            return false
+        }
+    }
+
     /// What a file-backed serve answered with, alongside whether the write went through. AE#418
     /// round 7 needs the two apart: a 503 for a cache entry whose file is gone is a request still
     /// waiting for its retry, and a write that succeeded on it delivered no segment.
@@ -2210,11 +2407,12 @@ final class HLSLocalServer: @unchecked Sendable {
                                              variant: variant)
     }
 
-    private func buildMediaPlaylist(generation: Int) -> String {
-        guard let provider = provider else { return "#EXTM3U\n" }
-        return Self.buildMediaPlaylistText(provider: provider,
-                                            subResourceBaseURL: subResourceBaseURL,
-                                            generation: generation)
+    private func buildMediaPlaylist(generation: Int, placesItem: Bool)
+        -> (text: String, firstLiveWindow: FirstLiveWindowCandidate?) {
+        guard let provider = provider else { return ("#EXTM3U\n", nil) }
+        return Self.buildMediaPlaylistResponse(provider: provider,
+                                               subResourceBaseURL: subResourceBaseURL,
+                                               generation: generation, placesItem: placesItem)
     }
 
     /// Parse ?_HLS_msn=N from the request query. _HLS_part ignored (segment-level blocking only, no partial segments). Returns nil for absent or unparseable (treated as plain reload).
@@ -2538,7 +2736,19 @@ final class HLSLocalServer: @unchecked Sendable {
     }
 
     static func buildMediaPlaylistText(provider: HLSSegmentProvider,
-                                        subResourceBaseURL: URL? = nil, generation: Int? = nil) -> String {
+                                        subResourceBaseURL: URL? = nil, generation: Int? = nil,
+                                        placesItem: Bool = true) -> String {
+        buildMediaPlaylistResponse(provider: provider, subResourceBaseURL: subResourceBaseURL,
+                                   generation: generation, placesItem: placesItem).text
+    }
+
+    /// The media playlist, and for the item waiting on its live placement
+    /// (`HLSSegmentProvider.firstLiveWindowAttach`) what it lists, to publish once it is written.
+    /// `placesItem`: this is the video media playlist, the one AVPlayer places a live item against.
+    static func buildMediaPlaylistResponse(provider: HLSSegmentProvider,
+                                           subResourceBaseURL: URL? = nil, generation: Int? = nil,
+                                           placesItem: Bool = true)
+        -> (text: String, firstLiveWindow: FirstLiveWindowCandidate?) {
         // Atomic snapshot from notePlaylistBuild(); a separate lock acquisition for visibleCount vs firstVisible let a concurrent window slide produce a trapping range.
         let snapshot = provider.notePlaylistBuild()
         let requestedGeneration = generation ?? provider.livePlaylistGeneration
@@ -2582,6 +2792,9 @@ final class HLSLocalServer: @unchecked Sendable {
         var lines: [String] = []
         lines.append("#EXTM3U")
         lines.append("#EXT-X-VERSION:7")
+        // Computed once for the HOLD-BACK line and for the first-playlist placement below.
+        let holdBack = LiveEdgePolicy.holdBackSeconds(targetDuration: targetDuration,
+                                                      edgeCushionSeconds: provider.liveEdgeCushionSeconds)
         if typeIsLive {
             var serverControl: [String] = []
             // CAN-BLOCK-RELOAD: AVPlayer sends ?_HLS_msn=N and the server holds the response until that segment is cut (see waitForLiveSegment), so AVPlayer gets each segment the instant it exists instead of a poll-interval late. Segment-level only (no EXT-X-PART). Gated on liveBlockingReloadEnabled: bursty sources can't honor the contract (-15410 and periodic stalls on device repro 2026-06-11); they fall back to plain reloads with a raised TARGETDURATION.
@@ -2594,8 +2807,6 @@ final class HLSLocalServer: @unchecked Sendable {
             // edge (AE#189: 5.76s long-GOP segments -> TD=6 -> 18s holdback vs a 9.6s startup window). The
             // startup cushion is built to exactly this depth, so the advertised value is always satisfiable.
             // A host's `liveEdgeCushionSeconds` raises both together.
-            let holdBack = LiveEdgePolicy.holdBackSeconds(targetDuration: targetDuration,
-                                                          edgeCushionSeconds: provider.liveEdgeCushionSeconds)
             serverControl.append("HOLD-BACK=\(String(format: "%.3f", holdBack))")
             lines.append("#EXT-X-SERVER-CONTROL:\(serverControl.joined(separator: ","))")
         }
@@ -2604,8 +2815,24 @@ final class HLSLocalServer: @unchecked Sendable {
         // AE#446 round 5: the axis this build places the item on, stated where it is known exactly.
         // MEDIA-SEQUENCE above is the same fact addressed by index; this records the seconds it stands
         // for, and only an item's FIRST playlist decides (the latch is armed once per item attach).
+        var firstLiveWindow: FirstLiveWindowCandidate?
         if (typeIsLive || liveOutage) && retiredEnd == nil {
-            provider.noteServedLiveItemAxis(firstVisible: firstVisible)
+            if let attach = provider.firstLiveWindowAttach {
+                // AVPlayer places a live item once, against the playlist it receives: what this one lists,
+                // as printed, goes out with it, and the item's axis with it too (not from the audio
+                // rendition's build). A window served as finite has no holdback: AVPlayer starts it at
+                // its head. An empty window places nothing, so the request waits for one that lists media.
+                if placesItem, firstVisible < count {
+                    firstLiveWindow = FirstLiveWindowCandidate(
+                        attach: attach, generation: requestedGeneration, firstVisible: firstVisible,
+                        entryMilliseconds: (firstVisible..<count).map {
+                            LiveEdgePolicy.servedMilliseconds(provider.segmentDuration(at: $0))
+                        },
+                        holdBackMilliseconds: typeIsLive ? LiveEdgePolicy.servedMilliseconds(holdBack) : nil)
+                }
+            } else {
+                provider.noteServedLiveItemAxis(firstVisible: firstVisible)
+            }
         }
         if typeIsLive || liveOutage {
             // RFC 8216 §6.2.2: EXT-X-DISCONTINUITY-SEQUENCE must advance when discontinuity-tagged segments slide out of the window; omitting it shifts AVPlayer's discontinuity numbering one window after each program boundary.
@@ -2701,7 +2928,7 @@ final class HLSLocalServer: @unchecked Sendable {
         if !typeIsLive && (snapshot.endlistAdded || !typeIsEvent || liveOutage) {
             lines.append("#EXT-X-ENDLIST")
         }
-        return lines.joined(separator: "\n") + "\n"
+        return (lines.joined(separator: "\n") + "\n", firstLiveWindow)
     }
 }
 

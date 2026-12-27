@@ -16,9 +16,9 @@ typealias DecodedFrameHandler = @Sendable (CVPixelBuffer, CMTime, Data?) -> Void
 protocol VideoDecodingPipeline: AnyObject, Sendable {
     var onFrame: DecodedFrameHandler? { get set }
     var onFirstHDR10PlusDetected: (@Sendable () -> Void)? { get set }
-    /// #131: fires per decoded frame carrying `AV_FRAME_DATA_A53_CC` side data (software decoder)
-    /// or reordered H.264 SEI `user_data_registered_itu_t_t35` ("GA94") captions (hardware decoder),
-    /// with the raw cc_data triplets and the frame PTS in seconds in presentation order.
+    /// Raw cc_data triplets from `AV_FRAME_DATA_A53_CC` (software) or H.264 GA94 SEI (hardware),
+    /// in presentation order with the frame PTS in seconds. Frames without captions still advance
+    /// the CEA-708 clock with an empty array.
     var onA53Captions: (@Sendable ([CCDataParser.CCTriplet], Double) -> Void)? { get set }
     /// AE#658: the decoded format and its display buffer, reported on the first frame and on change.
     var onDecodedFormat: (@Sendable (DecodedVideoFormat) -> Void)? { get set }

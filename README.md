@@ -26,7 +26,7 @@
 
 ## What it is
 
-AetherEngine is a video and audio player engine for iOS, tvOS, macOS and visionOS. It plays almost any file or stream and keeps Apple's own HDR, Dolby Vision and Dolby Atmos handling intact.
+AetherEngine is a video and audio player engine for iOS, tvOS, macOS, visionOS and Mac Catalyst. It plays almost any file or stream and keeps Apple's own HDR, Dolby Vision and Dolby Atmos handling intact.
 
 - **FFmpeg** opens the file. **VideoToolbox** decodes in hardware. **AVPlayer** presents the picture and passes Dolby Atmos through.
 - Formats Apple cannot decode go to the engine's own software decoder (dav1d, libavcodec).
@@ -39,6 +39,7 @@ AetherEngine is a video and audio player engine for iOS, tvOS, macOS and visionO
 - **Dolby Atmos:** E-AC-3 Atmos is passed through untouched, to HDMI receivers and to AirPods with spatial audio.
 - **Lossless height channels from TrueHD and DTS:X** (the overhead speakers of a Blu-ray Atmos or DTS:X mix), as an optional component.
 - **Audio shaping:** dialogue lift, night mode and a loudness target for quiet films, all opt-in.
+- **Bitstream to the receiver (tvOS, experimental):** Dolby Digital, Dolby Digital Plus and DTS reach an HDMI receiver undecoded, so it decodes them and shows the format, opt-in. [Where it works and where it does not](docs/formats.md#bitstream-passthrough-to-the-receiver-tvos-experimental)
 - **Albums without gaps:** hand the engine the next track while one plays, and an audio-only session moves on by itself, sample-exact on the FFmpeg audio host. [Measured per format](docs/formats.md#gapless-joins-between-audio-only-tracks-ae1288)
 - **Upscaling:** low-resolution SDR video scaled up to the display, with a line-art scaler for animation, and Lanczos-3 (or libplacebo's EWA Lanczos) for 1080p, opt-in.
 - **Tone mapping:** HDR10 titles brighter than the display mapped down to its peak by the engine instead of the TV, opt-in.
@@ -52,7 +53,7 @@ AetherEngine is a video and audio player engine for iOS, tvOS, macOS and visionO
 Add the package:
 
 ```swift
-.package(url: "https://github.com/superuser404notfound/AetherEngine", from: "7.84.0")
+.package(url: "https://github.com/superuser404notfound/AetherEngine", from: "7.87.0")
 ```
 
 Play a video:
@@ -107,17 +108,18 @@ Also available as a searchable site: **[aetherengine.superuser404.de](https://ae
 
 ## Requirements
 
-iOS 17.4, tvOS 17.4, macOS 14.4 and visionOS 1, built with Xcode 27 (Swift 6.4). Toolchains, CI and older OS versions: [Installation › Requirements](docs/installation.md#requirements).
+iOS 17.4, tvOS 17.4, macOS 14.4, visionOS 1 and Mac Catalyst, built with Xcode 27 (Swift 6.4). Toolchains, CI and older OS versions: [Installation › Requirements](docs/installation.md#requirements).
 
 ## Optional components
 
-Five components are only built when you turn on their package trait (a build switch you set on the package dependency):
+Six components are only built when you turn on their package trait (a build switch you set on the package dependency):
 
 - height channels from TrueHD (`TrueHDObjectAudio`) and DTS:X (`DTSXObjectAudio`)
 - the Dolby Vision FEL curve fold (`DolbyVisionFelCurves`) and the FEL dual-layer composer (`DualLayerDolbyVision`), two ways to play Profile 7 Blu-ray sources
 - Dolby Vision stills (`DolbyVisionStillReshaping`)
+- the undocumented tvOS clock property that TrueHD bitstream output needs (`BitstreamMediaClock`), not for App Store builds
 
-They may need third-party patent licences. How to turn them on and which FEL option to choose: [Installation › Optional components](docs/installation.md#optional-components).
+The Dolby and DTS ones may need third-party patent licences. How to turn them on and which FEL option to choose: [Installation › Optional components](docs/installation.md#optional-components).
 
 ## How it compares
 
@@ -175,6 +177,9 @@ verify manifests in the final app/archive.
 - [Arcfin](https://git.psmattas.com/ArcFin/ArcFin): A premium native Jellyfin media client for the Apple ecosystem.
 - [Dionysus Player](https://github.com/imbenjamin/dionysus-player): Slick Jellyfin client with offline download playback for iOS and optimised playback on tvOS.
 - [vioKoni](https://viokoni.com): player for your own Xtream Codes and M3U subscriptions on Apple TV, iPhone and iPad.
+- [Emby Companion](https://github.com/ffinly/emby-companion): A free, multilingual native Mac app to search TMDB, browse curated lists, check your Emby library, play what you have, and request what’s missing.
+- [Canopy+](https://github.com/narenh/CanopyPlus-Setup): Native SwiftUI Plex client for tvOS designed for use with CoreELEC/Nvidia Shield.
+- [VibeyFin](https://github.com/VibeyFin/VibeyFin): VibeyFin is a next-generation Jellyfin client with a Netflix-like feel, built for speed on every platform: native SwiftUI on iOS and iPadOS, Jetpack Compose with Material 3 on Android, over a Kotlin Multiplatform core.
 <!-- used-by:end -->
 
 Shipping something on AetherEngine? [Submit it](https://github.com/superuser404notfound/AetherEngine/issues/new?template=used-by-submission.yml) to get listed here and on [aetherengine.superuser404.de](https://aetherengine.superuser404.de).

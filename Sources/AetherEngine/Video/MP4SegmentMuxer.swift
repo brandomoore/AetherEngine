@@ -306,6 +306,9 @@ final class MP4SegmentMuxer {
     private var maxBufferedFragmentTicks: Int64 = 0
     /// Output-TB DTS of the first video packet since the last flush; Int64.min = no window open yet.
     private var fragmentWindowFirstVideoDts: Int64 = Int64.min
+    /// Where the last written video sample ends in decode time, and whether a fragment was closed behind it.
+    private var lastVideoSampleEndDts: Int64 = Int64.min
+    private var fragmentClosedSinceVideo = false
 
     /// AE#684: the sound handed to the segment being cut, first and last packet, in
     /// `muxerAudioTimeBase`. A segment opens on a video keyframe and carries whatever audio the
@@ -338,26 +341,43 @@ final class MP4SegmentMuxer {
     /// AE#464 offset in (that is where AVPlayer has the sound). Reset at every cut, unlike the live
     /// sound span, which only the live finalizer consumes.
     private var segmentAudioStartPts: Int64 = Int64.min
-    /// AE#1211: how far after its first video frame the segment cut last began its audio, in seconds,
-    /// never negative; 0 for a segment without audio or video. AVPlayer reports a run as held from
-    /// where both tracks have samples, so a run opening on that segment reads this much late.
-    private(set) var lastCutAudioLeadInSeconds: Double = 0
+    /// AE#1319: the pts of the first video sample written into the segment, normally its keyframe. An open
+    /// GOP's leading pictures present before it. AVPlayer goes by the first sample even when it is no keyframe.
+    private var segmentOpeningVideoPts: Int64 = Int64.min
+    private var segmentHasVideoSample = false
+    /// Where AVPlayer reports a run opening on the segment cut last as held from, in seconds against its
+    /// first video sample (normally the keyframe), which AVPlayer puts at the advertised start. It reports a run from where both tracks have samples: later than the keyframe when the audio starts late (AE#1211),
+    /// earlier when leading pictures and audio lie before it (AE#1319). 0 without video.
+    private(set) var lastCutHeldStartOffsetSeconds: Double = 0
+    /// AE#1319: where the first video sample of the segment cut last presents, in item seconds, nil
+    /// without video.
+    private(set) var lastCutOpeningVideoSeconds: Double?
 
-    static func audioLeadInSeconds(
-        videoStartPts: Int64, videoTimeBase: AVRational, audioStartPts: Int64, audioTimeBase: AVRational
+    static func heldStartOffsetSeconds(
+        videoStartPts: Int64, openingVideoPts: Int64 = Int64.min, videoTimeBase: AVRational,
+        audioStartPts: Int64, audioTimeBase: AVRational
     ) -> Double {
-        guard videoStartPts != Int64.min, audioStartPts != Int64.min,
-              videoTimeBase.den > 0, audioTimeBase.den > 0 else { return 0 }
-        let leadIn = Double(audioStartPts) * av_q2d(audioTimeBase)
-            - Double(videoStartPts) * av_q2d(videoTimeBase)
-        return leadIn.isFinite ? max(0, leadIn) : 0
+        guard videoStartPts != Int64.min, videoTimeBase.den > 0 else { return 0 }
+        let videoStart = Double(videoStartPts) * av_q2d(videoTimeBase)
+        let opening = openingVideoPts == Int64.min ? videoStart : Double(openingVideoPts) * av_q2d(videoTimeBase)
+        var held = videoStart
+        if audioStartPts != Int64.min, audioTimeBase.den > 0 {
+            held = max(held, Double(audioStartPts) * av_q2d(audioTimeBase))
+        }
+        let offset = held - opening
+        return offset.isFinite ? offset : 0
     }
 
-    private func noteSegmentAudioLeadInAndReset() {
-        lastCutAudioLeadInSeconds = Self.audioLeadInSeconds(
-            videoStartPts: segmentVideoStartPts, videoTimeBase: muxerVideoTimeBase,
+    private func noteSegmentHeldStartAndReset() {
+        lastCutHeldStartOffsetSeconds = Self.heldStartOffsetSeconds(
+            videoStartPts: segmentVideoStartPts, openingVideoPts: segmentOpeningVideoPts,
+            videoTimeBase: muxerVideoTimeBase,
             audioStartPts: segmentAudioStartPts, audioTimeBase: muxerAudioTimeBase)
+        lastCutOpeningVideoSeconds = segmentOpeningVideoPts == Int64.min || muxerVideoTimeBase.den <= 0
+            ? nil : Double(segmentOpeningVideoPts) * av_q2d(muxerVideoTimeBase)
         segmentAudioStartPts = Int64.min
+        segmentOpeningVideoPts = Int64.min
+        segmentHasVideoSample = false
     }
 
     /// Decode time of the last video sample written, Int64.min before the first or after a sample
@@ -870,7 +890,7 @@ final class MP4SegmentMuxer {
             if packet.pointee.dts != Int64.min { packet.pointee.dts &+= audioDelayTicks }
         }
 
-        guard let clean = timestampSanitizer.sanitize(
+        guard var clean = timestampSanitizer.sanitize(
             streamIndex: packet.pointee.stream_index,
             pts: packet.pointee.pts,
             dts: packet.pointee.dts
@@ -917,6 +937,16 @@ final class MP4SegmentMuxer {
             ) {
                 flushPendingFragment()
                 fragmentWindowFirstVideoDts = dts
+            }
+            // movenc refuses a fragment's first sample that decodes before the previous one ended: it drops the
+            // presentation time and shows the frame at its decode time, on top of a neighbour. A decode time
+            // that took its grid slot next to one that did not is enough, by a fraction of a millisecond (AE#1376).
+            if fragmentClosedSinceVideo, lastVideoSampleEndDts != Int64.min,
+               dts < lastVideoSampleEndDts, lastVideoSampleEndDts <= packet.pointee.pts,
+               let moved = timestampSanitizer.sanitize(
+                   streamIndex: streamIndex, pts: packet.pointee.pts, dts: lastVideoSampleEndDts) {
+                clean = moved
+                packet.pointee.dts = moved.dts
             }
         }
 
@@ -1019,11 +1049,17 @@ final class MP4SegmentMuxer {
         // must keep the exact stock code path, no extra early fragment flush, so nothing perturbs its audio.
         if rc >= 0, clean.pts != Int64.min {
             if streamIndex == videoOutputStreamIndex {
+                fragmentClosedSinceVideo = false
+                lastVideoSampleEndDts = clean.dts == Int64.min ? Int64.min : clean.dts &+ writtenDuration
                 noteVideoGap(pts: clean.pts, dts: clean.dts, declared: declaresHold)
                 writtenVideoLatestStartPts = max(writtenVideoLatestStartPts, clean.pts)
                 writtenVideoEndPts = max(writtenVideoEndPts, clean.pts &+ writtenDuration)
                 segmentVideoStartPts = segmentVideoStartPts == Int64.min
                     ? clean.pts : min(segmentVideoStartPts, clean.pts)
+                if !segmentHasVideoSample {
+                    segmentHasVideoSample = true
+                    segmentOpeningVideoPts = clean.pts
+                }
             } else if streamIndex == audioOutputStreamIndex {
                 writtenAudioEndPts = max(writtenAudioEndPts, clean.pts &- audioDelayTicks &+ writtenDuration)
             }
@@ -1059,6 +1095,7 @@ final class MP4SegmentMuxer {
         // little longer); the first audio packet primes moov here or at the first cut (which already holds
         // the audio in the interleaver).
         if audioNeedsParsedPacketForMoov, !audioPacketWritten, !moovFlushed { return }
+        fragmentClosedSinceVideo = true
         _ = av_interleaved_write_frame(ctx, nil)
         _ = av_write_frame(ctx, nil)
         if !moovFlushed {
@@ -1191,9 +1228,10 @@ final class MP4SegmentMuxer {
             _ = av_write_frame(ctx, nil)
         }
         byteCounter.notifyBytesWrittenIfNeeded()
+        fragmentClosedSinceVideo = true
         // New segment starts a fresh buffered-fragment window (#64).
         fragmentWindowFirstVideoDts = Int64.min
-        noteSegmentAudioLeadInAndReset()
+        noteSegmentHeldStartAndReset()
         segmentVideoStartPts = Int64.min
 
         // 2. Snapshot the completed segment + reset counters.
@@ -1260,7 +1298,7 @@ final class MP4SegmentMuxer {
         _ = av_write_frame(ctx, nil)
         _ = av_write_trailer(ctx)
         byteCounter.notifyBytesWrittenIfNeeded()
-        noteSegmentAudioLeadInAndReset()
+        noteSegmentHeldStartAndReset()
 
         let finalPath = currentStagingPath
         let finalBytes = byteCounter.bytesWrittenCurrentSegment

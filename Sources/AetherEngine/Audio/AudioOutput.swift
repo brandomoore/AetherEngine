@@ -92,6 +92,14 @@ final class AudioOutput: @unchecked Sendable {
     /// reads back asynchronously, so it cannot say whether a start was already issued.
     private var commandedRate: Float = 0  // guarded by lock
 
+    /// Whether the last rate this output commanded runs the clock. False as soon as a pause returns, where
+    /// `rate` can still read the old value, and true after the start a host asked for.
+    var isCommandedToRun: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return commandedRate != 0
+    }
+
     private func repeatsCommandedRate(_ rate: Float) -> Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -1463,7 +1471,7 @@ final class AudioOutput: @unchecked Sendable {
     }
 }
 
-/// Why the bursts went to the renderer after all (`AudioOutput.onBurstOutputFailed`).
+/// Why Remote IO stopped carrying bursts (`AudioOutput.onBurstOutputFailed`).
 struct BurstOutputFailure: Sendable, Equatable {
     enum Kind: Sendable, Equatable {
         case didNotStart, lost

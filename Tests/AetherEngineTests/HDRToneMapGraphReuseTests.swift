@@ -100,4 +100,57 @@ struct HDRToneMapGraphReuseTests {
         #expect(try map(mapper, frame!) == before)
         #expect(mapper.graphsBuilt == 2)
     }
+
+    /// AE#1307: stop runs on the main actor, and freeing the graph joins its slice threads.
+    @Test("a background reset returns before the old graph is freed, and the mapper goes on")
+    func backgroundResetFreesElsewhere() throws {
+        let mapper = HDRToneMapper()
+        var frame: UnsafeMutablePointer<AVFrame>? = try pqFrame(pts: 0)
+        defer { av_frame_free(&frame) }
+        let before = try map(mapper, frame!)
+        let queue = DispatchQueue(label: "test.tonemap.free")
+        queue.suspend()
+        mapper.resetInBackground(on: queue)
+        // The free is parked on the suspended queue, so the mapper already builds a new graph
+        // while the old one still exists.
+        #expect(try map(mapper, frame!) == before)
+        #expect(mapper.graphsBuilt == 2)
+        queue.resume()
+        queue.sync {}
+        mapper.resetInBackground(on: queue)
+        queue.sync {}
+        #expect(try map(mapper, frame!) == before)
+        #expect(mapper.graphsBuilt == 3)
+    }
+
+    /// AE#1307: a running still holds the mapper for its whole conversion, and stop must not wait for it.
+    @Test("a background reset does not wait for a running still, and still drops the graph")
+    func backgroundResetSkipsBusyMapper() throws {
+        let mapper = HDRToneMapper()
+        var frame: UnsafeMutablePointer<AVFrame>? = try pqFrame(pts: 0)
+        defer { av_frame_free(&frame) }
+        let before = try map(mapper, frame!)
+        let queue = DispatchQueue(label: "test.tonemap.busy")
+        let busy = DispatchSemaphore(value: 0)
+        let resetReturned = DispatchSemaphore(value: 0)
+        let stillEnded = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var returnedWhileBusy = false
+        Thread.detachNewThread {
+            mapper.whileBusyForTesting {
+                busy.signal()
+                // Past the suite's time limit, so a runner that stalls this test cannot turn it red.
+                // It only runs out when the reset does wait for the lock.
+                returnedWhileBusy = resetReturned.wait(timeout: .now() + 240) == .success
+            }
+            stillEnded.signal()
+        }
+        busy.wait()
+        mapper.resetInBackground(on: queue)
+        resetReturned.signal()
+        stillEnded.wait()
+        #expect(returnedWhileBusy)
+        queue.sync {}
+        #expect(try map(mapper, frame!) == before)
+        #expect(mapper.graphsBuilt == 2)
+    }
 }

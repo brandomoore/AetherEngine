@@ -58,15 +58,18 @@ extension AetherEngine {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                if self.loadedOptions.sendsAnyBitstream, !self.isLive {
-                    self.noteBitstreamOutput(hdmiOnly: BitstreamOutput.hdmiOnly)
+                if self.loadedOptions.sendsAnyBitstream {
+                    let generation = self.loadGeneration
+                    await BitstreamOutput.refreshRoute()
+                    guard generation == self.loadGeneration else { return }
+                    self.noteBitstreamOutput(hdmiOnly: BitstreamOutput.lastKnownHDMIOnly)
                 }
                 // A session that sends bursts asks again: Continuous Audio turned on mid-title. The check
                 // writes a channel preference and puts it back, which can raise a route change of its own,
                 // so at most one per 10 s.
                 if self.sessionSendsBitstream, !self.bitstreamContinuousAudioCheckRunning,
                    self.bitstreamContinuousAudioCheckedAt.map({ Date().timeIntervalSince($0) > 10 }) ?? true {
-                    await self.resolveBitstreamContinuousAudio()
+                    await self.resolveBitstreamContinuousAudio(routeIsFresh: true)
                 }
                 self.refreshRendererChannelPreference(reason: "route change")
                 self.reconcileBitstreamRoute(reason: "route change")

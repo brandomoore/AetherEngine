@@ -247,6 +247,19 @@ struct UpscaleRouteDecisionTests {
                 == .notTaken(.stageFailedEarlier))
     }
 
+    /// A stage that failed on one line-art rung is remembered for every rung: the rung a session runs moves
+    /// with its overruns (AE#1317).
+    @Test func failureMemoryIgnoresTheLineArtRung() throws {
+        UpscaleFailureMemory.reset()
+        defer { UpscaleFailureMemory.reset() }
+        var large = try #require(decide().plan)
+        large.lineArt = LineArtSettings(mode: .restore, size: .large)
+        var medium = large
+        medium.lineArt = LineArtSettings(mode: .restore, size: .medium)
+        UpscaleFailureMemory.record(medium, frameRate: 24)
+        #expect(UpscaleFailureMemory.contains(large, frameRate: 24))
+    }
+
     /// The owed return is dropped once the session moved on, and waits while nothing plays.
     @Test @MainActor func owedNativeReturnClearsOnANewGenerationAndWaitsOtherwise() throws {
         let engine = try AetherEngine()
@@ -268,10 +281,11 @@ struct UpscaleRouteDecisionTests {
 
     @Test func softwarePathDecodesInVideoToolboxWhenAStageAloneMovedTheSession() {
         let pick = AetherEngine.softwarePathPrefersVideoToolbox
-        #expect(!pick(false, false, false))
-        #expect(pick(true, false, false))
-        #expect(pick(false, true, false))
-        #expect(pick(false, false, true))
+        #expect(!pick(false, false, false, false))
+        #expect(pick(true, false, false, false))
+        #expect(pick(false, true, false, false))
+        #expect(pick(false, false, true, false))
+        #expect(pick(false, false, false, true))
     }
 
     @Test func makePlanIsExposed() throws {

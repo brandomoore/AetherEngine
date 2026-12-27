@@ -79,7 +79,7 @@ A `CancellationError` out of `load()` is not a failure. It means a newer load re
 player.play()
 player.pause()
 player.togglePlayPause()
-player.setRate(1.5)        // clamped to player.maxSupportedRate (2x video, 3x audio-only)
+player.setRate(1.5)        // clamped to player.maxSupportedRate (2x native video, 3x software video and audio-only)
 await player.seek(to: 120)
 player.stop()
 ```
@@ -536,7 +536,7 @@ What `.fastZap` changes:
 
 - **Shorter segments.** Live segments are cut at every keyframe after 0.5 s instead of the standard ~4 s. The served `TARGETDURATION` drops to 1.5 x the source GOP length: 1 s GOPs serve 2, and so do segments up to 1.666 s. The headroom covers a broadcast's irregular GOPs (#670).
 - **Smaller holdback.** The live-edge holdback (`HOLD-BACK` = 3 x `TARGETDURATION`, the RFC 8216bis minimum, #189) shrinks with it.
-- **A bounded start.** The first manifest goes out once the window holds the full holdback or two finished segments, whichever comes first. A shallow first window is normal, and on a source that delivers strictly in real time it can cause one early `-16832` warning or a short rebuffer. `liveStartupGraceSeconds` adds a wait for a deeper window if a host prefers that.
+- **A bounded start.** The first manifest goes out once the window holds the full holdback or two finished segments, whichever comes first. On a raw stream that opens with a backlog it first waits, briefly, for the backlog to land, so the session starts near the live point ([api.md › A raw stream that opens with a backlog](api.md#a-raw-stream-that-opens-with-a-backlog)). A shallow first window is normal, and on a source that delivers strictly in real time it can cause one early `-16832` warning or a short rebuffer. `liveStartupGraceSeconds` adds a wait for a deeper window if a host prefers that.
 - **Less patience.** A smaller `TARGETDURATION` also makes AVPlayer less patient with an unchanged playlist, and keeps a smaller buffer at the live edge. Origins that stall or deliver in bursts mid-stream rebuffer more easily.
 
 ### The retune request: `liveSourceReset`
@@ -730,7 +730,7 @@ What a reader unlocks:
 | --- | --- |
 | Seekable | Playback, seeking, audio-track switching, background reload |
 | Seekable with `makeIndependentReader()` (a second cursor) | Also embedded subtitles and scrub-preview thumbnails |
-| Forward-only | Plain playback and seeking (VOD on the software path; live sessions stay native) |
+| Forward-only | Plain playback and seeking. VOD is routed to the software path. Live is routed native, and `preferredDecodePath = .software` moves it to the software path |
 
 **Security note.** On the native path, the engine repackages a custom reader's bytes into unencrypted fMP4 in the loopback cache. That is fine for archives encrypted at rest. It is not fine for content-protected sources, because it exposes them in cleartext. Full contract in [api.md › Custom byte sources](api.md#custom-byte-sources-ioreader).
 
@@ -786,6 +786,41 @@ Playlists, command interception and several engines in one process: [api.md › 
 
 ## Picture in Picture
 
+`PictureInPictureSession` owns the window. It stays open for the next episode, on the native and the software route, and you never touch the controller:
+
+```swift
+let pip = PictureInPictureSession(engine: player)   // one per player screen, keep it
+pip.canStartAutomaticallyFromInline = true          // iOS: open on leaving the app, also from a small player
+pip.onRestoreUserInterface = { done in showPlayer(); done(true) }
+
+pip.$isPossible        // show the button
+pip.start()            // the button's action
+
+pip.events.sink { event in
+    switch event {
+    case .replaced(let route): break          // the window shows the next item
+    case .replacementFailed(let reason): break // it did not get one, and closes
+    default: break
+    }
+}.store(in: &cancellables)
+
+try await player.load(url: nextEpisode)   // nothing else to do for the window
+```
+
+**One engine per item?** Start the load on the new engine, move the window, then stop the old engine:
+
+```swift
+let load = Task { try await next.load(url: nextEpisode) }
+try await pip.moveContent(to: next)   // returns once the window shows the new picture
+old.stop()
+```
+
+If the new item fails, `moveContent(to:)` throws and the window stays on the old engine. One reused engine is still the better setup, it costs one connection and one decoder less.
+
+Events, failures and platforms: [api.md › One window across items](api.md#one-window-across-items).
+
+### Your own controller
+
 ```swift
 // Native route: build the controller around the engine's own layer
 if let layer = player.nativePlayerLayer {
@@ -807,7 +842,8 @@ Which one applies depends on `$videoRoute`. `nativePlayerLayer` is nil on the so
 - **Set `pictureInPictureActive`.** It keeps the pipeline alive in the background. On the software route it also turns on the frame compositor that draws subtitles into the window.
 - **Clear it on a failed start too.** AVKit can call `failedToStartPictureInPictureWithError` after `willStart`. Left at true, the software layer keeps its PiP shape and the compositor stays on.
 - **macOS: clear it in `willStop`, not `didStop`.** Clearing it gives the software layer back its full-view size. If that happens while the system tears the PiP window down, Apple's `PIPAgent` process crashes (AE#1201). iOS showed no difference between the two callbacks.
-- **Rebuild on every change of `softwarePiPSource`.** Each software load builds a new display layer, so any load ends PiP on that route and the old controller points at nothing. When the source becomes nil, the engine stops the controller it made and resets `pictureInPictureActive`.
+- **Rebuild on every change of `softwarePiPSource`.** Each software load builds a new display layer, so a load ends PiP for a controller the engine made, and the old one points at nothing. When the source becomes nil, the engine stops the controller it made and resets `pictureInPictureActive`.
+- **To keep the window open for the next episode, use `PictureInPictureSession`.** With your own controller you swap its `contentSource` to the new layer yourself. The engine then leaves `pictureInPictureActive` to you until the final `stop()`.
 - **tvOS:** AVKit accepts the software route's source but does not show sample-buffer content. In practice software PiP works on iOS and macOS only.
 - **Subtitles in the window** come from native renditions (`prepareNativeSubtitles`) on the native route, and from the frame compositor on the software route. Never from your overlay.
 
@@ -861,6 +897,7 @@ The two differ by a shift that changes at every restart of the engine's repackag
 The frame observer is called once per packaged video frame, with both axes at once.
 
 - It runs on the producer's pump thread, in **decode** order. With B-frames, `source` is therefore not monotonic: sort before using it as a list of frame boundaries.
+- With [`retainsSessionCacheAfterStop`](api.md#keeping-the-segment-cache-across-a-stop) a load can reuse segments an earlier session packaged. Their frames are reported in one burst whenever that session starts a producer, so your table covers them.
 - `epoch` rises strictly and process-wide. A restart and a `load()` both continue the sequence. So "a higher epoch retires my older entries" separates one item's frames from the next.
 
 ### Per-frame HDR metadata
@@ -923,6 +960,7 @@ SDR video below 1080p is scaled up to the display's native size (#846). SD (DVD,
 
 - **It moves the title onto the software path,** so that path's rules apply: PiP through `softwarePiPSource`, no native subtitle renditions.
 - **Some titles keep their usual route:** HDR, Dolby Vision, a display no larger than the source, and any AirPlay route. The load logs one `[Upscale]` line saying why.
+- **Atmos on Apple TV:** the software path keeps Dolby Digital Plus Atmos only with `objectAudioRendering` on. Set [`upscaleYieldsToAtmos`](api.md#upscaleyieldstoatmos) to leave a title on the native path where its Atmos would be lost.
 - **It never stops playback.** A stage that falls behind degrades, then switches itself off. `$activeUpscale` then carries `degraded` or `disabledReason`.
 - **A failing VideoToolbox pass is dropped, not the stage.** Some devices (an A12 Apple TV on tvOS 27.2) report VideoToolbox super resolution and then refuse every frame. Lanczos-3 alone then scales to the same size, and `$activeUpscale` shows `degraded` with `mlScale` nil.
 

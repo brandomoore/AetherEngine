@@ -366,8 +366,7 @@ extension AetherEngine {
         // FFmpeg has a minimum probe size. The input seam still enforces smaller caller limits.
         profile.probesize = max(32, min(profile.probesize, limits.maxInputBytes))
         profile.auditsRecordlessDolbyVision = false
-        profile.readerLabel = "probe"
-        return profile
+        return profile.asSideReader(label: "probe")
     }
 
     /// Flip `isAtmos` to `true` on exactly the one confirmed audio track, leaving everything else identical.
@@ -832,6 +831,7 @@ extension AetherEngine {
         preferredLanguages: [String],
         prefersObjectAudio: Bool = false,
         rendersDTSX: Bool = true,
+        prefersLossless: Bool = false,
         defaultIndex: Int32 = -1,
         transportMovie: Bool = false
     ) -> Int32? {
@@ -845,13 +845,15 @@ extension AetherEngine {
         }
         // AE#919: within a language the programme mix wins over audio description and commentary, which a
         // file may list first. #731: with object rendering on, TrueHD Atmos and DTS:X keep their heights,
-        // which no other track of the same language does better, so they win the remaining ties. Never
+        // which no other track of the same language does better, so they win the remaining ties. AE#1303:
+        // under the lossless bridge a lossy track then yields to a lossless one of its own dub. Never
         // across a language.
         let secondaryRank: (Int) -> Int = { index in
             let track = tracks[index]
             let descriptorRank = track.isVisualImpaired || track.isCommentary ? 1 : 0
             let atmosRank = prefersObjectAudio && !isRenderableObjectAudio(track) ? 1 : 0
-            return descriptorRank * 2 + atmosRank
+            let lossyRank = prefersLossless && Self.yieldsToLosslessTrack(track, in: tracks) ? 1 : 0
+            return descriptorRank * 4 + atmosRank * 2 + lossyRank
         }
         // Each preference is scanned across all tracks in order, so an earlier preference on a later
         // track still beats a later preference on an earlier track. Within one preference the most
@@ -897,6 +899,41 @@ extension AetherEngine {
         guard let atmos = candidates.min(by: { $0.rank < $1.rank })?.track else { return nil }
         return Int32(atmos.id)
     }
+
+    /// AE#1303: a lossy track that a lossless track of the same dub replaces under `.lossless`. The lossless
+    /// one must carry at least as many channels, so a TrueHD 2.0 never beats an AAC 5.1. E-AC-3 never yields:
+    /// a JOC track keeps its heights on the stream copy, which no channel bridge gives back, and the probe
+    /// cannot tell JOC yet (`isAtmos` stays false until a frame is decoded).
+    nonisolated static func yieldsToLosslessTrack(_ track: TrackInfo, in tracks: [TrackInfo]) -> Bool {
+        guard !isLosslessAudio(track), track.codec.lowercased() != "eac3" else { return false }
+        return tracks.contains { other in
+            guard isLosslessAudio(other), !other.isCommentary, !other.isVisualImpaired,
+                  other.channels >= track.channels else { return false }
+            // Same dub test as the object-audio fallback below: es-ES and es-419 are two dubs.
+            guard let language = track.language,
+                  let rank = languageMatchRank(other.language, language, kind: .audio) else { return false }
+            return rank / 3 < 2 && rank % 3 < 2
+        }
+    }
+
+    /// Whether the track's codec carries the master losslessly. `codec` is the decoder's name; DTS counts
+    /// only as DTS-HD MA, since a plain DTS, DTS-HD HRA or DTS Express track is lossy.
+    nonisolated static func isLosslessAudio(_ track: TrackInfo) -> Bool {
+        let codec = track.codec.lowercased()
+        if codec.hasPrefix("pcm_") { return true }
+        switch codec {
+        case "truehd", "mlp", "flac", "alac", "wavpack", "tta":
+            return true
+        case "dca", "dts":
+            return dtsMasterAudioProfileNames.contains(track.profile ?? "")
+        default:
+            return false
+        }
+    }
+
+    nonisolated private static let dtsMasterAudioProfileNames = Set(
+        [AV_PROFILE_DTS_HD_MA, AV_PROFILE_DTS_HD_MA_X, AV_PROFILE_DTS_HD_MA_X_IMAX]
+            .compactMap { VideoStreamFormat.profileName(codecID: AV_CODEC_ID_DTS, profile: $0) })
 
     /// TrueHD that FFmpeg marked Atmos while probing (mlpdec sets the profile from the major sync), and
     /// not a commentary or an audio description. `TrackInfo.isAtmos` stays the E-AC-3 JOC answer it is
@@ -1181,8 +1218,11 @@ extension AetherEngine {
     /// - `perModeCapabilitiesObservable` keeps tvOS and iOS out, where the table answers and the label
     ///   follows it. A Profile 5 master carries `dvh1` on every panel, so the mirror would relabel a
     ///   tvOS session parked in SDR, or one on an HDR10-only panel, as Dolby Vision.
-    /// - `.hdr10` is the only clamped value taken back. `.sdr` is the clamp being right about a display
-    ///   that presents no HDR at all, and `.dolbyVision` is a session that already says so.
+    /// - `.hdr10` is the clamped value taken back, and `.hdr10Plus` is the same clamp once the producer has
+    ///   seen a T.35 payload next to the RPU. It packages the first segments before the item is ready, so
+    ///   on such a source the label usually reads HDR10+ by the time this runs (Sodalite#268). `.sdr` is
+    ///   the clamp being right about a display that presents no HDR at all, and `.dolbyVision` is a
+    ///   session that already says so.
     /// - the evidence is either the item's own sample entry (`dvh1` / `dvhe`, Profile 5) or the engine's
     ///   own packaging (`servesComposableRecord`: init.mp4 carries the Dolby Vision record). Profile 8.1,
     ///   and Profile 7 served as 8.1, report `hvc1` with the record beside it and compose all the same
@@ -1202,7 +1242,7 @@ extension AetherEngine {
         perModeCapabilitiesObservable: Bool
     ) -> VideoFormat? {
         guard !perModeCapabilitiesObservable,
-              publishedFormat == .hdr10,
+              publishedFormat == .hdr10 || publishedFormat == .hdr10Plus,
               sourceFormat == .dolbyVision,
               itemFormat == .dolbyVision || servesComposableRecord else { return nil }
         return .dolbyVision

@@ -31,6 +31,24 @@ struct SeekBufferSnapshot: Sendable {
 
 @MainActor
 final class NativeAVPlayerHost {
+    /// How a load placed its item with the mount seek.
+    enum LiveMountSeek: Equatable {
+        /// No seek: a rejoin, which AVPlayer places itself.
+        case none
+        /// The seek made at mount.
+        case atMount
+        /// A live join still waiting for its first playlist.
+        case awaitingFirstPlaylist
+        /// The seek to the window head, made once the first playlist left AVPlayer at the head.
+        case afterFirstPlaylist
+        /// No seek: the first playlist held the holdback after its head, so AVPlayer placed the item.
+        case leftToPlayer
+        /// No seek: the first playlist left AVPlayer at its head, and the item was already ready there.
+        case notMadeForReadyItem
+        /// No seek: a host seek took the item over before its first playlist was served.
+        case supersededBySeek
+    }
+
 
     // MARK: - Published state
 
@@ -45,6 +63,10 @@ final class NativeAVPlayerHost {
     @Published private(set) var failure: PlaybackErrorInfo?
     /// #50: monotonic token; bumped on each deferred .failed so a superseding failure or item swap cancels the in-flight confirmation.
     private var failureConfirmToken: Int = 0
+    /// Where the current item's mid-play failure stands. AVPlayer drops to rate 0 the moment the item
+    /// fails, seconds before anyone knows whether it recovers, so the engine reads this to tell that
+    /// stop from a pause (`AetherEngine+FailureHold.swift`).
+    @Published private(set) var failureConfirmation: FailureConfirmation = .none
     /// AE#1151: the verdict on the current item's failure, decided once by whoever asks first, the
     /// engine's own handler or a host through `AetherEngine.failureDisposition(of:event:)`. Both
     /// observe the same KVO change about a millisecond apart, and the verdict consumes one-shot
@@ -63,12 +85,30 @@ final class NativeAVPlayerHost {
     /// AE#682: whether the session's server withheld its I-frame playlist from this item (see
     /// `MasterFallbackDecision.isMasterRejection(_:mediaErrorCodes:iFramePlaylistWithheld:)`).
     var iFramePlaylistWithheld: (@Sendable () -> Bool)?
+    /// AE#1356: whether an AirPlay receiver was handed this session's master, so a refusal still has the
+    /// media playlist to go to. Set by the engine at mount.
+    var receiverHoldsMaster: (@MainActor () -> Bool)?
     /// AE#561: what the session can still offer when AVPlayer refuses the media, answered by the
     /// engine because the host owns none of it. Set at mount, read only while classifying a failure.
     var softwarePathAvailability: (@MainActor () -> SoftwarePathEscalation.Availability?)?
     /// #50: latched on first .playing; discriminates startup failures (never played) from mid-playback transients. .failed and timeControlStatus KVOs are unsynchronized, so instantaneous status is unreliable. Reset with the item on a reused host.
-    private var hasEverPlayed = false
-    @Published private(set) var didReachEnd: Bool = false
+    private(set) var hasEverPlayed = false
+    @Published private(set) var didReachEnd: Bool = false {
+        didSet {
+            guard didReachEnd != oldValue else { return }
+            let seconds = avPlayer.currentTime().seconds
+            endedAtItemSeconds = didReachEnd && seconds.isFinite ? seconds : nil
+        }
+    }
+    /// Where the item stood when `didReachEnd` went up. A synthesized end (#169) parks short of the
+    /// duration, so "left the end" is measured from here, not from the duration.
+    private var endedAtItemSeconds: Double?
+    /// A seek made on the AVPlayer itself after the end: AVKit's scrubber, the native PiP window, or a
+    /// host holding `currentAVPlayer`. The engine never seeks an ended item, so this is how it learns
+    /// the item is playable again. Returns whether it took the session off its end; only then does
+    /// `didReachEnd` clear, so a state that is not `.ended` (an AE#1288 wait, a live outage hold)
+    /// keeps the flag it was built on.
+    var onLeftEnd: ((_ itemSeconds: Double) -> Bool)?
 
     /// #315: `AVPlayerLayer.isReadyForDisplay` for the item this host holds, which is the only
     /// signal on this path for "there is a picture". `isReady` is the item's `readyToPlay`, which
@@ -93,6 +133,17 @@ final class NativeAVPlayerHost {
     /// not where the session first started (#98). A startup-failed item has no reliable
     /// `renderedTime`, which is why the fallback reads the placement rather than the clock.
     private(set) var mountedStartPosition: Double?
+    /// How the current load settled its mount seek (`LiveMountSeek`).
+    private(set) var liveMountSeek: LiveMountSeek = .none
+    /// The mount seek a live join left to its first playlist, for the session that left it and the
+    /// seek generation current then: a later seek owns the item's position.
+    private var deferredLiveMountSeek: (session: Int, seekGeneration: UInt64, position: Double)?
+    #if DEBUG
+    /// Test seams: the AVPlayer seek a mount seek makes, and whether the item is ready to play when a
+    /// deferred mount seek settles. Nil unless a test sets them; release builds carry neither.
+    var mountSeekForTesting: ((_ target: CMTime) -> Void)?
+    var itemReadyForTesting: (() -> Bool)?
+    #endif
 
     /// Set per load; gates the AE#287 premature-end recovery, which only makes sense for a fixed-length
     /// presentation. A live session has no advertised end to fall short of.
@@ -241,6 +292,8 @@ final class NativeAVPlayerHost {
     /// engine's fallback subscriber reads it, decides, and either reloads the media playlist or
     /// surfaces the failure. Reset on each load.
     @Published private(set) var pendingDisplayRejection: DisplayRejection?
+    /// AE#1356: the AirPlay receiver refused the master this item handed it.
+    @Published private(set) var pendingReceiverRefusal: DisplayRejection?
 
     /// AE#561: a failure this host would otherwise have made terminal, offered to the engine's own
     /// decoder instead. The engine's subscriber rebuilds the session on the software path at the
@@ -267,6 +320,11 @@ final class NativeAVPlayerHost {
     /// engine's remote-HLS load subscribes and mirrors it into `sourceVideoFormat` / `videoFormat` and, for
     /// HDR, programs `preferredDisplayCriteria` (the panel switch AVPlayer needs to present HDR at all).
     @Published private(set) var detectedVideoFormat: VideoFormat?
+
+    /// Whether the item's sample entry carries a Dolby Vision record (`dvcC` / `dvvC`). Profile 8.1 and 8.4
+    /// report `hvc1` with the record beside it, so `detectedVideoFormat` reads HDR10 or HLG for a title
+    /// AVPlayer composes in Dolby Vision (AE#493). Set before `detectedVideoFormat`.
+    private(set) var itemCarriesDolbyVisionRecord = false
 
     /// AetherEngine#168: the same-read nominal frame rate, so the engine's remote-HLS criteria also carry
     /// Match Frame Rate (the reporter's 4K item is 50 fps). nil when no video track / rate resolves.
@@ -333,6 +391,18 @@ final class NativeAVPlayerHost {
         return displayRejectionCode(of: item)
     }
 
+    /// AE#1356: the current item failed because the AirPlay receiver refused the master.
+    var startupReceiverRefused: Bool {
+        guard let item = playerItem, item.status == .failed else { return false }
+        return receiverRefusalRoute(item.error as NSError?) != nil
+    }
+
+    func receiverRefusalRoute(_ error: NSError?) -> ItemFailureRoute? {
+        guard let error, AirPlayPlaylistDecision.isReceiverRefusal(error),
+              receiverHoldsMaster?() == true else { return nil }
+        return .receiverRefusal(code: error.code)
+    }
+
     private func displayRejectionCode(of item: AVPlayerItem) -> Int? {
         guard let error = item.error as NSError? else { return nil }
         let withheld = iFramePlaylistWithheld?() ?? false
@@ -354,6 +424,10 @@ final class NativeAVPlayerHost {
     /// uses this as authoritative presented-frame evidence when that publication wins the MainActor
     /// queue race against the resumed deadline continuation.
     private(set) var latestSeekRenderedTimePublished = false
+    /// Where AVPlayer completed the latest seek, on the item axis. nil while that seek is pending and after
+    /// an interrupted one. A completion away from the target leaves `renderedTime` on the old frame, so this
+    /// is the only position that says at once where such a seek ended.
+    private(set) var latestSeekCompletionSeconds: Double?
     /// AE#629: a mount whose item has not landed its mount seek yet. Until the landing AVPlayer reads
     /// first the target, then the start of the segment it decodes up from (12.00 s under a 15.97 s
     /// revive on the harness). Published, that second reading rewinds the playhead, and a
@@ -368,6 +442,8 @@ final class NativeAVPlayerHost {
     /// same window, and there the rebuild resumed at 12.00 s once that load had returned. See
     /// `mountHoldsClock`.
     private var mountSeekPending = false
+    /// AE#1356: where this item was mounted, until it plays or somebody seeks. See `receiverClockIsAStart`.
+    private var receiverStart: Double?
     /// AE#1247: the item time of the last seek, the mount seek and AVPlayer's own jumps (AVKit, Control
     /// Center) included. AVPlayer's first loaded range after an exact seek opens here, which the #418
     /// readings must not take for a placement.
@@ -400,13 +476,20 @@ final class NativeAVPlayerHost {
     private var videoFrameSampleAt: Double?
     private var videoFrameSummaryAt: Double?
     private var videoPresentation = VideoPresentationProgress()
+    private var videoCadence = VideoCadenceProgress()
+    private var videoCadenceRepaired = false
+    /// AE#1346: the engine holds the player for a moment (`restartTransport`). Not a pause anyone made.
+    private(set) var isRestartingTransport = false
+    private var transportRestartTask: Task<Void, Never>?
+    nonisolated static let transportRestartHold: Duration = .milliseconds(500)
     private var hasPresentedVideo = false
     /// Item-axis mirror of `loadedTimeRanges`, kept by KVO so it also moves while paused. The
     /// remote-HLS route publishes its buffer frontier from it (AE#935).
     @Published private(set) var loadedVideoRanges: [(Double, Double)] = []
     private var loadedVideoObservation: NSKeyValueObservation?
     private var videoHealthSummaryAt: Double?
-    var onVideoPresentationRecovery: ((VideoPresentationProgress.Action, Double) -> Void)?
+    /// `sparse`: pictures still arrive, but only one per GOP (AE#1346).
+    var onVideoPresentationRecovery: ((_ action: VideoPresentationProgress.Action, _ position: Double, _ sparse: Bool) -> Void)?
     var pictureInPictureActive = false {
         didSet {
             // Detach BEFORE AVKit takes the layer, not on the first background polling tick.
@@ -414,6 +497,7 @@ final class NativeAVPlayerHost {
                 playerItem?.remove(output)
                 diagnosticVideoOutput = nil
                 videoFrameProgress.reset()
+                videoCadence.interrupt()
             }
         }
     }
@@ -440,7 +524,25 @@ final class NativeAVPlayerHost {
     /// One-shot guard; route capability check runs after first .playing, not readyToPlay -- early sampling false-positived the downmix warning on stereo-idle sinks (issue #24).
     private var didSampleSettledRoute = false
     /// Latched transport intent; the readyToPlay observer re-asserts it if play() was swallowed during a replaceCurrentItem swap (keepNativeHost reload: AVPlayer drops rate to 0 and parks at readyToPlay+paused forever).
-    private var playIntent = false
+    @Published private(set) var playIntent = false
+    /// AE#1427: when a call or an unplugged output stopped a playing session, nil otherwise. `playIntent` stays
+    /// true through such a stop (#122), because the resume after the call reads it. AVPlayer does the stopping,
+    /// so an item mounted in the meantime would start again without this.
+    private var systemStopAt: DispatchTime?
+
+    func noteSystemStop() { systemStopAt = playIntent ? .now() : nil }
+    /// Somebody pressed play since, the resume after a call included.
+    func endSystemStop() { systemStopAt = nil }
+
+    /// Whether an item swapped in under the running session may start.
+    var playsAfterSwap: Bool { playIntent && systemStopAt == nil }
+
+    /// A player that runs a second later was not stopped, or somebody started it on AVPlayer itself.
+    private func forgetSystemStopIfPlaying() {
+        guard let stopped = systemStopAt, avPlayer.timeControlStatus == .playing,
+              DispatchTime.now() > stopped + 1 else { return }
+        systemStopAt = nil
+    }
     private var rateObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
     /// AE#440: the waiting REASON changes without `timeControlStatus` changing. A live join goes
@@ -684,11 +786,19 @@ final class NativeAVPlayerHost {
     /// after an in-PiP recovery reload) and the pause bounces transport for nothing. The swap
     /// keeps transport intent, clocks and the old item alive until replaceCurrentItem hands
     /// AVPlayer the fresh one.
+    ///
+    /// `defersLiveMountSeek`: a live join whose placement waits for the first playlist the item loads
+    /// (`LiveReloadPolicy.holdsFirstServeForConnectBacklog`). The mount seek is not made here; the
+    /// engine settles it with `settleDeferredLiveMountSeek` once that playlist has been served.
     func load(url: URL, startPosition: Double?, perFrameHDR: Bool = true, skipInitialSeek: Bool = false,
+              defersLiveMountSeek: Bool = false,
               inPlaceSwap: Bool = false, diagnosticContext: SourceNetworkDiagnostics.Context? = nil,
               contract: SessionLoadContract) {
         let outgoingDiagnostics = inPlaceSwap ? itemDiagnostics : nil
         unloadCurrentItem(inPlaceSwap: inPlaceSwap)
+        // Per load: a seek left to the previous item's first playlist is not this item's to make.
+        deferredLiveMountSeek = nil
+        liveMountSeek = .none
 
         self.sessionContract = contract
         self.sourceDiagnosticContext = diagnosticContext
@@ -696,6 +806,7 @@ final class NativeAVPlayerHost {
         noteSeekLanding(mountedStartPosition)
         mountSeekPending = Self.mountHoldsClock(inPlaceSwap: inPlaceSwap, skipInitialSeek: skipInitialSeek,
                                                 startPosition: startPosition, isLive: contract.isLive)
+        receiverStart = skipInitialSeek || contract.isLive ? nil : startPosition
         // A swap keeps the outgoing item's clock, which already reads the place it holds. A fresh
         // mount has nothing there yet, so it states the place it is mounted at until the landing.
         if mountSeekPending, !inPlaceSwap, let startPosition {
@@ -732,7 +843,7 @@ final class NativeAVPlayerHost {
         // the engine's recovery after a stall or a failed start (#65, #93, the readiness gate, the media
         // fallback), which is AVPlayer's to answer, or an AirPlay hand-over onto another route.
         self.vodPromptStart = VODPromptStart(isEnabled: contract.vodStartsPromptly && !contract.isLive)
-        if !inPlaceSwap { self.vodPromptStart.beganLanding(at: mountedStartPosition) }
+        if !inPlaceSwap { self.vodPromptStart.beganLanding(at: mountedStartPosition, now: Self.uptimeSeconds) }
         self.liveJoinImmediateStartSpent = false
         self.liveJoinImmediateStartProbeInFlight = false
         self.liveJoinThinBufferLogged = false
@@ -844,9 +955,11 @@ final class NativeAVPlayerHost {
             self.consumeDiagnostics(snapshot, request: request, reader: diagnostics, sid: sid)
         }
         failure = nil
+        failureConfirmation = .none
         routedFailures = [:]
         startupEndConfirmItem = nil
         pendingDisplayRejection = nil
+        pendingReceiverRefusal = nil
         pendingSoftwarePathEscalation = nil
         pendingStereoRefusal = nil
         lastSuppressedStartupFailure = nil
@@ -888,7 +1001,7 @@ final class NativeAVPlayerHost {
                 return (r.start.seconds, (r.start + r.duration).seconds)
             }
             // Read here and not on the main actor: a busy one would stretch the fill it is measured by.
-            let arrivedAt = Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
+            let arrivedAt = Self.uptimeSeconds
             Task { @MainActor in
                 guard let self, self.sessionID == sid else { return }
                 self.noteLoadedRanges(ranges, arrivedAt: arrivedAt)
@@ -936,7 +1049,7 @@ final class NativeAVPlayerHost {
                     self.duration = item.duration.seconds.isFinite ? item.duration.seconds : 0
                     self.isReady = true
                     // Re-assert play() if the replaceCurrentItem swap swallowed it (playIntent latch).
-                    if self.playIntent, !self.authoredMountPending, self.avPlayer.timeControlStatus == .paused {
+                    if self.playsAfterSwap, !self.authoredMountPending, self.avPlayer.timeControlStatus == .paused {
                         EngineLog.emit(
                             "[NativeAVPlayerHost] #\(self.sessionID) readyToPlay with play intent "
                             + "but player parked (swallowed play() during item swap); re-issuing play()",
@@ -1015,6 +1128,8 @@ final class NativeAVPlayerHost {
                 guard let self, self.sessionID == sid else { return }
                 // AE#287: swallow the pause AVPlayer takes while a premature-end recovery re-seeks.
                 if status == .paused, self.prematureEndRecoveryInFlight { return }
+                // AE#1346: the hold's own pause. Whatever ends the hold publishes the status it leaves.
+                if status == .paused, self.isRestartingTransport { return }
                 self.waitingReason = waitingReason.map(AVPlayer.WaitingReason.init(rawValue:))
                 self.timeControlStatus = status
                 self.startLiveJoinImmediatelyIfHolding(waitingReason: reason)
@@ -1130,6 +1245,7 @@ final class NativeAVPlayerHost {
             MainActor.assumeIsolated {
                 guard let self, self.sessionID == sid, !self.seekInFlight, let item else { return }
                 self.noteSeekLanding(item.currentTime().seconds)
+                self.releaseEndIfItemMoved(itemSeconds: item.currentTime().seconds)
             }
         }
         notificationObservers.append(jumpObs)
@@ -1171,9 +1287,10 @@ final class NativeAVPlayerHost {
                 guard let self, self.sessionID == sid else { return }
                 // Live rate, not the notification's: a play() right after a pause() must not be undone by the older echo.
                 let rate = self.avPlayer.rate
-                let ready = self.playerItem?.status == .readyToPlay
+                // An item whose failure is being confirmed was mounted long ago, whatever its status says now.
+                let ready = self.playerItem?.status == .readyToPlay || self.failureConfirmation == .running
                 let old = self.playIntent
-                let intent = (self.prematureEndRecoveryInFlight || !ready)
+                let intent = (self.prematureEndRecoveryInFlight || self.isRestartingTransport || !ready)
                     ? old
                     : Self.playIntentAfterRateChange(reason: reason, rate: rate, current: old)
                 EngineLog.emit(
@@ -1195,6 +1312,10 @@ final class NativeAVPlayerHost {
             Task { @MainActor in
                 guard let self, self.sessionID == sid else { return }
                 if self.mountSeekPending { return }
+                self.forgetSystemStopIfPlaying()
+                if let start = self.receiverStart,
+                   Self.receiverClockIsAStart(value, mountedAt: start, hasPlayed: self.hasEverPlayed,
+                                              external: AetherEngine.externalPlaybackActive(self)) { return }
                 // renderedTime tracks the parked on-screen frame mid-seek (issue #49).
                 self.renderedTime = value
                 // seekInFlight suppresses currentTime: AVPlayer still reports pre-seek clock until physical landing (issue #37).
@@ -1247,32 +1368,97 @@ final class NativeAVPlayerHost {
 
         // Explicit seek prevents AVPlayer from defaulting to the EVENT-playlist live edge. Remote-HLS and loopback live REJOINS set skipInitialSeek (backlog-start seek was the prime suspect for permanent waitingToPlay on rejoin; see LiveReloadPolicy.skipInitialSeek).
         if !skipInitialSeek {
-            // AE#509: name the seek and the axis it is spent on. This is the only unconditional
-            // reposition of a fresh item, it happens before the item can answer for itself, and
-            // nothing logged it: a session parked at an unreachable position looked exactly like a
-            // session that placed nothing. `startPosition` is an ITEM-axis anchor, while a live
-            // host only ever sees the published clock (item + shift), so a live anchor that is not
-            // nil is the one shape where those two axes can be confused.
-            EngineLog.emit(
-                "[NativeAVPlayerHost] #\(sid) mount seek: item axis "
-                + String(format: "%.2f", startPosition ?? 0) + "s "
-                + "(startPosition=\(startPosition.map { String(format: "%.2f", $0) } ?? "nil"), "
-                + "live=\(contract.isLive))",
-                category: .engine)
-            // Load-time seek (not a user scrub): no seekInFlight needed; the async seek(to:) carries #37/#38 semantics for user seeks.
-            avPlayer.seek(to: authoredPlaybackRange == nil
-                            ? CMTime(seconds: startPosition ?? 0, preferredTimescale: 600)
-                            : Self.authoredTime(startPosition ?? 0),
-                          toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
-                guard finished else { return }
-                Task { @MainActor in
-                    guard let self, self.sessionID == sid else { return }
-                    guard Self.mountSeekCompletionLands(
-                        itemIsReadyToPlay: self.playerItem?.status == .readyToPlay) else { return }
-                    self.mountSeekPending = false
-                }
+            if defersLiveMountSeek && contract.isLive {
+                // AVPlayer places a live item once, against the first playlist it loads, and the window
+                // can still grow between here and that request. So the seek waits for that playlist.
+                deferredLiveMountSeek = (sid, seekGeneration, startPosition ?? 0)
+                liveMountSeek = .awaitingFirstPlaylist
+                EngineLog.emit(
+                    "[NativeAVPlayerHost] #\(sid) mount seek waits for the first live playlist",
+                    category: .engine)
+            } else {
+                issueMountSeek(startPosition: startPosition, isLive: contract.isLive, session: sid)
+                liveMountSeek = .atMount
             }
         }
+    }
+
+    /// The seek a load makes to place a fresh item, at mount or once a live join's first playlist
+    /// has been served (`settleDeferredLiveMountSeek`).
+    private func issueMountSeek(startPosition: Double?, isLive: Bool, session sid: Int) {
+        // AE#509: name the seek and the axis it is spent on. This is the only unconditional
+        // reposition of a fresh item, it happens before the item can answer for itself, and
+        // nothing logged it: a session parked at an unreachable position looked exactly like a
+        // session that placed nothing. `startPosition` is an ITEM-axis anchor, while a live
+        // host only ever sees the published clock (item + shift), so a live anchor that is not
+        // nil is the one shape where those two axes can be confused.
+        EngineLog.emit(
+            "[NativeAVPlayerHost] #\(sid) mount seek: item axis "
+            + String(format: "%.2f", startPosition ?? 0) + "s "
+            + "(startPosition=\(startPosition.map { String(format: "%.2f", $0) } ?? "nil"), "
+            + "live=\(isLive))",
+            category: .engine)
+        let target = itemSeekTime(startPosition ?? 0)
+        #if DEBUG
+        if let seek = mountSeekForTesting {
+            seek(target)
+            return
+        }
+        #endif
+        // Load-time seek (not a user scrub): no seekInFlight needed; the async seek(to:) carries #37/#38 semantics for user seeks.
+        avPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+            guard finished else { return }
+            Task { @MainActor in
+                guard let self, self.sessionID == sid else { return }
+                guard Self.mountSeekCompletionLands(
+                    itemIsReadyToPlay: self.playerItem?.status == .readyToPlay) else { return }
+                self.mountSeekPending = false
+            }
+        }
+    }
+
+    /// Settles a mount seek the load left to the first live playlist: the seek to the window head
+    /// when that playlist leaves AVPlayer at its head, none when AVPlayer places the item past it
+    /// (`LiveReloadPolicy.skipInitialSeek`). Returns whether it seeked, or nil when this item left
+    /// nothing to settle: a later load or swap has replaced it, a host seek has taken it over, or the
+    /// seek is already settled.
+    ///
+    /// A host seek made before the first playlist owns the item's position, so the mount seek is
+    /// retired: neither a seek to the head after it nor clearing its landing.
+    ///
+    /// An item already ready to play has placed itself, at the head of a list that leaves it there,
+    /// so a seek that late would only take back what it has started to play: it is not made.
+    @discardableResult
+    func settleDeferredLiveMountSeek(seeksToWindowHead: Bool) -> Bool? {
+        guard let pending = deferredLiveMountSeek, pending.session == sessionID else { return nil }
+        deferredLiveMountSeek = nil
+        guard pending.seekGeneration == seekGeneration else {
+            EngineLog.emit(
+                "[NativeAVPlayerHost] #\(pending.session) mount seek retired: a host seek took the item "
+                + "over before its first live playlist", category: .engine)
+            liveMountSeek = .supersededBySeek
+            return nil
+        }
+        var itemIsReady = playerItem?.status == .readyToPlay
+        #if DEBUG
+        if let itemReadyForTesting { itemIsReady = itemReadyForTesting() }
+        #endif
+        if seeksToWindowHead, itemIsReady {
+            EngineLog.emit(
+                "[NativeAVPlayerHost] #\(pending.session) mount seek not made: the item was ready, at the "
+                + "head of its first live playlist", category: .engine)
+            liveMountSeek = .notMadeForReadyItem
+            return false
+        }
+        if seeksToWindowHead {
+            issueMountSeek(startPosition: pending.position, isLive: true, session: pending.session)
+            liveMountSeek = .afterFirstPlaylist
+        } else {
+            mountedStartPosition = nil
+            noteSeekLanding(nil)
+            liveMountSeek = .leftToPlayer
+        }
+        return seeksToWindowHead
     }
 
     func tearDown() {
@@ -1308,6 +1494,10 @@ final class NativeAVPlayerHost {
     nonisolated static func authoredTime(_ seconds: Double) -> CMTime {
         guard let ticks = SourceTimestampBounds.roundedTicks(seconds * 90_000) else { return .invalid }
         return CMTime(value: ticks, timescale: 90_000)
+    }
+
+    private func itemSeekTime(_ seconds: Double) -> CMTime {
+        authoredPlaybackRange == nil ? CMTime(seconds: seconds, preferredTimescale: 600) : Self.authoredTime(seconds)
     }
 
     /// Retire the outgoing session before the engine subscribes for its successor, without
@@ -1417,6 +1607,9 @@ final class NativeAVPlayerHost {
             // this death leaves the status at readyToPlay, so a gate-held one reached no one.
             return .confirmStartupEndFailure
         }
+        // AE#1356: before the confirmation below, since a refusing receiver can flicker to .playing first
+        // (#227) and its refusal does not heal.
+        if !startupReadinessGateActive, let route = receiverRefusalRoute(item.error as NSError?) { return route }
         // #50: after the first .playing a failure may be a self-healing transient, so it is confirmed
         // before anything acts on it.
         if hasEverPlayed { return .confirmAfterPlayback }
@@ -1471,6 +1664,7 @@ final class NativeAVPlayerHost {
         if route == .reviveEndFailure {
             // #93 round 3: loopback path. Count the death for the engine's revive escalation. It
             // leaves the deferred `.failed` confirmation alone, as it always did.
+            failureConfirmation = .running
             endFailureCount += 1
             return
         }
@@ -1486,6 +1680,7 @@ final class NativeAVPlayerHost {
 
         switch route {
         case .confirmAfterPlayback:
+            failureConfirmation = .running
             confirmFailureAfterPlayback(desc, item: item, token: token)
         case .confirmStartupEndFailure:
             confirmStartupEndFailure(desc, item: item, token: token, error: error)
@@ -1525,6 +1720,11 @@ final class NativeAVPlayerHost {
             pendingDisplayRejection = DisplayRejection(code: rejection,
                                                        message: desc,
                                                        domain: failureError?.domain)
+        case .receiverRefusal(let refusal):
+            EngineLog.emit(
+                "[NativeAVPlayerHost] #\(sessionID) the AirPlay receiver refused the master (code=\(refusal)); "
+                + "signalling engine for the media playlist instead of surfacing", category: .engine)
+            pendingReceiverRefusal = DisplayRejection(code: refusal, message: desc, domain: failureError?.domain)
         case .stereoRefusal:
             stereoRefusalFallbackArmed = false
             EngineLog.emit(
@@ -1632,8 +1832,14 @@ final class NativeAVPlayerHost {
                     + "clock=\(String(format: "%.2f", self.renderedTime)) advanced=\(advanced))",
                     category: .engine
                 )
+                self.withdrawFailureConfirmation()
             }
         }
+    }
+
+    /// The failure did not stand. What the player does now speaks for itself again.
+    func withdrawFailureConfirmation() {
+        failureConfirmation = .withdrawn
     }
 
     /// How long a failure that may heal by itself is watched before anything acts on it.
@@ -1676,7 +1882,7 @@ final class NativeAVPlayerHost {
 
     // MARK: - Playback control
 
-    var isEffectivelyPlaying: Bool { avPlayer.timeControlStatus != .paused }
+    var isEffectivelyPlaying: Bool { isRestartingTransport || avPlayer.timeControlStatus != .paused }
     var liveTimeControlStatus: AVPlayer.TimeControlStatus { avPlayer.timeControlStatus }
 
     /// #122: durable engine-routed transport intent (the last play/pause/setRate command), untouched
@@ -1977,6 +2183,9 @@ final class NativeAVPlayerHost {
         avPlayer.playImmediately(atRate: rate)
     }
 
+    /// The clock `noteLoadedRanges` and the VOD landings are read on.
+    nonisolated static var uptimeSeconds: Double { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000 }
+
     /// The item's loaded ranges changed, at `arrivedAt` seconds of the uptime clock. Both levers that wait
     /// for buffer depth are asked again.
     func noteLoadedRanges(_ ranges: [(Double, Double)], arrivedAt: Double) {
@@ -2155,6 +2364,16 @@ final class NativeAVPlayerHost {
     /// the start of the stretch it decodes up from. The item's first roll releases the hold instead.
     nonisolated static func mountSeekCompletionLands(itemIsReadyToPlay: Bool) -> Bool {
         itemIsReadyToPlay
+    }
+
+    /// AE#1356: an AirPlay receiver that loads slowly reports 0 after the mount seek has completed here, and
+    /// asks for the first segment. Published, that 0 replaced the resume position, and the recovery seek and
+    /// the item swap at the end of AirPlay both went there. Until the item plays, a clock well before the
+    /// place it was mounted at is not a position.
+    nonisolated static func receiverClockIsAStart(
+        _ clock: Double, mountedAt start: Double, hasPlayed: Bool, external: Bool
+    ) -> Bool {
+        external && !hasPlayed && clock < start - 5
     }
 
     /// AE#629 round 5: whether a mount holds the clock until its mount seek lands. Every in-place swap
@@ -2526,7 +2745,45 @@ final class NativeAVPlayerHost {
             + "the nearest \(where_) (playhead \(head))" + status
     }
 
+    /// AE#1346: stop the player for a moment and let it run on, without a seek. Leaves the play intent
+    /// alone, and the engine publishes no pause for it. A transport command or a seek meanwhile ends it.
+    func restartTransport() {
+        guard playIntent, !isRestartingTransport, avPlayer.timeControlStatus == .playing else { return }
+        isRestartingTransport = true
+        avPlayer.pause()
+        transportRestartTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.transportRestartHold)
+            guard !Task.isCancelled, let self, self.isRestartingTransport else { return }
+            self.play()
+        }
+    }
+
+    private func endTransportRestart() {
+        transportRestartTask?.cancel()
+        transportRestartTask = nil
+        isRestartingTransport = false
+    }
+
+    /// The system takes the audio (interruption, headphones pulled) while the hold has the player at
+    /// rate 0. AVPlayer has nothing left to pause then, so the hold becomes the pause it would have made.
+    func turnTransportRestartIntoPause() {
+        guard isRestartingTransport else { return }
+        endTransportRestart()
+        timeControlStatus = avPlayer.timeControlStatus
+    }
+
+    /// A pause that lands in the hold moves no status on AVPlayer, so nothing else would report it.
+    /// On the next turn, like the KVO path, so the caller's own state write comes first.
+    private func publishPauseAfterHold() {
+        let sid = sessionID
+        Task { @MainActor [weak self] in
+            guard let self, self.sessionID == sid, !self.isRestartingTransport else { return }
+            self.timeControlStatus = self.avPlayer.timeControlStatus
+        }
+    }
+
     func play() {
+        endTransportRestart()
         // Set intent before play() so readyToPlay observer can re-assert if the replaceCurrentItem swap swallowed it.
         playIntent = true
         guard !authoredMountPending else { return }
@@ -2535,6 +2792,7 @@ final class NativeAVPlayerHost {
     }
 
     func pause() {
+        if isRestartingTransport { endTransportRestart(); publishPauseAfterHold() }
         playIntent = false
         avPlayer.pause()
     }
@@ -2608,6 +2866,35 @@ final class NativeAVPlayerHost {
         guard !didReachEnd else { return }
         EngineLog.emit("[NativeAVPlayerHost] #\(sessionID) synthesized end-of-media (tail park, #169)", category: .engine)
         didReachEnd = true
+    }
+
+    /// AE#1353: `.ended` stayed up after a seek on the AVPlayer itself, and so did the phase
+    /// through the play that followed (measured: clock at 5.0, state `.ended`, until the next end).
+    ///
+    /// Read on `timeJumpedNotification`, and only the position counts. The notification alone is no
+    /// seek: it also fires when an output is attached or removed (entering PiP does it), and twice for
+    /// one seek (AE#1315). Those read the item still at its end. A tick of the periodic observer is not
+    /// used, because AVPlayer's clock can step back at the end with no seek (AE#962) and an invalid
+    /// time reads as 0 there.
+    private func releaseEndIfItemMoved(itemSeconds: Double) {
+        guard didReachEnd, let endedAt = endedAtItemSeconds,
+              Self.itemLeftEnd(itemSeconds: itemSeconds, endedAt: endedAt),
+              onLeftEnd?(itemSeconds) == true else { return }
+        EngineLog.emit(
+            "[NativeAVPlayerHost] #\(sessionID) item left its end: "
+            + String(format: "%.2f", itemSeconds) + "s, ended at " + String(format: "%.2f", endedAt) + "s",
+            category: .engine)
+        didReachEnd = false
+    }
+
+    /// How far from where it ended the item has to stand before the end counts as left. Above the
+    /// end-frame capture's nudge, which goes 1 ms back from the last picture, and that can sit up to
+    /// 1 s before the end of an item whose audio runs on.
+    nonisolated static let leftEndMarginSeconds: Double = 2.0
+
+    nonisolated static func itemLeftEnd(itemSeconds: Double, endedAt: Double) -> Bool {
+        guard itemSeconds.isFinite, endedAt.isFinite else { return false }
+        return abs(itemSeconds - endedAt) > leftEndMarginSeconds
     }
 
     /// The mirror of `markEndOfMediaReached` (AetherEngine#287): suppress an end-of-item event that
@@ -2755,18 +3042,30 @@ final class NativeAVPlayerHost {
     /// so `LoadOptions.vodStartsPromptly` leaves it to AVPlayer.
     @discardableResult
     func seek(to seconds: Double, deadlineSeconds: Double?, opensLanding: Bool = true) async -> Bool {
-        let target = authoredPlaybackRange == nil
-            ? CMTime(seconds: seconds, preferredTimescale: 600)
-            : Self.authoredTime(seconds)
+        if isRestartingTransport { play() }
+        if opensLanding, videoCadenceRepaired {
+            // The hold worked or the viewer moved on: a new seek can bring the state back at once.
+            videoCadenceRepaired = false
+            videoPresentation.rearm()
+        }
+        let target = itemSeekTime(seconds)
         noteSeekLanding(seconds)
-        if opensLanding { vodPromptStart.beganLanding(at: seconds) } else { vodPromptStart.endedLanding() }
+        if opensLanding {
+            vodPromptStart.beganLanding(
+                at: seconds, now: Self.uptimeSeconds,
+                bufferedEnd: Self.contiguousBufferedEnd(ranges: loadedVideoRanges, now: seconds))
+        } else {
+            vodPromptStart.endedLanding()
+        }
         seekGeneration &+= 1
         let gen = seekGeneration
         seekInFlight = true
         publishedClockPeak = nil
         // AE#629: this seek's own landing publishes the clock from here on.
         mountSeekPending = false
+        receiverStart = nil
         latestSeekRenderedTimePublished = false
+        latestSeekCompletionSeconds = nil
         let resumeGuard = SeekResumeGuard()
         return await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             if let deadlineSeconds, deadlineSeconds > 0 {
@@ -2797,6 +3096,7 @@ final class NativeAVPlayerHost {
                         self.seekInFlight = false
                         if actual.isFinite {
                             self.currentTime = actual
+                            if finished { self.latestSeekCompletionSeconds = actual }
                             // #49: settle renderedTime so sourceTime settles immediately, BUT only when the
                             // landed frame is actually presented (playing or paused shows the target frame).
                             // #123: while still buffering toward the target (`waitingToPlayAtSpecifiedRate`)
@@ -2906,8 +3206,10 @@ final class NativeAVPlayerHost {
     }
 
     func setRate(_ value: Float) {
+        if isRestartingTransport { endTransportRestart(); if value == 0 { publishPauseAfterHold() } }
         // Non-zero rate counts as play intent (must survive replaceCurrentItem swap like play() does).
         playIntent = (value != 0)
+        endSystemStop()
         // #436: `play()` is rate 1.0 by definition, and it is re-issued from paths no client can see:
         // the readyToPlay re-assert after an item swap, interruption and background resume, the #287
         // premature-end recovery, plus AVKit's own transport and the remote command centre calling
@@ -3061,9 +3363,10 @@ final class NativeAVPlayerHost {
         // so only the separately opted-in recovery policy can act on stalled decoded output.
         let stalled = sessionContract.nativeVideoFrameRecovery
             && videoFrameProgress.isStalled(at: now, lastSampleAt: videoFrameSampleAt, frameDuration: duration)
-        let missing = !isVideoReadyForDisplay || stalled
+        let sparse = sessionContract.nativeVideoFrameRecovery && videoCadence.isSparse
+        let missing = !isVideoReadyForDisplay || stalled || sparse
         let healthy = !sessionContract.nativeVideoFrameRecovery
-            || (videoFrameProgress.samples >= 3 && (age ?? .infinity) < Swift.max(0.35, 3 * (duration ?? 0)))
+            || (!sparse && videoFrameProgress.samples >= 3 && (age ?? .infinity) < Swift.max(0.35, 3 * (duration ?? 0)))
         let previousAttempts = videoPresentation.attempts
         let action = videoPresentation.observe(clock: clock, now: now, eligible: eligible,
             missingVideo: missing, frameDuration: duration, hasHealthyVideo: healthy)
@@ -3073,12 +3376,14 @@ final class NativeAVPlayerHost {
         if action != nil || recovered || summarize {
             videoHealthSummaryAt = now
             let phase = action?.rawValue ?? (recovered ? "resumed" : "sample")
-            let reason = !isVideoReadyForDisplay ? "layer_unready" : (frozenOutput || stalled ? "output_stalled" : "none")
+            let reason = !isVideoReadyForDisplay ? "layer_unready"
+                : (sparse ? "output_sparse" : (frozenOutput || stalled ? "output_stalled" : "none"))
             EngineLog.emit("[NativeVideoHealth] action=\(phase) sid=\(sessionID) clock=\(String(format: "%.3f", clock)) buffer=\(String(format: "%.3f", ahead)) layerReady=\(isVideoReadyForDisplay) frameAge=\(String(format: "%.3f", age ?? -1)) samples=\(videoFrameProgress.samples) attempt=\(videoPresentation.attempts) pip=\(pictureInPictureActive) foreground=\(foreground) eligible=\(eligible) reason=\(reason) repairEnabled=\(sessionContract.nativeVideoFrameRecovery)", category: .engine)
         }
         if let action, sessionContract.nativeVideoFrameRecovery {
-            if stalled { videoFrameProgress.beginRecovery() }
-            onVideoPresentationRecovery?(action, clock)
+            if stalled || sparse { videoFrameProgress.beginRecovery() }
+            if sparse { videoCadenceRepaired = true }
+            onVideoPresentationRecovery?(action, clock, sparse && isVideoReadyForDisplay)
         }
     }
 
@@ -3097,6 +3402,7 @@ final class NativeAVPlayerHost {
         eligible = eligible && avPlayer.timeControlStatus == .playing && avPlayer.rate > 0
         guard eligible else {
             videoFrameProgress.reset(preservingRecovery: mayContinueRepair)
+            videoCadence.interrupt()
             videoFrameSampleAt = nil
             videoFrameSummaryAt = nil
             // Do not keep an extra video consumer attached across HDR/external/background modes.
@@ -3125,10 +3431,14 @@ final class NativeAVPlayerHost {
             EngineLog.emit("[NativeVideoFrames] event=observer_delay sid=\(session) age=\(String(format: "%.3f", now - previous)) kind=sampling_delay", category: .engine)
             videoFrameProgress.reset()
         }
+        let previousSampleAt = videoFrameSampleAt
         videoFrameSampleAt = now
         let duration = detectedVideoFrameRate.flatMap { $0 > 0 ? 1 / $0 : nil }
         let event = videoFrameProgress.observe(frame: frame, clock: currentTime, now: now,
                                                 eligible: eligible, frameDuration: duration)
+        if let frame {
+            videoCadence.observe(frame: frame, now: now, previousSampleAt: previousSampleAt, frameDuration: duration)
+        }
         if let event {
             let phase: String, age: Double, advance: Double
             switch event {
@@ -3154,6 +3464,8 @@ final class NativeAVPlayerHost {
         if let output = diagnosticVideoOutput { playerItem?.remove(output) }
         diagnosticVideoOutput = nil
         videoFrameProgress.reset(preservingRecovery: inPlaceSwap)
+        videoCadence.interrupt()
+        endTransportRestart()
         videoFrameSampleAt = nil
         videoFrameSummaryAt = nil
         // Invalidating KVO does not cancel callbacks already queued onto the main actor. Retire
@@ -3183,7 +3495,12 @@ final class NativeAVPlayerHost {
         loadedVideoObservation = nil
         loadedVideoRanges = []
         videoHealthSummaryAt = nil
-        if !inPlaceSwap { videoPresentation = VideoPresentationProgress(); hasPresentedVideo = false }
+        if !inPlaceSwap {
+            videoPresentation = VideoPresentationProgress()
+            videoCadence = VideoCadenceProgress()
+            videoCadenceRepaired = false
+            hasPresentedVideo = false
+        }
         layerReadyObservation?.invalidate()
         layerReadyObservation = nil
         for obs in notificationObservers {
@@ -3192,10 +3509,12 @@ final class NativeAVPlayerHost {
         notificationObservers.removeAll()
         // Clear terminal flags: keepNativeHost reload reuses the host and @Published replays on subscribe; stale failure/didReachEnd corrupt the new session (issue #15).
         failure = nil
+        failureConfirmation = .none
         routedFailures = [:]
         startupEndConfirmItem = nil
         // Audit Vcore-102: the same replay would hand the successor's sinks this item's refusal.
         pendingDisplayRejection = nil
+        pendingReceiverRefusal = nil
         pendingSoftwarePathEscalation = nil
         didReachEnd = false
         // #315: same reason. The layer itself still reads true for a few tens of ms past this point
@@ -3210,6 +3529,7 @@ final class NativeAVPlayerHost {
         didSampleSettledRoute = false
         // #168: a reused host must not report the prior session's dynamic range before the new item resolves.
         detectedVideoFormat = nil
+        itemCarriesDolbyVisionRecord = false
         detectedVideoFrameRate = nil
         detectedVideoCodecName = nil
         detectedVideoDescription = nil
@@ -3239,6 +3559,7 @@ final class NativeAVPlayerHost {
         // Pause before item swap: keepNativeHost reload carries rate=1.0 across replaceCurrentItem; without this the new item auto-resumes and beats the waitForSwitch gate (audio leads video on episode autoplay, issue #15).
         // Clear playIntent so the previous session can't restart the next item at ITS readyToPlay.
         playIntent = false
+        endSystemStop()
         avPlayer.pause()
         avPlayer.replaceCurrentItem(with: nil)
         playerItem = nil
@@ -3583,6 +3904,7 @@ final class NativeAVPlayerHost {
             // Rate, codec and description before format: the engine's format sink reads them when it fires.
             if let rate, rate > 0 { detectedVideoFrameRate = rate }
             detectedVideoCodecName = RemoteHLSFormatDetection.codecName(videoSubType: subType)
+            itemCarriesDolbyVisionRecord = RemoteHLSFormatDetection.carriesDolbyVisionRecord(extensions: ext)
             let description = RemoteHLSStreamDescription.video(from: cm)
             if detectedVideoDescription != description { detectedVideoDescription = description }
             if detectedVideoFormat != fmt {
@@ -3718,8 +4040,8 @@ final class NativeAVPlayerHost {
         guard routeChannels > 0, routeChannels < trackChannels else { return }
         EngineLog.emit(
             "[NativeAVPlayerHost] #\(sid) WARNING: FLAC bridge produced \(trackChannels)-channel "
-            + "LPCM but active audio route carries only \(routeChannels) LPCM channels, tvOS "
-            + "will downmix. A 6-channel route is a 5.1 sink (an eARC soundbar such as a Sonos "
+            + "LPCM but the audio session reports \(routeChannels) channels, so tvOS may "
+            + "downmix (the session can say 2 while the receiver still gets 5.1, Sodalite#291). A 6-channel route is a 5.1 sink (an eARC soundbar such as a Sonos "
             + "Arc takes 6-channel LPCM), which still gets lossless 5.1; a 2-channel route is a "
             + "sink behind legacy ARC or one that renegotiated to stereo after idling, where "
             + "audioBridgeMode .surroundCompat (EAC3 5.1) keeps the surround. An AVR with 7.1 "
@@ -3830,8 +4152,8 @@ extension NativeAVPlayerHost {
     /// AE#495: classify a failed item before publishing it. AVFoundation's own error is what
     /// `item.error` reports (`-11800` and friends), and a refused certificate rides one or two levels
     /// below it in `NSUnderlyingErrorKey`, so a host reading domain and code alone sees AVFoundation
-    /// giving up and nothing about why. Everything that is not a trust refusal keeps
-    /// `nativeItemFailed` exactly as before.
+    /// giving up and nothing about why. An AirPlay receiver's refusal has its own kind too (AE#1356).
+    /// Everything else keeps `nativeItemFailed`.
     ///
     /// `relayRefusalCode` is the same verdict reached one hop away. With the AE#495 relay mounted the
     /// player's request went to loopback and came back a plain 502, so the chain it would have been
@@ -3844,6 +4166,8 @@ extension NativeAVPlayerHost {
                                      underlyingDomain: NSURLErrorDomain,
                                      underlyingCode: code)
         }
-        return PlaybackErrorInfo(kind: .nativeItemFailed, message: desc, underlying: itemError)
+        let refusedByReceiver = AirPlayPlaylistDecision.isReceiverRefusal(itemError as NSError?)
+        return PlaybackErrorInfo(kind: refusedByReceiver ? .airPlayReceiverRefused : .nativeItemFailed,
+                                 message: desc, underlying: itemError)
     }
 }

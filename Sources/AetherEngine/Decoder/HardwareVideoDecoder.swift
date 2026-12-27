@@ -1353,7 +1353,8 @@ final class HardwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         if codecID == AV_CODEC_ID_H264, let onA53 = onA53Captions {
             let framing: VideoNALFraming = isAnnexB ? .annexB : .lengthPrefixed(size: nalLengthSize)
             let triplets = A53SEIParser.triplets(in: data, size: rawSize, codec: .h264, framing: framing)
-            if !triplets.isEmpty, timeBase.num > 0, timeBase.den > 0 {
+            // Empty groups advance the presentation clock for delayed CEA-708 commands.
+            if timeBase.num > 0, timeBase.den > 0 {
                 let rawPTS = packet.pointee.pts != Int64.min ? packet.pointee.pts : packet.pointee.dts
                 if rawPTS != Int64.min {
                     let scale = Double(timeBase.num) / Double(timeBase.den)

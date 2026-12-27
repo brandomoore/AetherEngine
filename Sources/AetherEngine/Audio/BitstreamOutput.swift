@@ -41,8 +41,8 @@ enum BitstreamOutput {
 
     /// How long the MAT detour plays. On the renderer 1 s worked once, 2 s and 6 s every time. Through
     /// Remote IO with zeros in front there is none: the detour was measured against the renderer's
-    /// path, and it cost 4 s of every start. What Remote IO needs is the HDMI clock (`reachHDMIClock`). It is decided before Remote IO is built, so a session whose
-    /// Remote IO then fails to start plays its stereo bursts on the renderer without the detour. AETHER_BITSTREAM_MAT_DETOUR=<detour ms>,<settle ms> sets
+    /// path, and it cost 4 s of every start. What Remote IO needs is the HDMI clock (`reachHDMIClock`).
+    /// AETHER_BITSTREAM_MAT_DETOUR=<detour ms>,<settle ms> sets
     /// both for a receiver test (4000,2000 is the renderer's pair).
     @MainActor static var resetSeconds: Double = detourOverride?.detour ?? (stereoOnRemoteIO ? 0 : rendererDetourSeconds)
     /// The pause before the first stereo burst: after the detour 1 s and 3 s worked, none did not. Without
@@ -151,6 +151,24 @@ enum BitstreamOutput {
 
     static var routeIsHDMI: Bool { hdmiOnly == true }
 
+    /// Like `hdmiOnly`, without asking the audio server on the main actor after the first read.
+    static var lastKnownHDMIOnly: Bool? {
+        #if os(tvOS)
+        guard let ports = AudioRouteDescription.routeCache.outputPortTypes else { return hdmiOnly }
+        return ports.isEmpty ? nil : AtmosOutputActivator.routeTakesActivator(outputPortTypes: ports)
+        #else
+        return nil
+        #endif
+    }
+
+    static var lastKnownRouteIsHDMI: Bool { lastKnownHDMIOnly == true }
+
+    static func refreshRoute() async {
+        #if os(tvOS)
+        await AudioRouteDescription.routeCache.refreshed()
+        #endif
+    }
+
     #if os(tvOS)
     /// Channel count, MAT detour, sample rate, in that order. Runs before the renderer's first sample.
     /// The eight-channel transport skips the detour.
@@ -159,14 +177,18 @@ enum BitstreamOutput {
     /// the detour; then nothing after it is written, so a teardown that already ran keeps what it restored.
     @MainActor
     static func prepare(_ transport: BitstreamTransport, namesMediaClock: Bool, load: BitstreamLoadID,
-                        stillCurrent: @escaping @MainActor @Sendable () -> Bool) async -> Bool {
+                        stillCurrent loadIsCurrent: @escaping @MainActor @Sendable () -> Bool) async -> Bool {
         let session = AVAudioSession.sharedInstance()
         let started = Date()
-        guard stillCurrent(), routeIsHDMI else { return false }
+        await refreshRoute()
+        // The detour can briefly leave no ports; only a known non-HDMI route cancels it.
+        let stillCurrent: @MainActor @Sendable () -> Bool = { loadIsCurrent() && lastKnownHDMIOnly != false }
+        guard stillCurrent(), lastKnownRouteIsHDMI else { return false }
         settleOnTransportChannels(transport.channels, session: session)
         if transport.channels <= 2, resetSeconds > 0 {
             await playMATDetour(seconds: resetSeconds, stillCurrent: stillCurrent)
-            guard stillCurrent(), routeIsHDMI else {
+            await refreshRoute()
+            guard stillCurrent(), lastKnownRouteIsHDMI else {
                 EngineLog.emit("[Passthrough] load superseded during the detour; session left as it is", category: .engine)
                 return false
             }
@@ -207,13 +229,17 @@ enum BitstreamOutput {
                               : "\(transport.channels) did not come back (\(held) channels), preference cleared"),
                            category: .engine)
         }
+        await refreshRoute()
         let rate = Int(session.sampleRate.rounded())
         let channels = session.outputNumberOfChannels
-        let ready = stillCurrent() && routeIsHDMI && rate == transport.sampleRate && channels >= transport.channels
-        EngineLog.emit(
-            "[Passthrough] output \(ready ? "ready" : "NOT ready") in \(Int(Date().timeIntervalSince(started) * 1000))ms: "
-            + "rate \(rate) channels \(channels) (asked \(transport)) ports \(session.currentRoute.outputs.map(\.portName))",
-            category: .engine)
+        let ready = stillCurrent() && lastKnownRouteIsHDMI && rate == transport.sampleRate && channels >= transport.channels
+        let took = Int(Date().timeIntervalSince(started) * 1000)
+        AudioRouteDescription.log(category: .engine, read: {
+            "\(AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType.rawValue))"
+        }) {
+            "[Passthrough] output \(ready ? "ready" : "NOT ready") in \(took)ms: "
+                + "rate \(rate) channels \(channels) (asked \(transport)) ports \($0)"
+        }
         return ready
     }
 

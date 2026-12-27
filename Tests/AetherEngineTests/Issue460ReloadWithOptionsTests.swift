@@ -71,6 +71,8 @@ struct Issue460SessionOptionCorrectionTests {
         proposed.nativeSourcePlaybackRange = 10..<20
         proposed.sequentialOrigin = true
         proposed.heldSourceConnection = true
+        proposed.sharesSourceBytes = true
+        proposed.sourceByteStoreMemoryBytes = 32 * 1024 * 1024
         proposed.sharedOutputRole = .secondary
         proposed.timelineOrigin = 31.25
         proposed.decryption = ClearKeyDecryption(defaultKey: Data(repeating: 7, count: 16))
