@@ -5255,13 +5255,10 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         }
         winCond.unlock()
         if let (headBytes, total) = seekHeadCandidate, !isClosed,
-           SourcePrewarmPlan.isMatroska(headBytes),
-           let earliest = SourcePrewarmPlan.firstTrailingObject(head: headBytes, headEnd: Int64(headBytes.count)) {
-            let suffixFloor = total - Int64(tailPrefetchBytes)
-            let spanFloor = max(0, total - SourcePrewarmPlan.maxTrailingSpanBytes)
-            if earliest >= spanFloor, earliest < suffixFloor {
-                startTargetedTailPrefetch(from: earliest, total: total)
-            }
+           let earliest = SourcePrewarmPlan.matroskaTrailingStart(
+               head: headBytes, coveredTo: Int64(headBytes.count), total: total),
+           earliest < total - Int64(tailPrefetchBytes) {
+            startTargetedTailPrefetch(from: earliest, total: total)
         }
         if let overDeliveredTransfer {
             EngineLog.emit(

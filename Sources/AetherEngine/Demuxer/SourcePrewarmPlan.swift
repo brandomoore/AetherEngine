@@ -30,7 +30,11 @@ enum SourcePrewarmPlan {
     /// on the 7 minute fixture this was measured on, tens of KB on a feature title at one cue per
     /// two seconds), so a source that wants more than this is one whose trailing objects are a
     /// download rather than an index, and the warm declines instead of spending the link on it.
-    static let maxTrailingSpanBytes: Int64 = 1024 * 1024
+    ///
+    /// Subtitle tracks are indexed too, so a feature with dozens of them carries megabytes of Cues
+    /// (2 MB on a measured 27 GB release). The session reads the whole element at open whatever
+    /// its size, so asking early moves that download rather than adding one.
+    static let maxTrailingSpanBytes: Int64 = 4 * 1024 * 1024
 
     /// What a warm should fetch after its head.
     enum Trailing: Equatable {
@@ -51,11 +55,26 @@ enum SourcePrewarmPlan {
         if isMP4Family(head) {
             return needsTrailingObject(head: head) ? .suffix : .none
         }
-        if isMatroska(head), let start = firstTrailingObject(head: head, headEnd: Int64(head.count)) {
-            guard start < total, total - start <= maxTrailingSpanBytes else { return .none }
+        if let start = matroskaTrailingStart(head: head, coveredTo: Int64(head.count), total: total) {
             return .range(start: start)
         }
         return .none
+    }
+
+    /// Where the span worth fetching from the end of a Matroska starts, nil when there is none.
+    ///
+    /// Only the objects inside the span are candidates. Chapters or fonts written in front of the
+    /// media are past the head as well, and taking the earliest object of all of them put the span
+    /// at the start of the file, over the cap, and lost the Cues at the far end with it.
+    ///
+    /// - Parameter coveredTo: how far from byte zero the caller already has, or is fetching.
+    static func matroskaTrailingStart(head: Data, coveredTo: Int64, total: Int64) -> Int64? {
+        guard isMatroska(head),
+              let start = firstTrailingObject(head: head,
+                                              headEnd: max(coveredTo, total - maxTrailingSpanBytes)),
+              start < total
+        else { return nil }
+        return start
     }
 
     /// Walks the top-level box chain inside `head` and reports whether the source's trailing object

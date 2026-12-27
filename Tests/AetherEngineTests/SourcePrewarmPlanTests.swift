@@ -179,6 +179,23 @@ struct SourcePrewarmPlanTests {
         #expect(SourcePrewarmPlan.trailing(head: outside.head, total: total) == SourcePrewarmPlan.Trailing.none)
     }
 
+    /// Fonts and chapters written in front of the media sit past the head too. As the earliest
+    /// object they used to decide the span, which put it over the cap and dropped the Cues.
+    @Test("objects near the front do not hide the Cues at the end")
+    func frontObjectsDoNotHideTrailingCues() {
+        let headBytes = 64 * 1024
+        let total: Int64 = 26_997_296_558
+        let probe = matroskaHead(entries: [], padTo: headBytes)
+        let dataStart = Int64(probe.segmentDataStart)
+        let cues = total - 1_999_346
+        let fixture = matroskaHead(entries: [
+            (0x1941_A469, 80_819 - dataStart), (0x1043_A770, 16_593_876 - dataStart), (cuesID, cues - dataStart),
+        ], padTo: headBytes)
+        #expect(SourcePrewarmPlan.trailing(head: fixture.head, total: total) == .range(start: cues))
+        #expect(SourcePrewarmPlan.matroskaTrailingStart(
+            head: fixture.head, coveredTo: 1 << 20, total: total) == cues)
+    }
+
     @Test("a Matroska head without a SeekHead is left alone")
     func matroskaWithoutSeekHeadNeedsNothing() {
         var head = element(0x1A45_DFA3, Data(count: 31))

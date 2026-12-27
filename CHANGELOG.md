@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+- **Don't chase subtitles stored far from the picture.** An MP4 can keep a text track gigabytes away from
+  the frames it belongs to. The main read followed it there and back before the first segment was done,
+  about two seconds on a remote server. Such a track is now collected on the side once playback has
+  started, when it is small enough to fetch in a few requests.
+
+- **Fetch a Matroska seek index early even when other objects come first.** Chapters or fonts near the
+  front of a file hid the index at its end from the early fetch, so the open waited for it separately.
+
 - **Start untagged 10-bit HEVC without opening it twice.** A file that names no colour description and
   has no Dolby Vision record is checked for a hidden Profile 5. That check opened the source again, about
   a second on a remote server at every start. It now looks at the packets the first open already read.

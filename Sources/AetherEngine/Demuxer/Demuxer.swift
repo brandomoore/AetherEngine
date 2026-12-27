@@ -3768,6 +3768,28 @@ public final class Demuxer: @unchecked Sendable {
         return result
     }
 
+    /// The lines of every `mov_text` track the file stores far from its picture, by stream index
+    /// (`DisplacedSubtitleTracks`). Empty for any other container, and for a fragmented file whose
+    /// index is read as it plays and is never complete.
+    func displacedSubtitleSamples(
+        minimumDistance: Int64 = DisplacedSubtitleTracks.minimumDistanceBytes
+    ) -> [Int32: [DisplacedSubtitleTracks.Sample]] {
+        let videoIndex = videoStreamIndex
+        guard isFragmentedMP4Container, fragmentRandomAccess == nil else { return [:] }
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        guard let ctx = formatContext, videoIndex >= 0, videoIndex < Int32(ctx.pointee.nb_streams),
+              let video = ctx.pointee.streams[Int(videoIndex)] else { return [:] }
+        var result: [Int32: [DisplacedSubtitleTracks.Sample]] = [:]
+        for index in 0..<Int32(ctx.pointee.nb_streams) {
+            guard let stream = ctx.pointee.streams[Int(index)],
+                  stream.pointee.codecpar.pointee.codec_id == AV_CODEC_ID_MOV_TEXT else { continue }
+            result[index] = DisplacedSubtitleTracks.displacedSamples(
+                of: stream, index: index, video: video, minimumDistance: minimumDistance)
+        }
+        return result
+    }
+
     /// Ticks (stream time base) by which a delivered keyframe may precede its `indexedKeyframeEntries`
     /// timestamp: a #409 repair that synthesizes the decode ladder moves a late-written IDR back onto
     /// its sequence. 0 when packets sit exactly on the index.

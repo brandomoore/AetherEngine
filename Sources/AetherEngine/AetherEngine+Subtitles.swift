@@ -426,6 +426,15 @@ extension AetherEngine {
         subtitleDrainTickRequested = false
     }
 
+    /// Lines of `streams` arrived behind the drain, which only moves forward. A nil cursor makes the
+    /// next tick the same reset a fresh selection gets, without reading as a jump.
+    func redecodeSubtitles(for streams: Set<Int32>) {
+        for (channel, streamIndex) in subtitleDrainTargets
+        where streams.contains(streamIndex) && sidecarBitmapSources[channel] == nil {
+            subtitleDrainCursors[channel] = nil
+        }
+    }
+
     /// AE#628: the MainActor half before the decode. Plans every channel, states the ticks that
     /// decode nothing (idle, no decoder), and hands back what the decode needs.
     func prepareSubtitleDrainTick() -> SubtitleDrainTickWork? {

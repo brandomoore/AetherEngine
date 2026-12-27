@@ -97,10 +97,8 @@ enum SourcePrewarmFetcher {
                     let resolvedTarget = respondedURL ?? url
                     guard !OriginRequestBudget.shared.requiresSerialRequests(resolvedTarget),
                           !OriginRequestBudget.shared.isPaced(resolvedTarget),
-                          SourcePrewarmPlan.isMatroska(prefix),
-                          let start = SourcePrewarmPlan.firstTrailingObject(head: prefix, headEnd: Int64(budget)),
-                          start < total,
-                          total - start <= SourcePrewarmPlan.maxTrailingSpanBytes else { return }
+                          let start = SourcePrewarmPlan.matroskaTrailingStart(
+                              head: prefix, coveredTo: Int64(budget), total: total) else { return }
                     let length = Int(clamping: total - start)
                     guard length > 0 else { return }
                     let tailHeaders = RedirectHeaderPolicy.headersToReplay(

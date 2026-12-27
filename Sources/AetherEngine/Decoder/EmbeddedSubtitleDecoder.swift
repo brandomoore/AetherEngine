@@ -82,7 +82,8 @@ final class EmbeddedSubtitleDecoder {
                   textLanguage: SubtitleTextCharset.declaredLanguage(of: stream),
                   streamIndex: stream.pointee.index)
         // Some demuxers default to AVDISCARD_DEFAULT and swallow packets; force NONE so everything reaches av_read_frame.
-        stream.pointee.discard = AVDISCARD_NONE
+        // A stream its reader has dropped stays dropped: opening a decoder is no reason to start reading it.
+        if stream.pointee.discard != AVDISCARD_ALL { stream.pointee.discard = AVDISCARD_NONE }
     }
 
     /// Open the subtitle decoder for a stream's parameters alone. #921: a bitmap sidecar keeps a

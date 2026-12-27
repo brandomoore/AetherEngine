@@ -495,6 +495,23 @@ public final class HLSVideoEngine: @unchecked Sendable {
         Set((demuxer?.subtitleTrackInfos() ?? []).map { Int32($0.id) })
     }
 
+    /// Text tracks the pump leaves alone because their bytes sit far from the picture, and the lines
+    /// collected for them so far (`HLSVideoEngine+DisplacedSubtitles`).
+    let displacedSubtitles = DisplacedSubtitleState()
+    /// Called off the main thread once lines of a displaced track reached the packet store.
+    var onDisplacedSubtitlesCollected: (@Sendable (Set<Int32>) -> Void)?
+
+    /// The attached cue stores fed from `streams`. Read under the tap lock, never restartLock: a
+    /// producer build may hold that.
+    func nativeStores(of streams: Set<Int32>) -> [(stream: Int32, store: NativeSubtitleCueStore)] {
+        subtitleTapLock.lock(); defer { subtitleTapLock.unlock() }
+        return zip(nativeSubtitleSourceStreamIndicesForSession, nativeSubtitleCueStoresForSession)
+            .compactMap { index, store in
+                guard let index, streams.contains(index) else { return nil }
+                return (index, store)
+            }
+    }
+
     /// #112 rework: build an overlay decoder for any embedded subtitle stream (text or
     /// bitmap), seeded exactly like the tap routes. The drainer owns the returned decoder.
     func makeOverlayDecoder(streamIndex: Int32) -> EmbeddedSubtitleDecoder? {
@@ -625,6 +642,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
     private func rebuildSubtitleTapRoutes() {
         rebuildSubtitleTapRoutesLocked()
         fillNativeStoresWithHeaderEvents()
+        refillNativeStoresWithDisplacedLines()
     }
 
     private func rebuildSubtitleTapRoutesLocked() {
@@ -675,7 +693,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
     private func armSubtitleTap(on prod: HLSSegmentProducer?) {
         guard let prod else { return }
         subtitleTapLock.lock()
-        let indices = Set(subtitleTapRoutes.keys)
+        let indices = Set(subtitleTapRoutes.keys).subtracting(displacedSubtitles.streams)
         subtitleTapLock.unlock()
         prod.subtitleTapStreamIndices = indices
         if indices.isEmpty {
@@ -2783,6 +2801,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
         adoptParkedSegmentsIfPlanMatches(plan: plan, cache: segmentCache)
         // AE#1127: after the adoption, which replaces the store's contents wholesale.
         subtitlePacketStore.seedHeaderEvents(from: dem.subtitleTrackInfos())
+        planDisplacedSubtitles(from: dem)
 
         // Fallback duration from avg_frame_rate for MKVs that drop TrackEntry DefaultDuration
         // (HandBrake/web-rip pipelines). Without it, trun.last.duration=0 and AVPlayer parks on
@@ -3121,6 +3140,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
             // nothing while the answer is outstanding.
             segmentServedHandler = { [weak self] idx, delivered, audioLeadIn in
                 self?.recordSegmentDelivery(index: idx, delivered: delivered, audioLeadIn: audioLeadIn)
+                if delivered { self?.collectDisplacedSubtitles() }
             }
         }
         let prov = VideoSegmentProvider(
@@ -4384,6 +4404,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
 
     public func stop(reason: SessionCacheCleanupReason) {
         preparedServe = nil
+        displacedSubtitles.stop()
         cancelResidentRangesPublish()
         // Sodalite#32: drop the tap routes first so a pump still draining its last packets no-ops
         // instead of decoding into stores being torn down.
@@ -4744,8 +4765,10 @@ public final class HLSVideoEngine: @unchecked Sendable {
             planBoundaryAxis: planBoundaryAxis,
             keyframeReachTicks: Array(planKeyframeReachTicks.dropFirst(min(baseIndex, planKeyframeReachTicks.count))),
             closedCaptionStreamIndex: closedCaptionStreamIndexForSession,
-            subtitleTapStreamIndices: Set(nativeSubtitleSourceStreamIndicesForSession.compactMap { $0 }),
-            subtitlePacketStreamIndices: allEmbeddedSubtitleStreamIndices,   // #112 rework
+            subtitleTapStreamIndices: Set(nativeSubtitleSourceStreamIndicesForSession.compactMap { $0 })
+                .subtracting(displacedSubtitles.streams),
+            subtitlePacketStreamIndices: allEmbeddedSubtitleStreamIndices   // #112 rework
+                .subtracting(displacedSubtitles.streams),
             desiredFirstVideoTfdtPts: desiredVideoTfdt,
             desiredFirstAudioTfdtPts: desiredAudioTfdt,
             segmentBoundaries: segmentBoundaries,

@@ -1219,6 +1219,12 @@ extension AetherEngine {
                 self?.acceptSessionCacheStatus(status, token: cacheStatusToken)
             }
         }
+        session.onDisplacedSubtitlesCollected = { [weak self, weak session] streams in
+            Task { @MainActor [weak self, weak session] in
+                guard let self, let session, self.nativeVideoSession === session else { return }
+                self.redecodeSubtitles(for: streams)
+            }
+        }
 
         // AE#792: the session's live header store, shared with the playback demuxer it was handed, so
         // `updateRequestHeaders(_:)` reaches that reader and every reopen the producer makes. Set before start().
