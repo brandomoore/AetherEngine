@@ -20,7 +20,7 @@ struct DolbyVisionRecordAuditTests {
 
     /// First `unspec62` NAL of Dolby's "Patterns of Nature" Profile 5 asset (189 B).
     /// `dovi_tool info`: `dovi_profile: 5`, `vdr_rpu_profile=0`, `disable_residual_flag=true`.
-    private static let genuineProfile5RPU =
+    static let genuineProfile5RPU =
         "7c01190809004061b6506f003ff801ffc00fffd000000800000680000040000034000003" +
         "0200000301a2000031f06912000fc5b04432000010bea570000003000080000003008000" +
         "00042b9fea3fea3fea342b9fea3fea3fea342b9ffff000000300000300000300064207dc" +
@@ -30,13 +30,13 @@ struct DolbyVisionRecordAuditTests {
 
     /// First `unspec62` NAL of a real Profile 8.1 remux (139 B).
     /// `dovi_tool info`: `dovi_profile: 8`, `vdr_rpu_profile=1`.
-    private static let realProfile81RPU =
+    static let realProfile81RPU =
         "7c0119080908406136506f003ff801ffc00fffd000000800000680000040000034000003" +
         "0200000301a2566000035ea2566f9fceb1c256644ca00000100000030080000003008000" +
         "000301c36224301860a5e308e0514000001a63e5affff000000300000300000300060200" +
         "f80e1530100a0000030000030000030024180fa000040fa00640a3c503f380"
 
-    private static func bytes(_ hex: String) -> [UInt8] {
+    static func bytes(_ hex: String) -> [UInt8] {
         stride(from: 0, to: hex.count, by: 2).map { i in
             let s = hex.index(hex.startIndex, offsetBy: i)
             let e = hex.index(s, offsetBy: 2)

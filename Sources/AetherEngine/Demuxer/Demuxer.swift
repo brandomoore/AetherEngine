@@ -608,9 +608,9 @@ public final class Demuxer: @unchecked Sendable {
     }
     private var trackSnapshot = TrackSnapshot()
 
-    /// The URL and headers this demuxer was opened from, kept for the recordless Dolby Vision audit's
-    /// second open. nil for a custom reader (no second open to give) and for a live source.
-    private var auditSource: (url: URL, headers: [String: String])?
+    /// Whether this source takes the recordless Dolby Vision audit. Off for a custom reader, a disc,
+    /// a DASH presentation and a live source.
+    private var recordlessAuditEligible = false
 
     /// #409: rewrites the timestamps of an MP4 whose writer dropped the composition-offset table.
     /// Lives here rather than in a playback host so that every consumer of this demuxer (the fMP4
@@ -1029,7 +1029,7 @@ public final class Demuxer: @unchecked Sendable {
         if isCloseRequested { throw DemuxerError.openFailed(code: -1) }
         self.openProfile = profile
         beginOpenTiming()
-        self.auditSource = isLive ? nil : (url, extraHeaders)
+        self.recordlessAuditEligible = !isLive
         let isHTTP = ["http", "https"].contains(url.scheme?.lowercased() ?? "")
 
         if isHTTP {
@@ -1045,7 +1045,7 @@ public final class Demuxer: @unchecked Sendable {
                let discInfo = try DiscReader.wrap(fileReader, selectTitleID: selectTitleID, selectPlaylist: selectPlaylist,
                                                   cacheKey: url.absoluteString) {
                 adoptDiscInfo(discInfo)
-                auditSource = nil
+                recordlessAuditEligible = false
                 let bridge = CustomIOReaderBridge(reader: discInfo.reader)
                 let inputFormat = av_find_input_format(discInfo.formatHint)
                 try openWithProvider(bridge, inputFormat: inputFormat, isLive: isLive)
@@ -1082,6 +1082,7 @@ public final class Demuxer: @unchecked Sendable {
             try probeStreams(openedCtx)
             try refuseEncryptedSamplesWithoutKey(openedCtx)
             try refuseKeysThatDoNotDecrypt(openedCtx)
+            auditRecordlessDolbyVision(openedCtx)
         } catch {
             var closingCtx: UnsafeMutablePointer<AVFormatContext>? = openedCtx
             avformat_close_input(&closingCtx)
@@ -1109,7 +1110,7 @@ public final class Demuxer: @unchecked Sendable {
         if isCloseRequested { throw DemuxerError.openFailed(code: -1) }
         self.openProfile = profile
         beginOpenTiming()
-        self.auditSource = nil
+        self.recordlessAuditEligible = false
         // A controlled probe hands the folder in behind its counting wrapper, which hides the conformance.
         let counted = reader as? ProbeIOReader
         let scan = counted.flatMap { probe in probe.discDirectory.map { probe.countingScan(of: $0) } }
@@ -1268,7 +1269,7 @@ public final class Demuxer: @unchecked Sendable {
             }
             if let discInfo {
                 adoptDiscInfo(discInfo)
-                auditSource = nil
+                recordlessAuditEligible = false
                 let bridge = CustomIOReaderBridge(reader: discInfo.reader)
                 let inputFormat = av_find_input_format(discInfo.formatHint)
                 do {
@@ -1353,8 +1354,7 @@ public final class Demuxer: @unchecked Sendable {
             releaseOwnedSourceReader()
             throw DemuxerError.openFailed(code: -1)
         }
-        // The Dolby Vision record audit re-reads the source URL as a media file, which an MPD is not.
-        auditSource = nil
+        recordlessAuditEligible = false
         let bridge = CustomIOReaderBridge(reader: reader)
         do {
             try openWithProvider(bridge, inputFormat: av_find_input_format("mp4"), isLive: false)
@@ -1530,6 +1530,7 @@ public final class Demuxer: @unchecked Sendable {
             try probeStreams(ctxPtr!)
             try refuseEncryptedSamplesWithoutKey(ctxPtr!)
             try refuseKeysThatDoNotDecrypt(ctxPtr!)
+            auditRecordlessDolbyVision(ctxPtr!)
         } catch {
             var closingCtx = formatContext
             if closingCtx != nil {
@@ -1750,14 +1751,18 @@ public final class Demuxer: @unchecked Sendable {
             clipBase0Sec = Double(ctx.pointee.start_time) / Double(AV_TIME_BASE)
         }
         armGeneratedPTSSuppression(ctx)
-        if openProfile.auditsRecordlessDolbyVision, let source = auditSource {
-            let idx = av_find_best_stream(ctx, AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0)
-            if idx >= 0, let codecpar = ctx.pointee.streams[Int(idx)]?.pointee.codecpar {
-                DolbyVisionRecordAudit.addRecordIfProfile5(
-                    codecpar: codecpar, url: source.url, extraHeaders: source.headers,
-                    decryption: openProfile.decryption)
-            }
-        }
+    }
+
+    /// AE#567: give an untagged 10-bit HEVC the Profile 5 record its first RPU proves. Before the track
+    /// snapshot is built, so the tracks describe the same stream. After the encryption checks, whose
+    /// verdict on an unreadable first sample must not be taken by this read. Peeks, so playback still
+    /// gets every packet, and the packets are the ones stream analysis has just buffered.
+    private func auditRecordlessDolbyVision(_ ctx: UnsafeMutablePointer<AVFormatContext>) {
+        guard recordlessAuditEligible, openProfile.auditsRecordlessDolbyVision,
+              !openProfile.skipStreamInfo else { return }
+        let index = av_find_best_stream(ctx, AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0)
+        guard index >= 0, let codecpar = ctx.pointee.streams[Int(index)]?.pointee.codecpar else { return }
+        DolbyVisionRecordAudit.addRecordIfProfile5(codecpar: codecpar, demuxer: self, streamIndex: index)
     }
 
     /// What the stream analysis of the current open did, for the `open timings` line and for the still
@@ -3941,6 +3946,28 @@ public final class Demuxer: @unchecked Sendable {
             let entry = av_index_search_timestamp(stream, target, AVSEEK_FLAG_BACKWARD)
             return entry >= 0 ? avformat_index_get_entry(stream, entry)?.pointee.pos : nil
         }
+    }
+
+    /// The lines of every `mov_text` track the file stores far from its picture, by stream index
+    /// (`DisplacedSubtitleTracks`). Empty for any other container, and for a fragmented file whose
+    /// index is read as it plays and is never complete.
+    func displacedSubtitleSamples(
+        minimumDistance: Int64 = DisplacedSubtitleTracks.minimumDistanceBytes
+    ) -> [Int32: [DisplacedSubtitleTracks.Sample]] {
+        let videoIndex = videoStreamIndex
+        guard isFragmentedMP4Container, fragmentRandomAccess == nil else { return [:] }
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        guard let ctx = formatContext, videoIndex >= 0, videoIndex < Int32(ctx.pointee.nb_streams),
+              let video = ctx.pointee.streams[Int(videoIndex)] else { return [:] }
+        var result: [Int32: [DisplacedSubtitleTracks.Sample]] = [:]
+        for index in 0..<Int32(ctx.pointee.nb_streams) {
+            guard let stream = ctx.pointee.streams[Int(index)],
+                  stream.pointee.codecpar.pointee.codec_id == AV_CODEC_ID_MOV_TEXT else { continue }
+            result[index] = DisplacedSubtitleTracks.displacedSamples(
+                of: stream, index: index, video: video, minimumDistance: minimumDistance)
+        }
+        return result
     }
 
     /// Ticks (stream time base) by which a delivered keyframe may precede its `indexedKeyframeEntries`

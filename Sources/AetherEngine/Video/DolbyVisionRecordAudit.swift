@@ -244,14 +244,13 @@ public enum DolbyVisionRecordAudit {
         return true
     }
 
-    /// Run the recordless audit on a freshly probed video stream: when it is a candidate, read the first
-    /// RPU from a second open of `url` and add the Profile 5 record if it says so. Called by the demuxer
-    /// at the end of its own probe, so the load, the HLS producer's own open and every rebuild see the
-    /// same stream and none of them needs the verdict carried to it. A failed read is no evidence.
+    /// Run the recordless audit on a freshly probed video stream: when it is a candidate, look at the
+    /// first RPU and add the Profile 5 record if it says so. Called by the demuxer at the end of its own
+    /// probe, so the load, the HLS producer's own open and every rebuild see the same stream and none of
+    /// them needs the verdict carried to it. A failed read is no evidence.
     @discardableResult
     static func addRecordIfProfile5(
-        codecpar: UnsafeMutablePointer<AVCodecParameters>, url: URL, extraHeaders: [String: String],
-        decryption: ClearKeyDecryption? = nil
+        codecpar: UnsafeMutablePointer<AVCodecParameters>, demuxer: Demuxer, streamIndex: Int32
     ) -> Bool {
         let hasRecord = (0..<Int(codecpar.pointee.nb_coded_side_data)).contains {
             codecpar.pointee.coded_side_data?[$0].type == AV_PKT_DATA_DOVI_CONF
@@ -261,8 +260,10 @@ public enum DolbyVisionRecordAudit {
             pixelFormat: codecpar.pointee.format,
             colorTransfer: codecpar.pointee.color_trc, colorMatrix: codecpar.pointee.color_space,
             colorPrimaries: codecpar.pointee.color_primaries) else { return false }
-        let rpu = rpuProfileOfSource(
-            url: url, extraHeaders: extraHeaders, decryption: decryption, packetBudget: recordlessPacketBudget)
+        let framing = A53SEIParser.nalFraming(
+            codec: .hevc, extradata: codecpar.pointee.extradata, size: Int(codecpar.pointee.extradata_size))
+        let rpu = peekRPUProfile(
+            demuxer: demuxer, streamIndex: streamIndex, framing: framing, packetBudget: recordlessPacketBudget)
         guard rpuProvesProfile5(rpu), synthesizeProfile5Record(codecpar) else {
             EngineLog.emit(
                 "[AetherEngine] AE#recordless: untagged 10-bit HEVC with no DV record, RPU "
@@ -283,11 +284,32 @@ public enum DolbyVisionRecordAudit {
     /// The same for the recordless gate, where the slack is paid by the wrong sources. #532 reads packets
     /// only for a record its own VUI already contradicts, which is a source that is broken either way;
     /// the recordless gate is met by every untagged 10-bit HEVC, and an SDR encode with no colour
-    /// description is a common shape that walks the whole budget to learn nothing. Measured against an
-    /// origin at 150 ms latency and 1 MB/s on a 30 MB untagged 10-bit SDR Matroska: `probe` costs 0.50 s
-    /// without the audit, 2.75 s at a budget of 16 and about 1.2 s at 2. A Profile 5 answers in the first
-    /// video packet, so four is slack and not budget.
+    /// description is a common shape that walks the whole budget to learn nothing. A Profile 5 answers in
+    /// the first video packet, so four is slack and not budget.
     private static let recordlessPacketBudget = 4
+
+    /// The first RPU's profile, read off the head of a demuxer that goes on to play the source.
+    ///
+    /// The peek queue keeps every packet looked at, so nothing is taken from playback, and stream
+    /// analysis has normally buffered these packets already. Opening the source again for them cost
+    /// remote sources about a second on every start. No input ceiling: one that trips inside a read
+    /// leaves the parser unusable, and the bytes are the ones playback would read next anyway.
+    private static func peekRPUProfile(
+        demuxer: Demuxer, streamIndex: Int32, framing: VideoNALFraming, packetBudget: Int
+    ) -> Int? {
+        var videoPackets = 0
+        var bytes = 0
+        var profile: Int?
+        try? demuxer.peekPackets(maxPackets: packetBudget * foreignPacketFuseMultiplier) { packet in
+            bytes += Int(max(packet.pointee.size, 0))
+            if packet.pointee.stream_index == streamIndex {
+                videoPackets += 1
+                profile = rpuProfile(packet, framing: framing)
+            }
+            return profile != nil || videoPackets >= packetBudget || bytes >= walkByteBudget
+        }
+        return profile
+    }
 
     /// Open the source a second time and read what its first RPU says. nil when the source cannot be
     /// opened, carries no video, or holds no parseable RPU in its first frames, which all mean the same

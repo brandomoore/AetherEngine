@@ -93,6 +93,19 @@ final class Issue104SubtitleDiscardTests: XCTestCase {
                              "subtitle packets must reach the pump for the packet sink")
     }
 
+    /// A native subtitle rendition opens a decoder per track after the producer chose its streams. Doing so
+    /// put a dropped track back in the main read, which followed it wherever the file stores it.
+    func test_openingADecoderLeavesADroppedStreamDropped() throws {
+        let dem = try makeDemuxer()
+        defer { dem.close() }
+        let subtitleIndex = Int32(try XCTUnwrap(dem.subtitleTrackInfos().first).id)
+        dem.seek(to: 0)
+        dem.discardAllStreamsExcept([dem.videoStreamIndex])
+        let stream = try XCTUnwrap(dem.stream(at: subtitleIndex))
+        XCTAssertNotNil(EmbeddedSubtitleDecoder(stream: stream, sourceVideoWidth: 128, sourceVideoHeight: 96))
+        XCTAssertFalse(drainStreamIndices(dem).contains(subtitleIndex))
+    }
+
     /// Shared with Issue230PrefetchReadPositionParkTests: same topology (dense video, sparse
     /// subtitles) is what that defect needs.
     static let fixtureBase64 = """

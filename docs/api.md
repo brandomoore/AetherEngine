@@ -988,7 +988,7 @@ Cancelling the awaiting Swift task alone does not stop a synchronous probe; wire
 - A controlled HTTP probe waits for an origin request slot until its own deadline, then gives up with `sourceBusy`. The deadline watchdog cannot interrupt a slot wait, so the deadline bounds it directly.
 - Normal playback's redirect, cookie, authentication and response policies are unchanged.
 
-**One detail a controlled probe cannot reach.** The recordless Dolby Vision audit (AE#567) opens the source a SECOND time by URL to read its first RPU. This probe's budget and cancellation do not cover that traffic, so a controlled probe skips the audit. As a result, an untagged 10-bit HEVC source whose container has no Dolby Vision record comes back without one from `probe(url:limits:)`, while `probe(url:)` synthesizes it. Probe that kind of source without limits, or treat the absence as unconfirmed.
+**One detail a controlled probe cannot reach.** The recordless Dolby Vision audit (AE#567) runs only for a source opened by URL. A controlled probe always opens through a reader, so it skips the audit. As a result, an untagged 10-bit HEVC source whose container has no Dolby Vision record comes back without one from `probe(url:limits:)`, while `probe(url:)` synthesizes it. Probe that kind of source without limits, or treat the absence as unconfirmed.
 
 ### Preparing compressed packets at a presentation position
 
