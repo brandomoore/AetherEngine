@@ -156,7 +156,7 @@ final class RemuxGainSamples: StreamingGainSamples, @unchecked Sendable {
                         }
                         let audio = opened.reader.stream(at: opened.reader.audioStreamIndex)
                         let lead = audio.map {
-                            MP4SegmentMuxer.audioLeadInSeconds(
+                            MP4SegmentMuxer.heldStartOffsetSeconds(
                                 videoStartPts: video.pointee.start_time, videoTimeBase: video.pointee.time_base,
                                 audioStartPts: $0.pointee.start_time, audioTimeBase: $0.pointee.time_base)
                         } ?? 0
