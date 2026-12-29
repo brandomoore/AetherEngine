@@ -3977,10 +3977,8 @@ final class SoftwarePlaybackHost {
         let audioOutput: AudioOutput?
         let videoLayerDetachTask: Task<Void, Never>?
 
-        func finishInBackground() {
-            if let demuxer {
-                BlockingWork.detached { demuxer.close() }
-            }
+        /// The demuxer is the caller's to close.
+        func stopAudioInBackground() {
             if let audioOutput {
                 let detach = videoLayerDetachTask
                 BlockingWork.detached {

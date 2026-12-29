@@ -1319,6 +1319,7 @@ public final class Demuxer: @unchecked Sendable {
         )
         reader.onNetworkPhaseChanged = onNetworkPhaseChanged
         reader.playIntentProvider = playIntentProvider
+        reader.openRequests = openRequests
         do {
             try openWithProvider(reader, isLive: isLive)
         } catch AVIOReaderError.dashManifest {
@@ -5398,6 +5399,10 @@ public final class Demuxer: @unchecked Sendable {
     func close() {
         interrupt.requestClose()
         avioProvider?.markClosed()  // unblocks av_read_frame (tvOS suspends threads in background)
+        // A second caller returns once the first one is done, so `whenClosed` never fires over a close
+        // that is still running. Taken after the unblock above, which must reach a parked read either way.
+        closeLock.lock()
+        defer { closeLock.unlock() }
         accessLock.lock()
         packingSample = nil
         interrupt.disarmInputCeiling()
@@ -5432,6 +5437,35 @@ public final class Demuxer: @unchecked Sendable {
         if hadFormatContext || providerToClose != nil {
             onResourceTeardownForTesting?(Thread.isMainThread)
         }
+        // Runs without this demuxer, which may be gone by the time the last request ends.
+        openRequests.whenAllEnded { [closeWaiters] in
+            let actions = closeWaiters.withLock { state in
+                state.finished = true
+                defer { state.actions = [] }
+                return state.actions
+            }
+            for action in actions { action() }
+        }
+    }
+
+    /// The requests of every HTTP reader this demuxer opened, abandoned ones included.
+    let openRequests = OpenRequests()
+
+    private let closeLock = NSLock()
+    private let closeWaiters = OSAllocatedUnfairLock<(finished: Bool, actions: [@Sendable () -> Void])>(
+        initialState: (finished: false, actions: []))
+
+    /// True once `close()` returned the source and its network requests have ended.
+    var hasClosed: Bool { closeWaiters.withLock { $0.finished } }
+
+    /// Runs `action` once `close()` has returned the source and its network requests have ended, on whichever
+    /// thread came last, or right away when that already happened.
+    func whenClosed(_ action: @escaping @Sendable () -> Void) {
+        let alreadyClosed = closeWaiters.withLock { state in
+            if !state.finished { state.actions.append(action) }
+            return state.finished
+        }
+        if alreadyClosed { action() }
     }
 
     deinit {

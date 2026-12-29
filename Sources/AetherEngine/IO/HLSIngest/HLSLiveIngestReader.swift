@@ -105,6 +105,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
     static let maximumPlaylistBytes = 8 * 1024 * 1024
     private let transport: TuneTransport
     var session: URLSession { transport.session }
+    var openRequests: OpenRequests { transport.openRequests }
     private var ingestTask: Task<Void, Never>?
     private let startLock = NSLock()
     private var started = false
@@ -614,6 +615,8 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
         let session: URLSession
         let cookieStorage: HTTPCookieStorage?
         private let sessionDelegate = EngineTLS.SessionTrustDelegate(mergesIsolatedCookieJar: true)
+        /// The session as one request, from its first fetch until it is invalidated and every task has ended.
+        let openRequests = OpenRequests()
         let keyLock = NSLock()
         private var invalidated = false
         private var activeFetches = 0
@@ -642,6 +645,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
             try keyLock.withLock {
                 if invalidated { throw CancellationError() }
                 activeFetches += 1
+                if sessionDelegate.openRequest == nil { sessionDelegate.openRequest = openRequests.begin() }
             }
         }
 

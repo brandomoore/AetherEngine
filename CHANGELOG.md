@@ -18,6 +18,18 @@
   each packet's decode time, so captions on channels with B-frames came out in decode order with their
   letters scrambled. The buffer now keeps the decode time.
 
+- **A live source is closed before the next one opens.** A channel change closed the old source in the background and
+  opened the next one at once, so a tuner or an IPTV plan with one connection could refuse it. A load now waits, off the
+  main actor and for at most 5 s, until every request of the old source has ended. That covers a zap, a rebuild,
+  `stop()` then `load()`, a source that was still opening, and a retry after a load that failed. A host that makes a
+  request of its own between the two can wait the same way with the new `waitForSourceClose()`. The close itself stays
+  in the background, also on `stop()`, except when the same custom `IOReader` is opened again (a rebuild, or a load of
+  the reader already playing): that closes on the main actor. **A custom `IOReader` of a software or audio-only session
+  now gets its `close()` on a background thread when it is replaced or stopped**, after the demuxer that reads from it.
+  One that is still opening gets it on the main actor.
+  See [architecture.md › Closing the old source before the next
+  open](docs/architecture.md#closing-the-old-source-before-the-next-open).
+
 - **Keep playback controls responsive when the audio renderer is slow.** The software player
   now checks for renderer failure and collects audio diagnostics off the main thread.
 
