@@ -2470,6 +2470,7 @@ extension AetherEngine {
         return BitstreamPassthroughPolicy(codecs: loadedOptions.audioBitstreamPassthroughCodecs,
                                           dtsHDOverHighBitRate: BitstreamPassthroughPolicy.dtsHDOverHighBitRateRequested(by: loadedOptions),
                                           decodesDTSX: loadedOptions.audioBitstreamDecodesDTSX,
+                                          ignoresDialnorm: loadedOptions.audioBitstreamIgnoresDialnorm,
                                           namesMediaClock: namesMediaClock,
                                           allowsEightChannels: namesMediaClock,
                                           checkedTransports: bitstreamCheckedTransports)

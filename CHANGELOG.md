@@ -14,6 +14,10 @@
   has no Dolby Vision record is checked for a hidden Profile 5. That check opened the source again, about
   a second on a remote server at every start. It now looks at the packets the first open already read.
 
+- Backport optional AC-3/E-AC-3 HDMI dialogue normalization override (off by
+  default), paused seek position retention and overlapping bitstream pause fixes.
+- Bridge short E-AC-3 syncframes on native playback before AVPlayer rejects them.
+
 - **Let iPad apps launch on Macs without `MPNowPlayingSession`.** The native audio
   and video hosts now use the shared centers when the system lacks that class.
 
