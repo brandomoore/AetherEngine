@@ -82,6 +82,7 @@ enum AudioRouteDescription {
         private let observesRouteChanges: Bool
         private let lock = NSLock()
         private var ports: [String]?
+        private var channels: Int?
         private var latency: Double?
         /// Bumped by `storeOutputLatency`: a read queued before it must not land over the value it stored.
         private var latencyEpoch: UInt64 = 0
@@ -98,6 +99,9 @@ enum AudioRouteDescription {
         /// The output port types as last read, nil before the first read landed.
         var outputPortTypes: [String]? { lock.withLock { ports } }
 
+        /// The count from the last explicit passthrough check, not the detour's route notifications.
+        var outputChannels: Int? { lock.withLock { channels } }
+
         /// The output latency in seconds as last read or stored, nil before either.
         var outputLatency: Double? { lock.withLock { latency } }
 
@@ -112,6 +116,10 @@ enum AudioRouteDescription {
 
         /// Reads the route on `decisionQueue`, posts `didRefresh`, then calls `then` on the main queue.
         func refresh(then: (@MainActor @Sendable () -> Void)? = nil) {
+            refresh(readChannels: nil, then: then)
+        }
+
+        private func refresh(readChannels: (@Sendable () -> Int)?, then: (@MainActor @Sendable () -> Void)?) {
             let install = observesRouteChanges && lock.withLock {
                 defer { observing = true }
                 return !observing
@@ -129,8 +137,10 @@ enum AudioRouteDescription {
             decisionQueue.async { [self] in
                 let ports = readPorts()
                 let latency = readLatency()
+                let channels = readChannels?()
                 lock.withLock {
                     self.ports = ports
+                    if let channels { self.channels = channels }
                     if latencyEpoch == epoch, let latency { self.latency = latency }
                 }
                 // `main.async`, not a Task: landings keep the order of their reads.
@@ -143,9 +153,9 @@ enum AudioRouteDescription {
 
         /// `refresh`, returning once this read has landed: for a decision that must not meet the route as
         /// it was before a change.
-        func refreshed() async {
+        func refreshed(readChannels: (@Sendable () -> Int)? = nil) async {
             await withCheckedContinuation { continuation in
-                refresh { continuation.resume() }
+                refresh(readChannels: readChannels) { continuation.resume() }
             }
         }
 

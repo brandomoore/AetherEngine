@@ -277,4 +277,57 @@ struct SharedOutputCoordinatorTests {
         #expect(await probe.calls == 1)
     }
 
+    @Test("An HDMI prepare queued before stop cannot touch the replacement session", .timeLimit(.minutes(3)))
+    func stoppedHDMIPreparation() async throws {
+        let engine = try AetherEngine()
+        engine.volume = 0
+        let gate = ConfigurationProbe()
+        let transport = BitstreamTransport(sampleRate: 192_000, channels: 2)
+        let blocker = engine.enqueueAudioSessionTransition { await gate.run(hold: true) }
+        try await waitFor { await gate.waiting }
+        let old = Task {
+            await engine.prepareBitstreamTransport(transport) { _, _, _, _ in
+                Issue.record("The stopped load reached the session")
+                return true
+            }
+        }
+        try await waitFor { engine.bitstreamPrepareInFlight }
+        engine.stop()
+        #expect(!engine.bitstreamPrepareInFlight)
+        await gate.release()
+        await blocker.value
+        #expect(await !old.value)
+        let ready = await engine.prepareBitstreamTransport(transport) { _, _, _, current in
+            #expect(pthread_main_np() == 0)
+            return await current()
+        }
+        #expect(ready)
+    }
+
+    @Test("A cancelled HDMI prepare finishes before hand-back and cannot publish success", .timeLimit(.minutes(3)))
+    func cancelledHDMIPreparation() async throws {
+        let engine = try AetherEngine()
+        engine.volume = 0
+        let gate = ConfigurationProbe()
+        let finished = ConfigurationProbe()
+        let preparation = Task {
+            await engine.prepareBitstreamTransport(.init(sampleRate: 48_000, channels: 2)) { _, _, _, current in
+                #expect(pthread_main_np() == 0)
+                await gate.run(hold: true)
+                #expect(await !current())
+                await finished.run()
+                return true
+            }
+        }
+        try await waitFor { await gate.waiting }
+        preparation.cancel()
+        let release = engine.enqueueAudioSessionTransition {
+            #expect(await finished.calls == 1)
+        }
+        await gate.release()
+        await release.value
+        #expect(await !preparation.value)
+        #expect(!engine.bitstreamPrepareInFlight)
+    }
+
 }

@@ -183,13 +183,15 @@ extension AetherEngine {
                     let backgroundSafe = true
                     #endif
                     let deferredPlay = self.noteAudioInterruptionEnded()
+                    let loadBefore = self.loadGeneration
                     // After the resume below, which reactivates the session the rebuild then runs in.
-                    defer { self.settleBitstreamRetryAfterInterruption() }
+                    defer {
+                        if self.loadGeneration == loadBefore { self.settleBitstreamRetryAfterInterruption() }
+                    }
                     let firing = Self.interruptionEndShouldPlay(
                         armed: self.resumeAfterInterruption, shouldResume: shouldResume,
                         deferredPlay: deferredPlay, backgroundSafe: backgroundSafe)
                     let pausesBefore = self.userPauseCount
-                    let loadBefore = self.loadGeneration
                     let resumeArmed = self.resumeAfterInterruption
                     AudioRouteDescription.log(category: .engine, read: {
                         "\(AVAudioSession.sharedInstance().isOtherAudioPlaying)"

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- **Keep the Apple TV controls responsive while HDMI passthrough starts.** Asking the audio server
+  for a channel count or sample rate could freeze the interface for several seconds. The engine
+  now negotiates off the main thread and orders those changes with stop and the next load.
+
 - Backport optional AC-3/E-AC-3 HDMI dialogue normalization override (off by
   default), paused seek position retention and overlapping bitstream pause fixes.
 - Bridge short E-AC-3 syncframes on native playback before AVPlayer rejects them.

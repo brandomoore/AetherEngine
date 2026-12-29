@@ -5541,10 +5541,10 @@ public final class AetherEngine: ObservableObject {
     var bitstreamReanchorInFlight = false
     /// A reconcile asked while a load, a rebuild or the MAT detour ran; it runs when they end.
     var bitstreamReconcileOwed = false
-    /// The MAT detour is playing (`BitstreamOutput.prepare`). Its own route changes are no news.
-    var bitstreamPrepareInFlight = false
-    /// The load that prepare belongs to.
-    var bitstreamPrepareGeneration: UInt64?
+    /// A load and an interruption recovery can both be waiting for the session. Ignore the detour's
+    /// own route changes until the last preparation for this generation finishes.
+    var bitstreamPreparations = 0
+    var bitstreamPrepareInFlight: Bool { bitstreamPreparations > 0 }
     let bitstreamEngineID = UUID()
     /// The bursts were stopped for a speed other than 1, so speed 1 brings them back. Item-scoped, like
     /// `desiredRate`.
@@ -11652,6 +11652,8 @@ public final class AetherEngine: ObservableObject {
         damagedStretches.removeAll()
         // Bump generation to invalidate in-flight load() checkpoints.
         loadGeneration &+= 1
+        bitstreamPreparations = 0
+        bitstreamContinuousAudioCheckRunning = false
         activePictureAnalysis.reset(detach: true, clearTimeline: true)
         pendingFramePacking = nil
         framePackingTitle = UUID()

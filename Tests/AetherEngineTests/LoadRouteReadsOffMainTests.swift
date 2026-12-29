@@ -36,12 +36,16 @@ struct Issue1287LoadRouteReadsTests {
     @Test("a refresh that is awaited returns with the route after the change")
     func refreshedReturnsTheNewRoute() async {
         let ports = Ports(["HDMIOutput"])
+        let reads = ReadProbe()
         let cache = AudioRouteDescription.RouteCache(readPorts: { ports.value }, readLatency: { nil },
                                                      observesRouteChanges: false)
-        await cache.refreshed()
+        await cache.refreshed { reads.record(); return 32 }
+        #expect(reads.onMain == [false])
+        #expect(cache.outputChannels == 32)
         #expect(cache.outputPortTypes == ["HDMIOutput"])
         ports.value = ["BluetoothA2DPOutput"]
-        await cache.refreshed()
+        await cache.refreshed { 2 }
+        #expect(cache.outputChannels == 2)
         #expect(cache.outputPortTypes == ["BluetoothA2DPOutput"])
     }
 

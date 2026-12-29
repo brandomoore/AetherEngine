@@ -58,8 +58,8 @@ extension AetherEngine {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                let generation = self.loadGeneration
                 if self.loadedOptions.sendsAnyBitstream {
-                    let generation = self.loadGeneration
                     await BitstreamOutput.refreshRoute()
                     guard generation == self.loadGeneration else { return }
                     self.noteBitstreamOutput(hdmiOnly: BitstreamOutput.lastKnownHDMIOnly)
@@ -70,6 +70,7 @@ extension AetherEngine {
                 if self.sessionSendsBitstream, !self.bitstreamContinuousAudioCheckRunning,
                    self.bitstreamContinuousAudioCheckedAt.map({ Date().timeIntervalSince($0) > 10 }) ?? true {
                     await self.resolveBitstreamContinuousAudio(routeIsFresh: true)
+                    guard generation == self.loadGeneration else { return }
                 }
                 self.refreshRendererChannelPreference(reason: "route change")
                 self.reconcileBitstreamRoute(reason: "route change")
@@ -84,7 +85,7 @@ extension AetherEngine {
         guard ownsChannelPreference else { return }
         // Bitstream passthrough keeps "no preference" (`BitstreamOutput`); the MAT detour's own route
         // changes land here too.
-        guard !bitstreamPassthroughCandidate() else { return }
+        guard !bitstreamPrepareInFlight, !bitstreamPassthroughCandidate() else { return }
         holdRendererChannelPreference()
         // Same source the activation path resolves: the engines' coordinated maximum, else this
         // engine's own track, so a stereo title is never presented to the route as 8 channels.
