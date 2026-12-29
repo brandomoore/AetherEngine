@@ -652,6 +652,19 @@ player.sourceAuthorizationRefused
     .store(in: &cancellables)
 ```
 
+### A request of your own between two sources
+
+**What the host must do:** nothing, unless it asks the server something itself between `stop()` and `load()`.
+
+`load()` opens its source only after the old one is closed. A request the host makes in between, such as a look at the first bytes to tell the format, is not part of that, and a server that allows one connection can refuse it. `waitForSourceClose()` returns once the old source is closed, after at most 5 s. The host's own request has to be over before `load()` too.
+
+```swift
+player.stop(resetDisplayCriteria: false)
+await player.waitForSourceClose()
+let format = try await myFormatCheck(url)
+try await player.load(url: url)
+```
+
 ### Overriding the decode path
 
 **What the host must do:** if a native session reaches `readyToPlay` but renders nothing, move it to the software path with `LoadOptions.preferredDecodePath = .software`.
