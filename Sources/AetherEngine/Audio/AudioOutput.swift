@@ -3,6 +3,65 @@ import AVFoundation
 import CoreMedia
 import QuartzCore
 
+struct AudioRendererReading: Sendable {
+    let status: AVQueuedSampleBufferRenderingStatus
+    let diagnostic: String?
+    let rate: Float?
+
+    static func read(_ renderer: AVSampleBufferAudioRenderer, _ clock: AVSampleBufferRenderSynchronizer,
+                     _ diagnostics: Bool) -> Self {
+        let status = renderer.status
+        guard diagnostics else { return Self(status: status, diagnostic: nil, rate: nil) }
+        let name: String
+        switch status {
+        case .rendering: name = "rendering"
+        case .failed: name = "failed"
+        case .unknown: name = "unknown"
+        @unknown default: name = "?"
+        }
+        let sufficient = renderer.hasSufficientMediaDataForReliablePlaybackStart ? "y" : "n"
+        let error = (renderer.error as NSError?).map { "\($0.domain)/\($0.code)" } ?? "-"
+        return Self(status: status, diagnostic: "\(name)/\(sufficient)/\(error)", rate: clock.rate)
+    }
+}
+
+/// The server can strand a synchronous getter indefinitely. A timeout frees the log line,
+/// not the worker's slot. No tick or later session queues behind a busy renderer.
+@MainActor
+final class AudioRendererReadPool {
+    typealias Read = @Sendable (AVSampleBufferAudioRenderer, AVSampleBufferRenderSynchronizer, Bool) -> AudioRendererReading
+    static let shared = AudioRendererReadPool()
+    private var active: Set<ObjectIdentifier> = []
+    private let timeout: TimeInterval
+    private let read: Read
+
+    init(timeout: TimeInterval = 0.25, read: @escaping Read = AudioRendererReading.read) {
+        self.timeout = timeout
+        self.read = read
+    }
+
+    func sample(_ output: AudioOutput, diagnostics: Bool,
+                accept: @escaping @MainActor (AudioRendererReading) -> Bool) -> Task<AudioRendererReading?, Never>? {
+        let id = ObjectIdentifier(output.renderer)
+        guard active.count < 2, let revision = output.rendererReadRevision, active.insert(id).inserted else { return nil }
+        let refs = (output.renderer, output.synchronizer)
+        let deadline = ContinuousClock.now + .seconds(timeout)
+        return Task { [weak output, read] in
+            guard !Task.isCancelled, output?.rendererReadRevision == revision else {
+                active.remove(id)
+                return nil
+            }
+            let sample = await AVFoundationOffMain.read(refs, timeout: timeout) { renderer, clock in
+                defer { Task { @MainActor in self.active.remove(id) } }
+                return read(renderer, clock, diagnostics)
+            }
+            guard let sample, !Task.isCancelled, .now < deadline,
+                  output?.rendererReadRevision == revision, accept(sample) else { return nil }
+            return sample
+        }
+    }
+}
+
 /// Audio output via AVSampleBufferAudioRenderer + AVSampleBufferRenderSynchronizer. The synchronizer is the
 /// **master clock** for the whole player: video frames check synchronizer.currentTime() to decide presentation.
 final class AudioOutput: @unchecked Sendable {
@@ -141,21 +200,18 @@ final class AudioOutput: @unchecked Sendable {
         }
     }
 
-    /// AE#395: the renderer's own view of its queue, for the diagnostic line: `status/sufficient/error`.
-    /// A session that is silent on one route while its clock runs at 1.00 has nothing else that could
-    /// say whether the renderer is playing what it was given, and the renderer error was only ever
-    /// logged in DEBUG builds.
-    var diagRendererState: String {
-        let status: String
-        switch renderer.status {
-        case .rendering: status = "rendering"
-        case .failed: status = "failed"
-        case .unknown: status = "unknown"
-        @unknown default: status = "?"
-        }
-        let sufficient = renderer.hasSufficientMediaDataForReliablePlaybackStart ? "y" : "n"
-        let error = (renderer.error as NSError?).map { "\($0.domain)/\($0.code)" } ?? "-"
-        return "\(status)/\(sufficient)/\(error)"
+    // Gain and delay changes can replace the queue without retiring the feed epoch. A poll
+    // must not outlive that queue, or wait behind an enqueue to find out whether it did.
+    private var rendererRevision: UInt64 = 0
+    var rendererReadRevision: UInt64? {
+        guard lock.try() else { return nil }
+        defer { lock.unlock() }
+        return rendererRevision
+    }
+
+    private func flushRendererLocked() {
+        rendererRevision &+= 1
+        renderer.flush()
     }
 
     /// AE#549: how often this renderer has flushed itself, for the diagnostic line.
@@ -207,7 +263,7 @@ final class AudioOutput: @unchecked Sendable {
                 let count = _automaticFlushCount
                 audioDelayBuffer.removeAll()
                 firstQueuedSourceTime = nil
-                renderer.flush()
+                flushRendererLocked()
                 lock.unlock()
                 EngineLog.emit(
                     "[AudioOutput] AE#549 renderer flushed itself (#\(count)): "
@@ -580,7 +636,7 @@ final class AudioOutput: @unchecked Sendable {
                 sourceTime: now - seconds,
                 shift: CMTimeSubtract(offset, RendererTimeline.cmTime(origin))
               ), let delivered = prepareAudio(replay, gain: videoGain, amplitude: gainAmplitude) else { return false }
-        renderer.flush()
+        flushRendererLocked()
         presentationOffset = offset
         loggedOffsetInEffect = false
         for buffer in delivered { submit(buffer) }
@@ -614,13 +670,13 @@ final class AudioOutput: @unchecked Sendable {
                     EngineLog.emit("[AudioOutput] Restoring unity from first available PCM; queued prefix unavailable",
                                    category: .swPlayback)
                 }
-                renderer.flush()
+                flushRendererLocked()
                 for buffer in delivered { submit(buffer) }
             } else if amplitude == 1 {
                 // A shared-output transition must never keep playing amplified audio, even
                 // after a discontinuity or when the source queue could not be reconstructed.
                 EngineLog.emit("[AudioOutput] Restoring unity without queued PCM", category: .swPlayback)
-                renderer.flush()
+                flushRendererLocked()
             } else {
                 EngineLog.emit("[AudioOutput] Gain change refused: queued PCM is not available", category: .swPlayback)
                 return false
@@ -823,6 +879,7 @@ final class AudioOutput: @unchecked Sendable {
         let lead = CMTimeSubtract(cut, now).seconds
         let epoch = _epoch
         burstPause = BurstPause(cut: cut, revision: _clockCommandRevision)
+        rendererRevision &+= 1
         renderer.flush(fromSourceTime: cut) { [weak self] flushed in
             // Off this call: the handler may run inside flush(fromSourceTime:), with `lock` still held.
             DispatchQueue.global(qos: .userInitiated).async { [weak owner = self] in
@@ -1186,7 +1243,7 @@ final class AudioOutput: @unchecked Sendable {
         deliveredBursts.removeAll()
         burstPause = nil
         burstPauseHeld.removeAll()
-        renderer.flush()
+        flushRendererLocked()
         #if os(iOS) || os(tvOS)
         burstOutput?.flush()
         burstOutputPending.removeAll()
@@ -1200,6 +1257,7 @@ final class AudioOutput: @unchecked Sendable {
         renderer.volume = 0
         lock.lock()
         defer { lock.unlock() }
+        rendererRevision &+= 1
         _clockCommandRevision &+= 1
         _epoch &+= 1
         audioDelayBuffer.removeAll()
@@ -1231,7 +1289,7 @@ final class AudioOutput: @unchecked Sendable {
             commandRate(0.0, time: .zero)
         }
         commandedRate = 0
-        renderer.flush()
+        flushRendererLocked()
         #if os(iOS) || os(tvOS)
         burstOutputRetired = true
         burstOutputPending.removeAll()

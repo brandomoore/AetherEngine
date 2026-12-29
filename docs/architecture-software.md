@@ -340,6 +340,15 @@ Diagnose with `aetherctl play --audio-stats` (see [cli.md](cli.md)).
 
 ### Software renderer retirement
 
+**Audio renderer checks.** The time-update timer asks for status off the main thread because a
+failed audio renderer posts no notification. On a `[SWDiag]` tick the same read also collects
+queue sufficiency, error domain and code, and synchronizer rate. The timer never waits.
+
+`AudioRendererReadPool` admits one read per renderer and at most two across sessions. It skips
+busy ticks rather than queueing them. A read that misses the next timer interval cannot trigger
+recovery or supply `aRend` or `rate` (logged as `-`). Its slot stays occupied until the native
+getter returns. A seek, queue replacement, stop or new output invalidates outstanding results.
+
 Retirement is how a stopped host lets go of its renderers safely. Each software playback host owns a fresh display layer. On stop, `AudioOutput` asks for immediate synchronizer removal with an invalid time, and returns without blocking the main actor.
 
 - A shared retirement task keeps the output, synchronizer and display layer alive until AVFoundation calls the completion handler. Cancellation does not release them early.

@@ -2860,6 +2860,18 @@ final class SoftwarePlaybackHost {
         return action
     }
 
+    func sampleAudioRenderer(_ output: AudioOutput, diagnostics: Bool, pool: AudioRendererReadPool = .shared)
+        -> Task<AudioRendererReading?, Never>? {
+        let generation = seekGeneration
+        guard audioOutput === output, admitsRead(generation: generation), !seekInFlight else { return nil }
+        return pool.sample(output, diagnostics: diagnostics) { [weak self, weak output] reading in
+            guard let self, let output, self.audioOutput === output,
+                  self.admitsRead(generation: generation), !self.seekInFlight else { return false }
+            self.pollAudioRendererStatus(reading.status)
+            return true
+        }
+    }
+
     /// The audio renderer's status, read on the time-update cadence: a failed renderer posts nothing,
     /// so its status is the only witness. Acted on when the failure begins, not on every read of it.
     func pollAudioRendererStatus(_ status: AVQueuedSampleBufferRenderingStatus) {
@@ -5761,7 +5773,6 @@ final class SoftwarePlaybackHost {
                 self.sampleResidentRanges()
                 self.followGrowingDuration()
                 guard let aOut = self.audioOutput else { return }
-                self.pollAudioRendererStatus(aOut.renderer.status)
                 // Counted while the queue is healthy: by the time a recovery trigger arrives the queue
                 // has failed or been flushed, and the frames the clock passed would be uncounted.
                 _ = self.renderer.presentedFrameCount(clockSeconds: aOut.currentTimeSeconds)
@@ -5769,7 +5780,7 @@ final class SoftwarePlaybackHost {
                 // still on the pre-seek anchor and would drag the published position backwards.
                 guard !self.seekInFlight, self.failure == nil else { return }
                 let raw = aOut.currentTimeSeconds
-                self.emitDiagIfDue(clock: raw)
+                self.emitDiagIfDue(clock: raw, output: aOut)
                 // AE#724: until the first sample arms it, the synchronizer still reads 0, and a paused
                 // resume would publish that over the anchor load() set.
                 if !self.isLive, !self.clockArmed { return }
@@ -5818,6 +5829,7 @@ final class SoftwarePlaybackHost {
 
     private let demuxDiag = SWPlaybackDiagState()
     private var diagTickCounter = 0
+    private var diagInFlight = false
     private var diagPrevClock = Double.nan
     private var diagPrevDropped = 0
     private var diagPrevEnqueued = 0
@@ -5857,12 +5869,15 @@ final class SoftwarePlaybackHost {
     /// a duplicate timestamp or a frame that never reached the layer all read `+24`. `disp`, `lost`
     /// and `dpts` are the three that separate them, and `vLead` says whether the frames were queued
     /// ahead of their presentation time or handed over at their deadline.
-    private func emitDiagIfDue(clock: Double) {
+    private func emitDiagIfDue(clock: Double, output: AudioOutput) {
         diagTickCounter += 1
         if let frontier = renderer.newestEnqueuedPtsSeconds, clock.isFinite {
             diagMinVideoLead = min(diagMinVideoLead, frontier - clock)
         }
-        guard diagTickCounter % 4 == 0 else { return }
+        let due = diagTickCounter % 4 == 0 && !diagInFlight
+        // Recovery needs status on every tick. Only a log tick needs the other getters.
+        let audioRead = sampleAudioRenderer(output, diagnostics: due && !didEmitParkedDiag)
+        guard due else { return }
         let prevClock = diagPrevClock
         let d = demuxDiag.snapshot
         // AE#374: past end of media the line has no news left, and a 1 Hz report of a falling aLead
@@ -5898,9 +5913,19 @@ final class SoftwarePlaybackHost {
         } else {
             spacing = "-"
         }
-        Task { @MainActor [weak self] in
+        let generation = seekGeneration
+        let revision = output.rendererReadRevision
+        let tick = diagTickCounter
+        diagInFlight = true
+        Task { @MainActor [weak self, weak output, renderer] in
+            let m = await renderer.loadRenderMetrics()
+            let reading = await audioRead?.value
             guard let self else { return }
-            let m = await self.loadRenderMetrics()
+            self.diagInFlight = false
+            guard let output, self.audioOutput === output, self.admitsRead(generation: generation),
+                  !self.seekInFlight else { return }
+            let current = self.diagTickCounter == tick && revision != nil && output.rendererReadRevision == revision
+            let audio = current ? reading : nil
             let dropped = m?.dropped ?? -1
             let dDrop = dropped >= 0 ? dropped - self.diagPrevDropped : 0
             if dropped >= 0 { self.diagPrevDropped = dropped }
@@ -5927,11 +5952,11 @@ final class SoftwarePlaybackHost {
                 + "dclk=\(dclk.isFinite ? String(format: "%.2f", dclk) : "-") "
                 // AE#549: a stopped clock and a running one whose timebase stalled under a
                 // deactivated audio session are the same "dclk=0.00" and different defects.
-                + "rate=\(String(format: "%.2f", self.audioOutput?.rate ?? 0)) "
+                + "rate=\(audio?.rate.map { String(format: "%.2f", $0) } ?? "-") "
                 + "aLead=\(lead.isFinite ? String(format: "%.2f", lead) : "-") "
                 // AE#395: status/sufficient/error of the audio renderer, the one stage after the feed
                 // that nothing on this line described.
-                + "aRend=\(self.audioOutput?.diagRendererState ?? "-") "
+                + "aRend=\(audio?.diagnostic ?? "-") "
                 + "vLead=\(videoLead.map { String(format: "%.2f", $0) } ?? "-") "
                 + "parkedPkts=\(d.parked) rebuf=\(d.rebuffering ? "y" : "n") "
                 + (d.sourceExhausted ? "eof=y " : "")
