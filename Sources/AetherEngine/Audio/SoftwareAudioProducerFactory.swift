@@ -41,7 +41,10 @@ struct SoftwareAudioProducerFactory {
                                                                   sampleRate: Int(par.pointee.sample_rate)) {
             // The engine's policy already ruled on Continuous Audio; a read here could still see the MAT
             // detour's link.
-            if !BitstreamOutput.routeIsHDMI {
+            let routeIsHDMI = await AudioRouteDescription.readOffMain { BitstreamOutput.routeIsHDMI }
+            // A stop or a withdrawn preload can free the stream while the route read is in flight.
+            if isStopped() || Task.isCancelled || dem.isCloseRequested { throw CancellationError() }
+            if !routeIsHDMI {
                 EngineLog.emit("\(logPrefix) audio: bitstream passthrough asked for, but the route is not HDMI; "
                                + "decoding", category: .swPlayback)
             } else {

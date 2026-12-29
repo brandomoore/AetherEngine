@@ -11,6 +11,23 @@ import Testing
        .serialized, .timeLimit(.minutes(3)))
 struct Issue1287RouteReadsOffMainTests {
 
+    @Test("a passthrough refresh reads the new route and channel count off the main thread")
+    func refreshedReturnsTheNewRoute() async {
+        let ports = PortSequence(["HDMIOutput"])
+        let reads = PortReadProbe()
+        let cache = AudioRouteDescription.RouteCache(readPorts: { ports.current }, readLatency: { nil },
+                                                     observesRouteChanges: false)
+        await cache.refreshed { reads.record(onMain: Thread.isMainThread); return 32 }
+        #expect(reads.count == 1)
+        #expect(!reads.anyOnMain)
+        #expect(cache.outputChannels == 32)
+        #expect(cache.outputPortTypes == ["HDMIOutput"])
+        ports.set(["BluetoothA2DPOutput"])
+        await cache.refreshed { 2 }
+        #expect(cache.outputChannels == 2)
+        #expect(cache.outputPortTypes == ["BluetoothA2DPOutput"])
+    }
+
     @Test("the activator reads its ports off the main actor and starts the stream when they land")
     func activatorReadsPortsOffMain() async throws {
         let release = DispatchSemaphore(value: 0)
@@ -88,7 +105,7 @@ struct Issue1287RouteReadsOffMainTests {
         cache.storeOutputLatency(0.08)
         release.signal()
         await withCheckedContinuation { continuation in
-            AudioRouteDescription.readQueue.async { continuation.resume() }
+            AudioRouteDescription.decisionQueue.async { continuation.resume() }
         }
         #expect(cache.outputLatency == 0.08)
     }

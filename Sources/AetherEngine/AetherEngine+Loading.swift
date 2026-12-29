@@ -2367,7 +2367,7 @@ extension AetherEngine {
     /// iOS/tvOS 27 flag it as a hang risk on the main thread (AE#538): the same reasoning that moved `setCategory` off-main
     /// in #114 and the teardown deactivation in #215. Only the track lookup, which reads published state, stays here.
     func activateRendererAudioSession(audioSourceStreamIndex: Int32? = nil) async {
-        guard rendererAudioSessionActivationEnabled else { return }
+        guard rendererAudioSessionActivationEnabled, !Task.isCancelled else { return }
         #if DEBUG
         rendererAudioActivationForTesting?()
         #endif
@@ -2377,10 +2377,16 @@ extension AetherEngine {
         // Accept an explicit stream index parameter because during a reload (track change)
         // `activeAudioTrackIndex` is temporarily nil (cleared by stopInternal), so the
         // published property cannot be relied on here.
+        let entered = loadGeneration
+        func isCurrent() -> Bool {
+            !Task.isCancelled && loadGeneration == entered && rendererAudioSessionActivationEnabled
+        }
         if let track = bitstreamTrack(audioSourceStreamIndex: audioSourceStreamIndex) {
             await resolveBitstreamContinuousAudio()
+            guard isCurrent() else { return }
             await checkBitstreamTransport(for: bitstreamPolicy.candidate(for: track),
                                           sourceSampleRate: track.sampleRate > 0 ? track.sampleRate : 48_000)
+            guard isCurrent() else { return }
         }
         if var (codec, sourceRate) = bitstreamPassthroughCodec(audioSourceStreamIndex: audioSourceStreamIndex) {
             // No channel count at all: any preference, even two for the bursts' two channels, puts a
@@ -2389,12 +2395,12 @@ extension AetherEngine {
             await performRendererAudioSessionActivation {
                 AetherEngine.applyRendererAudioSessionWithoutChannelPreference()
             }
+            guard isCurrent() else { return }
             var transport = codec.transport(sourceSampleRate: sourceRate)
-            let generation = loadGeneration
-            var ready = await prepareBitstreamTransport(transport, generation: generation)
+            var ready = await prepareBitstreamTransport(transport)
             // A transport the session did not take steps down to the next one the policy still sends:
             // DTS-HD from eight channels to stereo, then to its core at 48 kHz for a sink capped there.
-            while !ready, loadGeneration == generation {
+            while !ready, isCurrent() {
                 bitstreamCheckedTransports[transport] = false
                 guard let fallback = bitstreamPassthroughCodec(audioSourceStreamIndex: audioSourceStreamIndex),
                       fallback.codec != codec else { break }
@@ -2409,16 +2415,17 @@ extension AetherEngine {
                 }
                 (codec, sourceRate) = fallback
                 transport = codec.transport(sourceSampleRate: sourceRate)
-                ready = await prepareBitstreamTransport(transport, generation: generation)
+                ready = await prepareBitstreamTransport(transport)
             }
             // Mid-session (an interruption's end) a host may already send; the owed reconcile stops it
             // when the session no longer runs at its rate.
+            guard isCurrent() else { return }
             defer {
                 if bitstreamReconcileOwed || !ready || bitstreamTransportChangedUnderHost {
                     reconcileBitstreamRoute(reason: "session reactivated")
                 }
             }
-            guard !ready, loadGeneration == generation else { return }
+            guard !ready else { return }
             // The session runs at another rate or channel count than the bursts need, and the renderer
             // would resample them into noise. The track decodes; the activation below is the decoded one.
             bitstreamCheckedTransports[transport] = false
@@ -2434,6 +2441,7 @@ extension AetherEngine {
         // still send bursts at it; the last one to leave hands it back.
         if !SharedOutputCoordinator.shared.othersHoldChannelPreference(besides: ObjectIdentifier(self)) {
             await performRendererAudioSessionActivation { BitstreamOutput.restoreSampleRate() }
+            guard isCurrent() else { return }
         }
         let sourceChannels = ownSourceChannels(audioSourceStreamIndex: audioSourceStreamIndex)
         SharedOutputCoordinator.shared.noteSourceChannels(sourceChannels, for: ObjectIdentifier(self))
@@ -2445,16 +2453,32 @@ extension AetherEngine {
         #endif
     }
 
-    private func prepareBitstreamTransport(_ transport: BitstreamTransport, generation: UInt64) async -> Bool {
-        bitstreamPrepareInFlight = true
-        bitstreamPrepareGeneration = generation
+    func prepareBitstreamTransport(
+        _ transport: BitstreamTransport,
+        using prepare: @escaping @Sendable (
+            BitstreamTransport, Bool, BitstreamLoadID, @escaping @MainActor @Sendable () -> Bool
+        ) async -> Bool = BitstreamOutput.prepare
+    ) async -> Bool {
+        let generation = loadGeneration
+        bitstreamPreparations += 1
         if transport.channels > 2 { bitstreamWideTransportTouchedAt = Date() }
-        let ready = await BitstreamOutput.prepare(
-            transport, namesMediaClock: transport.channels > 2 && BitstreamPassthroughPolicy.mediaClockRequested(by: loadedOptions),
-            load: BitstreamLoadID(engine: bitstreamEngineID, generation: generation)
-        ) { [weak self] in self?.loadGeneration == generation && BitstreamOutput.hdmiOnly != false }
-        bitstreamPrepareInFlight = false
-        if transport.channels > 2 { bitstreamWideTransportTouchedAt = Date() }
+        defer {
+            if loadGeneration == generation {
+                bitstreamPreparations -= 1
+                if transport.channels > 2 { bitstreamWideTransportTouchedAt = Date() }
+            }
+        }
+        let namesClock = transport.channels > 2 && BitstreamPassthroughPolicy.mediaClockRequested(by: loadedOptions)
+        let load = BitstreamLoadID(engine: bitstreamEngineID, generation: generation)
+        let stillCurrent: @MainActor @Sendable () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return !Task.isCancelled && self.loadGeneration == generation && self.rendererAudioSessionActivationEnabled
+        }
+        guard let ready = await performRendererAudioSessionActivation({
+            await prepare(transport, namesClock, load, stillCurrent)
+        }) else { return false }
+        // An early refusal can return before prepare's final route refresh.
+        if !ready { await BitstreamOutput.refreshRoute() }
         return ready
     }
 
@@ -2480,34 +2504,42 @@ extension AetherEngine {
         #if DEBUG
         if let override = bitstreamRouteIsHDMIForTesting { return override }
         #endif
-        return BitstreamOutput.routeIsHDMI
+        return BitstreamOutput.lastKnownRouteIsHDMI
+    }
+
+    /// The two questions `bitstreamPolicy` needs answered before a load reads it for `apar`.
+    func askBitstreamRoute(for apar: UnsafeMutablePointer<AVCodecParameters>) async {
+        let rate = Int(apar.pointee.sample_rate)
+        let generation = loadGeneration
+        await resolveBitstreamContinuousAudio()
+        guard loadGeneration == generation else { return }
+        await checkBitstreamTransport(
+            for: bitstreamPolicy.candidate(for: apar.pointee.codec_id, profile: apar.pointee.profile, sampleRate: rate),
+            sourceSampleRate: rate)
     }
 
     /// Rules on Continuous Audio Connection for this load (`BitstreamOutput.continuousAudioIsOn`), before
     /// anything reads the policy. Not during the MAT detour, whose own link reads like the setting.
-    func resolveBitstreamContinuousAudio() async {
-        // A title stopped during its Atmos clip leaves the output in MAT and its prepare unwinding. Without
-        // the wait this load would skip the question below, read the 32 channels as the setting and decode.
-        let deadline = Date().addingTimeInterval(3)
-        while loadedOptions.sendsAnyBitstream, bitstreamPrepareInFlight,
-              bitstreamPrepareGeneration != loadGeneration, Date() < deadline {
-            try? await Task.sleep(nanoseconds: 50_000_000)
-        }
-        guard loadedOptions.sendsAnyBitstream, !loadedOptions.isLive, !bitstreamPrepareInFlight,
-              !bitstreamContinuousAudioCheckRunning, BitstreamOutput.routeIsHDMI else { return }
-        bitstreamContinuousAudioCheckRunning = true
+    /// Also reads the route the policy goes by, unless the caller just did.
+    func resolveBitstreamContinuousAudio(routeIsFresh: Bool = false) async {
         let generation = loadGeneration
+        // The session queue puts this check after a previous load's Atmos clip has unwound.
+        guard loadedOptions.sendsAnyBitstream, !loadedOptions.isLive, !Task.isCancelled else { return }
+        if !routeIsFresh { await BitstreamOutput.refreshRoute() }
+        // A replaced load must not ask under the newer one, nor take the flag it needs. No suspension from
+        // here to the flag, or two callers would both ask.
+        guard loadGeneration == generation, !bitstreamPrepareInFlight, !bitstreamContinuousAudioCheckRunning,
+              BitstreamOutput.lastKnownRouteIsHDMI else { return }
+        bitstreamContinuousAudioCheckRunning = true
         defer {
-            bitstreamContinuousAudioCheckRunning = false
-            if generation == loadGeneration { bitstreamContinuousAudioCheckedAt = Date() }
+            if generation == loadGeneration {
+                bitstreamContinuousAudioCheckRunning = false
+                bitstreamContinuousAudioCheckedAt = Date()
+            }
         }
-        let result = OSAllocatedUnfairLock(initialState: false)
-        await performRendererAudioSessionActivation {
-            let on = BitstreamOutput.continuousAudioIsOn()
-            result.withLock { $0 = on }
+        if let on = await performRendererAudioSessionActivation({ BitstreamOutput.continuousAudioIsOn() }) {
+            bitstreamContinuousAudio = on
         }
-        guard generation == loadGeneration else { return }
-        bitstreamContinuousAudio = result.withLock { $0 }
     }
 
     /// Asks tvOS once per load whether it grants a multichannel transport (TrueHD's eight channels), before
@@ -2530,14 +2562,9 @@ extension AetherEngine {
         }
         #if os(tvOS)
         bitstreamWideTransportTouchedAt = Date()
-        let generation = loadGeneration
-        let result = OSAllocatedUnfairLock(initialState: false)
-        await performRendererAudioSessionActivation {
-            let granted = BitstreamOutput.grants(channels: transport.channels)
-            result.withLock { $0 = granted }
+        if let granted = await performRendererAudioSessionActivation({ BitstreamOutput.grants(channels: transport.channels) }) {
+            bitstreamCheckedTransports[transport] = granted
         }
-        guard generation == loadGeneration else { return }
-        bitstreamCheckedTransports[transport] = result.withLock { $0 }
         #else
         bitstreamCheckedTransports[transport] = false
         #endif
@@ -2564,10 +2591,31 @@ extension AetherEngine {
         return audioTracks.first { $0.id == index }
     }
 
-    /// Kept platform-independent so the ownership gate can be exercised without an audio session.
-    func performRendererAudioSessionActivation(_ operation: @escaping @Sendable () async -> Void) async {
-        guard rendererAudioSessionActivationEnabled else { return }
-        await enqueueAudioSessionTransition(operation).value
+    /// A cancelled transition keeps its place in the queue. An in-flight XPC cannot be interrupted,
+    /// and a release must not overtake it. Never publish its answer into a replacement load.
+    @discardableResult
+    func performRendererAudioSessionActivation<Result: Sendable>(
+        _ operation: @escaping @Sendable () async -> Result
+    ) async -> Result? {
+        let generation = loadGeneration
+        let current: @MainActor @Sendable () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return !Task.isCancelled && self.rendererAudioSessionActivationEnabled && self.loadGeneration == generation
+        }
+        guard current() else { return nil }
+        let result = OSAllocatedUnfairLock<Result?>(initialState: nil)
+        let transition = enqueueAudioSessionTransition {
+            guard await current() else { return }
+            let value = await operation()
+            result.withLock { $0 = value }
+        }
+        await withTaskCancellationHandler {
+            await transition.value
+        } onCancel: {
+            transition.cancel()
+        }
+        guard current() else { return nil }
+        return result.withLock { $0 }
     }
 
     #if os(iOS) || os(tvOS)

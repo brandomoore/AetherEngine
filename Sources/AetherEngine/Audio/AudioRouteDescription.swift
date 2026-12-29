@@ -56,11 +56,21 @@ enum AudioRouteDescription {
         }
     }
 
-    /// AE#1287: the route as the engine's playback decisions need it, read on `readQueue` and kept in
+    /// The reads playback waits for: a load's own and the cache's. Apart from `readQueue`, so a load does
+    /// not stand behind the log lines a route change queues, each of which can take seconds.
+    static let decisionQueue = DispatchQueue(label: "com.aetherengine.audioroute.decision", qos: .userInitiated)
+
+    /// For a load that has to know the route as it is now and can wait for it: `read` runs on
+    /// `decisionQueue` and the caller suspends (AE#1287).
+    static func readOffMain<T: Sendable>(_ read: @escaping @Sendable () -> T) async -> T {
+        await AVFoundationOffMain.read((), on: decisionQueue) { _ in read() }
+    }
+
+    /// AE#1287: the route as the engine's playback decisions need it, read on `decisionQueue` and kept in
     /// memory, so a decision on the main actor or under a lock never waits on the audio server. The
     /// shared cache starts observing route changes on its first `refresh()` and re-reads on each, then
-    /// posts `didRefresh` on the main queue. Its users: `AtmosOutputActivator` (the ports) and the
-    /// renderer's clock start in `AudioOutput` (the output latency).
+    /// posts `didRefresh` on the main queue. Its users: `AtmosOutputActivator` and the passthrough policy
+    /// (the ports), and the renderer's clock start in `AudioOutput` (the output latency).
     static let routeCache = RouteCache()
 
     final class RouteCache: @unchecked Sendable {
@@ -72,6 +82,7 @@ enum AudioRouteDescription {
         private let observesRouteChanges: Bool
         private let lock = NSLock()
         private var ports: [String]?
+        private var channels: Int?
         private var latency: Double?
         /// Bumped by `storeOutputLatency`: a read queued before it must not land over the value it stored.
         private var latencyEpoch: UInt64 = 0
@@ -88,6 +99,9 @@ enum AudioRouteDescription {
         /// The output port types as last read, nil before the first read landed.
         var outputPortTypes: [String]? { lock.withLock { ports } }
 
+        /// The count from the last explicit passthrough check, not the detour's route notifications.
+        var outputChannels: Int? { lock.withLock { channels } }
+
         /// The output latency in seconds as last read or stored, nil before either.
         var outputLatency: Double? { lock.withLock { latency } }
 
@@ -100,8 +114,12 @@ enum AudioRouteDescription {
             }
         }
 
-        /// Reads the route on `readQueue`, posts `didRefresh`, then calls `then` on the main queue.
+        /// Reads the route on `decisionQueue`, posts `didRefresh`, then calls `then` on the main queue.
         func refresh(then: (@MainActor @Sendable () -> Void)? = nil) {
+            refresh(readChannels: nil, then: then)
+        }
+
+        private func refresh(readChannels: (@Sendable () -> Int)?, then: (@MainActor @Sendable () -> Void)?) {
             let install = observesRouteChanges && lock.withLock {
                 defer { observing = true }
                 return !observing
@@ -116,11 +134,13 @@ enum AudioRouteDescription {
             _ = install
             #endif
             let epoch = lock.withLock { latencyEpoch }
-            readQueue.async { [self] in
+            decisionQueue.async { [self] in
                 let ports = readPorts()
                 let latency = readLatency()
+                let channels = readChannels?()
                 lock.withLock {
                     self.ports = ports
+                    if let channels { self.channels = channels }
                     if latencyEpoch == epoch, let latency { self.latency = latency }
                 }
                 // `main.async`, not a Task: landings keep the order of their reads.
@@ -128,6 +148,14 @@ enum AudioRouteDescription {
                     NotificationCenter.default.post(name: Self.didRefresh, object: self)
                     if let then { MainActor.assumeIsolated(then) }
                 }
+            }
+        }
+
+        /// `refresh`, returning once this read has landed: for a decision that must not meet the route as
+        /// it was before a change.
+        func refreshed(readChannels: (@Sendable () -> Int)? = nil) async {
+            await withCheckedContinuation { continuation in
+                refresh(readChannels: readChannels) { continuation.resume() }
             }
         }
 

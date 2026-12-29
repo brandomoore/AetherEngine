@@ -503,7 +503,7 @@ public final class Demuxer: @unchecked Sendable {
     /// that raced an in-flight open let it finish its connect and probe.
     private let closeRequestLock = NSLock()
     private var closeRequested = false
-    private var isCloseRequested: Bool { closeRequestLock.withLock { closeRequested } }
+    var isCloseRequested: Bool { closeRequestLock.withLock { closeRequested } }
     #if DEBUG
     var isCloseRequestedForTesting: Bool { isCloseRequested }
     /// Whether an `av_read_frame` is running on this demuxer right now.

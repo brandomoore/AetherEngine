@@ -5265,10 +5265,10 @@ public final class AetherEngine: ObservableObject {
     var bitstreamReanchorInFlight = false
     /// A reconcile asked while a load, a rebuild or the MAT detour ran; it runs when they end.
     var bitstreamReconcileOwed = false
-    /// The MAT detour is playing (`BitstreamOutput.prepare`). Its own route changes are no news.
-    var bitstreamPrepareInFlight = false
-    /// The load that prepare belongs to.
-    var bitstreamPrepareGeneration: UInt64?
+    /// A load and an interruption recovery can both be waiting for the session. Ignore the detour's
+    /// own route changes until the last preparation for this generation finishes.
+    var bitstreamPreparations = 0
+    var bitstreamPrepareInFlight: Bool { bitstreamPreparations > 0 }
     let bitstreamEngineID = UUID()
     /// The bursts were stopped for a speed other than 1, so speed 1 brings them back. Item-scoped, like
     /// `desiredRate`.
@@ -6056,8 +6056,10 @@ public final class AetherEngine: ObservableObject {
         if bitstreamOutputFailures?.source != trackLedgerSource { bitstreamOutputFailures = nil }
         bitstreamContinuousAudio = nil
         if !sessionPreservingReloadInFlight { bitstreamWaitingForHDMI = false }
-        if options.sendsAnyBitstream, !options.isLive, BitstreamOutput.hdmiOnly == false {
-            bitstreamWaitingForHDMI = true
+        if options.sendsAnyBitstream, !options.isLive {
+            await BitstreamOutput.refreshRoute()
+            try checkLoadCurrent(gen)
+            if BitstreamOutput.lastKnownHDMIOnly == false { bitstreamWaitingForHDMI = true }
         }
         // AE#792: a fresh store per load, so a header rotated on the previous session can never reach
         // this one through a reader that outlived it.
@@ -6767,13 +6769,16 @@ public final class AetherEngine: ObservableObject {
             // The policy reads what these two checks find, so both run before the route is decided.
             let audioPar = (probeOpened && resolvedInitialAudio >= 0)
                 ? probe.stream(at: resolvedInitialAudio)?.pointee.codecpar : nil
-            let audioRate = Int(audioPar?.pointee.sample_rate ?? 0)
-            await resolveBitstreamContinuousAudio()
-            await checkBitstreamTransport(
-                for: bitstreamPolicy.candidate(for: audioPar?.pointee.codec_id ?? AV_CODEC_ID_NONE,
-                                               profile: audioPar?.pointee.profile ?? AV_PROFILE_UNKNOWN,
-                                               sampleRate: audioRate),
-                sourceSampleRate: audioRate)
+            if let audioPar {
+                await askBitstreamRoute(for: audioPar)
+            } else {
+                await resolveBitstreamContinuousAudio()
+            }
+            if loadGeneration != gen {
+                probe.markClosed()
+                BlockingWork.detached { [probe] in probe.close() }
+                try checkLoadCurrent(gen)
+            }
             let route = Self.audioOnlyRoute(
                 probe: probe, probeOpened: probeOpened, streamIndex: resolvedInitialAudio,
                 isCustomSource: isCustomSource, url: url, preferred: options.preferredDecodePath,
@@ -7593,11 +7598,12 @@ public final class AetherEngine: ObservableObject {
             ? probe.stream(at: resolvedInitialAudio)?.pointee.codecpar : nil
         // Asked on the software path too: the host it builds reads the answer through `bitstreamPolicy`.
         if options.sendsAnyBitstream, !options.isLive, videoTranscodeCodec == nil, let apar = initialAudioPar {
-            let rate = Int(apar.pointee.sample_rate)
-            await resolveBitstreamContinuousAudio()
-            await checkBitstreamTransport(
-                for: bitstreamPolicy.candidate(for: apar.pointee.codec_id, profile: apar.pointee.profile, sampleRate: rate),
-                sourceSampleRate: rate)
+            await askBitstreamRoute(for: apar)
+            if loadGeneration != gen {
+                probe.markClosed()
+                BlockingWork.detached { [probe] in probe.close() }
+                try checkLoadCurrent(gen)
+            }
         }
         if options.sendsAnyBitstream, !useSoftwarePath, !options.isLive, videoTranscodeCodec == nil,
            let apar = initialAudioPar,
@@ -11058,6 +11064,8 @@ public final class AetherEngine: ObservableObject {
         damagedStretches.removeAll()
         // Bump generation to invalidate in-flight load() checkpoints.
         loadGeneration &+= 1
+        bitstreamPreparations = 0
+        bitstreamContinuousAudioCheckRunning = false
         activePictureAnalysis.reset(detach: true, clearTimeline: true)
         clearDisplaySwitchGate()
         scrubPreviewSourceGeneration = UUID()

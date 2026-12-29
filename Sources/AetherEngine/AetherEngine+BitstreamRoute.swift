@@ -59,7 +59,7 @@ extension AetherEngine {
         let sends = sessionSendsBitstream
         let candidate = bitstreamPassthroughCandidate()
         let stop = sends && (bitstreamWaitingForHDMI || !candidate)
-        let returning = bitstreamWaitingForHDMI && takeBitstreamReturn(hdmiOnly: BitstreamOutput.hdmiOnly)
+        let returning = bitstreamWaitingForHDMI && takeBitstreamReturn(hdmiOnly: BitstreamOutput.lastKnownHDMIOnly)
         let start = returning || (!sends && bitstreamYieldedToSpeed && (desiredRate ?? 1) == 1)
         let retransport = sends && candidate && bitstreamTransportChangedUnderHost
         guard stop || start || retransport else { return }
@@ -125,8 +125,10 @@ extension AetherEngine {
     /// asked, so the probe's session calls do not land under audio that is still playing.
     func audioSwitchTakesBitstream(to streamIndex: Int32?, onNativeVideoHost: Bool, transcodes: Bool) async -> Bool {
         guard onNativeVideoHost, !transcodes, loadedOptions.sendsAnyBitstream, !loadedOptions.isLive,
-              let streamIndex, let track = audioTracks.first(where: { $0.id == Int(streamIndex) }),
-              bitstreamPolicy.candidate(for: track) != nil else { return false }
+              let streamIndex, let track = audioTracks.first(where: { $0.id == Int(streamIndex) }) else { return false }
+        let generation = loadGeneration
+        await BitstreamOutput.refreshRoute()
+        guard loadGeneration == generation, bitstreamPolicy.candidate(for: track) != nil else { return false }
         guard !VideoRoutingPolicy.softwarePathCannotRepresent(
             codecID: lastDetectedVideoCodec, dvProfile: routedDVProfile, dvBlCompatID: sourceDVBLCompatID,
             presentsDolbyVisionBaseLayer: false, opensProfile5: sourceOpensProfile5InSoftware) else {
@@ -138,9 +140,10 @@ extension AetherEngine {
         // The load's answer stands: a paused AVPlayer can still hold its MAT link, which reads like the
         // setting, so asking again here would keep the AE#1302 case native.
         if bitstreamContinuousAudio == nil { await resolveBitstreamContinuousAudio() }
+        guard loadGeneration == generation else { return false }
         await checkBitstreamTransport(for: bitstreamPolicy.candidate(for: track),
                                       sourceSampleRate: track.sampleRate > 0 ? track.sampleRate : 48_000)
-        guard let codec = bitstreamPolicy.codec(for: track) else { return false }
+        guard loadGeneration == generation, let codec = bitstreamPolicy.codec(for: track) else { return false }
         EngineLog.emit("[AetherEngine] bitstream passthrough: track \(streamIndex) goes as \(codec), the switch "
                        + "takes the software host (AE#1338)", category: .engine)
         return true

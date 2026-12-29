@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- **Keep the Apple TV controls responsive while HDMI passthrough starts.** Asking the audio server
+  for a channel count or sample rate could freeze the interface for several seconds. The engine
+  now negotiates off the main thread and orders those changes with stop and the next load.
+
 - **Don't chase subtitles stored far from the picture.** An MP4 can keep a text track gigabytes away from
   the frames it belongs to. The main read followed it there and back before the first segment was done,
   about two seconds on a remote server. Such a track is now collected on the side once playback has
