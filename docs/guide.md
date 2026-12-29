@@ -693,6 +693,8 @@ Many IPTV and debrid plans cap simultaneous connections. Two options cover the t
 
 Both are in [api.md › maxConcurrentSourceRequests](api.md#maxconcurrentsourcerequests) and [heldSourceConnection](api.md#heldsourceconnection).
 
+A channel change needs no option: a new `load()` opens its source only after the old session's main source is closed ([how, and what is not covered](architecture.md#closing-the-old-source-before-the-next-open)). Only a host that makes its own request to the server between `stop()` and `load()` has to `await engine.waitForSourceClose()` before it.
+
 ## Custom input
 
 ```swift
@@ -722,7 +724,7 @@ An `IOReader` lets the engine play bytes from anywhere: an encrypted archive, a 
 - `IOReader` is `Sendable`. The compiler cannot check a reader with mutable state, hence `@unchecked Sendable`.
 - `read` and `seek` run on the engine's demux thread, never on main.
 - `cancel()` can arrive from another thread while a `read` blocks, and probes call it too. Make it interrupt the blocked read promptly.
-- `close()` is called exactly once.
+- `close()` is called exactly once, on any thread: a background thread when a `load()` or a `stop()` ends a software or audio-only session; main when the source was still opening, when the same reader is opened again, and always on the native route.
 
 What a reader unlocks:
 

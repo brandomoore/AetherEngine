@@ -1373,6 +1373,10 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
 
     /// In-flight speculative tail fetch, cancelled by `close()`.
     private var tailPrefetchTask: URLSessionDataTask?
+    /// Every request this reader starts, until URLSession reports its end. The demuxer puts its own here before `open()`.
+    /// A request is counted before the check of `isClosed` that lets it connect, and a close sets `isClosed` before it
+    /// looks here, so none slips in between: a task cancelled before its `resume()` opens no connection.
+    var openRequests = OpenRequests()
 
     /// Whether that fetch is still outstanding, and when it went out. A read landing in its range
     /// waits for it rather than connecting past bytes that are already on the wire, so this is the
@@ -4358,9 +4362,15 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         let task = sharedSessions.chunk.session.dataTask(with: request)
         task.delegate = delegate
         winCond.lock()
+        guard !isClosed, !isFullyClosed else {
+            winCond.unlock()
+            OriginRequestBudget.shared.release(tailTicket)
+            return
+        }
         tailPrefetchTask = task
         tailPrefetchInFlight = true
         tailPrefetchStartedAt = DispatchTime.now()
+        delegate.openRequest = openRequests.begin()
         winCond.unlock()
         task.resume()
         // Issue AND outcome, because "no outcome line" and "never issued" are different findings and
@@ -4447,6 +4457,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         targetedTailPrefetchInFlight = true
         targetedTailPrefetchStart = start
         targetedTailPrefetchStartedAt = DispatchTime.now()
+        delegate.openRequest = openRequests.begin()
         winCond.unlock()
         task.resume()
         EngineLog.emit("[AVIOReader] \(label) seekhead tail prefetch issued bytes=\(start)-\(total - 1)",
@@ -5291,6 +5302,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         }
 
         let transfer: any PersistentTransfer
+        var pushedDelegate: PersistentReadDelegate?
         if heldConnectionEnabled {
             transfer = HeldSourceConnection(
                 url: request.url ?? requestURLForBudget,
@@ -5300,6 +5312,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 label: label,
                 generation: generation,
                 ticket: ticket,
+                openRequests: openRequests,
                 delegate: self
             )
         } else {
@@ -5313,6 +5326,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             )
             let task = (persistentRequestSession ?? sharedSessions.persistent.session).dataTask(with: request)
             task.delegate = delegate
+            pushedDelegate = delegate
             transfer = task
         }
 
@@ -5338,6 +5352,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             return
         }
         activeTransfer = transfer
+        // Under the lock: a close() that finds the transfer installed also finds its request counted.
+        pushedDelegate?.openRequest = openRequests.begin()
         winCond.unlock()
 
         transfer.startTransfer()
@@ -6457,7 +6473,13 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             guard !scope.isStopped else { return }
             self?.recordResolvedURL($0)
         }
-        guard scope.resume(task) else { task.cancel(); return -1 }
+        delegate.openRequest = openRequests.begin()
+        if isClosed { task.cancel() }   // see `openRequests`
+        guard scope.resume(task) else {
+            task.cancel()
+            delegate.openRequest?.end()
+            return -1
+        }
         defer { scope.remove(task) }
         let outcome = Self.awaitSignal(completion, budget: remaining(), pollInterval: 0.05,
             shouldAbort: { [weak self] in scope.isStopped || self?.isClosed != false })
@@ -6521,6 +6543,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         delegate.onResolved = { [weak self] resolved in
             self?.recordResolvedURL(resolved)
         }
+        delegate.openRequest = openRequests.begin()
+        if isClosed { task.cancel() }   // see `openRequests`
         task.resume()
 
         // Bound + make abortable: still extraction caps this at its small budget so a
@@ -6884,6 +6908,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         delegate.onResolved = { [weak self] resolved in
             self?.recordResolvedURL(resolved)
         }
+        delegate.openRequest = openRequests.begin()
+        if isClosed { task.cancel() }   // see `openRequests`
         task.resume()
 
         // Poll for close / read-interrupt / read-deadline so a superseded or torn-down read
@@ -7478,6 +7504,7 @@ private final class PersistentReadDelegate: EngineTLS.TaskDelegate, URLSessionDa
         sourceTrace?.completed(task: task, error: error)
         releaseTicket()
         reader?.persistentConnectionEnded(error: error, generation: generation)
+        openRequest?.end()
     }
 
     /// #377: the reporter's open question was whether a per-session connection cap can do anything
@@ -7596,6 +7623,7 @@ private final class ChunkFetchDelegate: EngineTLS.TaskDelegate, URLSessionDataDe
         sourceTrace?.completed(task: task, error: error)
         self.error = error
         onCompletion?(response as? HTTPURLResponse)
+        openRequest?.end()
     }
 }
 
@@ -7646,6 +7674,7 @@ private final class ProbeDelegate: EngineTLS.TaskDelegate, URLSessionDataDelegat
         sourceTrace?.completed(task: task, error: error)
         self.error = error
         onCompletion?(response)
+        openRequest?.end()
     }
 }
 
@@ -7845,6 +7874,7 @@ private final class TailPrefetchDelegate: EngineTLS.TaskDelegate, URLSessionData
         let outcome = self.outcome(error: error)
         onOutcome?(outcome)
         onOutcome = nil
+        openRequest?.end()
     }
 
     private func outcome(error: Error?) -> Outcome {
