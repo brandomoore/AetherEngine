@@ -94,6 +94,7 @@ enum AVFoundationOffMain {
     static func read<Refs, T: Sendable>(
         _ refs: Refs,
         timeout: TimeInterval,
+        isolation: isolated (any Actor)? = #isolation,
         _ body: @escaping @Sendable (Refs) -> T
     ) async -> T? {
         let boxed = UncheckedRefs(refs: refs)

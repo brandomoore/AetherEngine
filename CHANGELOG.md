@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- **Keep playback controls responsive when the audio renderer is slow.** The software player
+  now checks for renderer failure and collects audio diagnostics off the main thread.
+
 - **Keep the Apple TV controls responsive while HDMI passthrough starts.** Asking the audio server
   for a channel count or sample rate could freeze the interface for several seconds. The engine
   now negotiates off the main thread and orders those changes with stop and the next load.
