@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- **Play live sources whose audio and video clocks start far apart (PR #1533 by @moofone).** Streams stamped minutes apart, or on
+  either side of a 33-bit wrap, now start together instead of rebuffering every second.
+
 - **Show live H.264 closed captions in the right order while local rewind is on.** The rewind buffer dropped
   each packet's decode time, so captions on channels with B-frames came out in decode order with their
   letters scrambled. The buffer now keeps the decode time.
