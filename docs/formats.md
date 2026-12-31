@@ -42,7 +42,7 @@ The audio columns describe the native path. The software host decodes every trac
 
 | Codec | Plays? | Route | Notes |
 | --- | --- | --- | --- |
-| H.264, progressive | Yes | Native | Software where VideoToolbox lacks the profile (High 4:2:2 / 4:4:4 / High 10), and High 4:2:2 / 4:4:4 on tvOS VOD ([why](#high-profiles-without-a-hardware-decoder)) |
+| H.264, progressive | Yes | Native | Software where VideoToolbox lacks the profile (High 4:2:2 / 4:4:4 / High 10), High 4:2:2 / 4:4:4 on tvOS VOD, High 4:4:4 on iOS VOD ([why](#high-profiles-without-a-hardware-decoder)), and open-GOP VOD on the Apple TV 4K (1st generation) ([why](#open-gop-h264-on-the-apple-tv-4k-1st-generation)) |
 | H.264, interlaced | Yes | Software, deinterlaced | On VOD the field order is checked first; progressive content goes back to native ([Interlaced H.264](#interlaced-h264)) |
 | H.264 MVC (3D Blu-ray, both views in one track) | Base view, 2D | Software | [3D Blu-ray MVC](#3d-blu-ray-mvc) |
 | HEVC Main / Main 10 | Yes | Native | HEVC Rext (4:2:2 / 4:4:4 / 12-bit) goes software where VideoToolbox has no decoder for it, and 8-bit under PQ on tvOS VOD ([why](#high-profiles-without-a-hardware-decoder)) |
@@ -51,6 +51,7 @@ The audio columns describe the native path. The software host decodes every trac
 | AV1 High / Professional | Yes | Software | Apple's AV1 hardware decodes Main only |
 | VP9 | Yes | Software | VideoToolbox for profiles 0 and 2 (4:2:0), libavcodec otherwise ([VP9 and VP8](#vp9-and-vp8)) |
 | VP8, MPEG-2, MPEG-4 Part 2 (XviD / DivX), VC-1 | Yes | Software | |
+| VVC (H.266) | Yes | Software | CPU only: Apple has no VVC decoder. 1080p24 needs about four busy threads on a 2019 Intel laptop, 4K has not been tried |
 | WMV1 / 2 / 3, MS-MPEG4 v1 / 2 / 3 | Yes | Software | FFmpegBuild 2.4.3 and later |
 | FLV1 (Sorenson Spark), VP6 | Yes | Software | FFmpegBuild 3.2.0 and later |
 | RealVideo 1 to 4, H.263, Theora | Yes | Software | FFmpegBuild 3.8.0 and later |
@@ -78,7 +79,7 @@ The audio columns describe the native path. The software host decodes every trac
 | Codec | Plays? | Route (native path) | Notes |
 | --- | --- | --- | --- |
 | AAC-LC, HE-AAC / HE-AACv2 | Yes | Stream copy | LATM / LOAS, HE-AAC without an AudioSpecificConfig (live ADTS), and a layout in a PCE bridge |
-| AC-3, E-AC-3, E-AC-3 JOC (Atmos) | Yes | Stream copy | JOC reaches HDMI as Dolby MAT 2.0 ([Dolby Atmos](#dolby-atmos)) |
+| AC-3, E-AC-3, E-AC-3 JOC (Atmos) | Yes | Stream copy | JOC reaches HDMI as Dolby MAT 2.0 ([Dolby Atmos](#dolby-atmos)); E-AC-3 with fewer than six blocks per syncframe bridges |
 | FLAC, ALAC | Yes | Stream copy | FLAC with `min_blocksize` below 192 bridges; FLAC in a layout FLAC cannot label in fMP4 (7.1(wide) and others) goes out as PCM |
 | TrueHD, MLP, DTS, DTS-HD MA | Yes | Bridge | Atmos objects and DTS:X heights only with `objectAudioRendering` and its trait ([TrueHD Atmos](#truehd-atmos-with-heights), [DTS:X](#dtsx-with-heights)) |
 | MP3, MP2, MPEG-1 Layer I, Opus, Vorbis | Yes | Bridge | |
@@ -156,6 +157,8 @@ So an origin that turned AVPlayer away with a user-agent filter or a per-token c
 **Live `m3u8` on the loopback path** (#363). The raw live path reads bytes, not playlists. So for an `.m3u8` the engine builds the live ingest reader itself, and sends `LoadOptions.httpHeaders` with the playlist, every segment and every AES key. A tokenized IPTV origin checks exactly that on each request. Credential headers go only to the playlist's own origin: a segment or key on another host, or on http:// behind an https:// playlist, gets the other headers but not the token. A custom `IOReader` that hands a playlist to the raw live path gets the typed `hlsPlaylistOnRawLivePath` error, because it has no playlist URL to ingest from.
 
 **Non-live `m3u8` on the loopback path** (#154). The bundled FFmpeg has no network support, so it can never demux the playlist locally, and remote HLS is AVPlayer's job anyway. On the bypass, the engine lists the stream's external WebVTT renditions (the legible `AVMediaSelectionGroup`) as `subtitleTracks`. `selectSubtitleTrack(index:)` and `clearSubtitle()` drive AVPlayer's media selection, and AVPlayer draws the cues.
+
+**Which tracks a bypass session reports.** They are read from the player item at `readyToPlay` and 2.5 s after the first `.playing`. AVPlayer can list them outside those moments, or only some of them at first. So while the video format or the audio tracks are still unknown, they are read again whenever the item's list changes.
 
 **Mis-typed playlists on the reroute** (#154). The reroute is decided by the body (`#EXTM3U`), not by the URL, so the engine tells AVFoundation what it found: the asset declares `application/vnd.apple.mpegurl` (`AVURLAssetOverrideMIMETypeKey`). A playlist behind a URL without `.m3u8` that the origin serves as `video/mp4` or `application/octet-stream` plays instead of failing with AVFoundation -11829 / -11828. A host that sets `nativeRemoteHLS` itself gets no declaration; AVFoundation types that URL as it always has.
 
@@ -254,7 +257,8 @@ Native AVPlayer path, VideoToolbox:
 | Every other video codec | The native side is an allowlist (HEVC, H.264, hardware AV1), so everything else comes here (FFmpegBuild#1). Plays only if the build has a decoder | libavcodec |
 | Interlaced H.264 | AVPlayer does not deinterlace, so 1080i / 576i broadcast would show combing (#107). Routed on the declared field order, checked against decoded frames on VOD (#232) | libavcodec + `DeinterlaceFilter` |
 | H.264 High 4:2:2 / 4:4:4 / High 10, HEVC Rext, where VideoToolbox lacks the profile | The native path reaches `readyToPlay` and renders nothing (`VTCapabilityProbe.canHardwareDecode`, VOD) | libavcodec |
-| H.264 High 4:2:2 / 4:4:4 on tvOS, VOD, without the probe | The native path shows the first picture only after tens of seconds ([High profiles without a hardware decoder](#high-profiles-without-a-hardware-decoder)) | libavcodec |
+| H.264 High 4:2:2 / 4:4:4 on tvOS and High 4:4:4 on iOS, VOD, without the probe | The native path shows the first picture only after tens of seconds, or none ([High profiles without a hardware decoder](#high-profiles-without-a-hardware-decoder)) | libavcodec |
+| H.264 up to 1080p30 whose keyframes are not all IDRs, VOD, on the Apple TV 4K (1st generation) | After a resume or a skip the sound plays and the picture waits for the next IDR ([Open-GOP H.264](#open-gop-h264-on-the-apple-tv-4k-1st-generation)) | libavcodec |
 | 8-bit HEVC under PQ on tvOS, VOD, without the probe | The native path shows the picture green ([High profiles without a hardware decoder](#high-profiles-without-a-hardware-decoder)) | VideoToolbox |
 | H.264 with both MVC stereo views in one track | VideoToolbox is handed both views in one sample and renders nothing (#435) | libavcodec (base view) |
 | Dolby Vision Profile 7 FEL, opt-in | `preferDualLayerDolbyVision` with the `DualLayerDolbyVision` trait composes both layers here ([Profile 7](#profile-7)) | VideoToolbox, both layers, plus the Metal composer |
@@ -354,17 +358,30 @@ On a seekable VOD source the engine first checks the declared field order agains
 
 #### High profiles without a hardware decoder
 
-H.264 High 4:2:2 / 4:4:4 / High-10 and HEVC Rext (4:2:2 / 4:4:4 / 12-bit), on hardware whose VideoToolbox has no decoder for the profile (Intel Macs, older Apple TV chips). On tvOS, H.264 High 4:2:2 / 4:4:4 VOD goes to software without asking (below).
+H.264 High 4:2:2 / 4:4:4 / High-10 and HEVC Rext (4:2:2 / 4:4:4 / 12-bit), on hardware whose VideoToolbox has no decoder for the profile (Intel Macs, older Apple TV chips). On tvOS, H.264 High 4:2:2 / 4:4:4 VOD goes to software without asking, and on iOS High 4:4:4 (below).
 
-AVPlayer accepts these at the HLS CODECS level and the item reaches `readyToPlay`, but the native path then renders nothing. So at load the engine tries a `VTDecompressionSession` for the exact format (`VTCapabilityProbe.canHardwareDecode`). When that fails, it routes the source to libavcodec, which decodes it (#2). Apple Silicon has hardware decoders for all of these and keeps them native, except H.264 4:2:2 / 4:4:4 on tvOS.
+AVPlayer accepts these at the HLS CODECS level and the item reaches `readyToPlay`, but the native path then renders nothing. So at load the engine tries a `VTDecompressionSession` for the exact format (`VTCapabilityProbe.canHardwareDecode`). When that fails, it routes the source to libavcodec, which decodes it (#2). Apple Silicon has hardware decoders for all of these and keeps them native, except H.264 4:2:2 / 4:4:4 on tvOS and 4:4:4 on iOS.
 
 The routing gates remember a format a hardware session was built for, for the life of the process (`VTCapabilityProbe.routingVerdict`, keyed on codec, profile, level, pixel format, size and config record). A refusal is never remembered: it can be passing (the probe taken while the panel switches, AE#348), and the load asks again. Within one load the Dolby Vision dual-layer gate asks once. Before, a Profile 7 load built up to four throwaway sessions on the main actor. The software host still probes for itself, because it opens a decoder with no software fallback.
 
-**H.264 4:2:2 and 4:4:4 VOD on tvOS go to software without the probe.** There VideoToolbox builds a session for the config record, so the probe answers yes, but the item does not show a picture for a long time. Measured on an Apple TV 4K with H.264 High 4:4:4 Predictive at 720x406: `readyToPlay` and playing, and the first picture 33.5 s later. libavcodec decodes the same file in real time. So on tvOS H.264 whose pixel format is 4:2:2 or 4:4:4 routes to libavcodec ahead of the probe. The pixel format decides, not the profile number: x264 writes High 4:4:4 Predictive (244) for lossless 4:2:0 too, and that plays natively. Only when the probe found no pixel format do profiles 122 (High 4:2:2), 244 (High 4:4:4 Predictive) and 44 (CAVLC 4:4:4 Intra) stand in. Only the Apple TV was measured, so iOS, macOS and visionOS keep the probe's answer. An unknown profile without a pixel format changes nothing. The rule runs inside the same gate as the probe, which H.264 consults on VOD only (`consultsUndecodableFormatGate`), so a live H.264 4:4:4 channel on tvOS still takes the native path; a live measurement is needed before the rule covers it. With `softwarePathHardwareDecode` on, these streams still decode on the CPU there, since the hwaccel would hand them back to the same hardware decoder.
+**H.264 4:2:2 and 4:4:4 VOD on tvOS go to software without the probe.** There VideoToolbox builds a session for the config record, so the probe answers yes, but the item does not show a picture for a long time. Measured on an Apple TV 4K with H.264 High 4:4:4 Predictive at 720x406: `readyToPlay` and playing, and the first picture 33.5 s later. libavcodec decodes the same file in real time. So on tvOS H.264 whose pixel format is 4:2:2 or 4:4:4 routes to libavcodec ahead of the probe. The pixel format decides, not the profile number: x264 writes High 4:4:4 Predictive (244) for lossless 4:2:0 too, and that plays natively. Only when the probe found no pixel format do profiles 122 (High 4:2:2), 244 (High 4:4:4 Predictive) and 44 (CAVLC 4:4:4 Intra) stand in. On iOS the rule covers 4:4:4 alone. Measured on an iPhone SE (A13, iOS 17.5) with the same kind of file: the probe answers yes, the item is `readyToPlay`, no picture came in 13 s, and a decode session given the first pictures refused them with -12909. H.264 4:2:2 plays natively on that phone. macOS, Mac Catalyst and visionOS keep the probe's answer. An unknown profile without a pixel format changes nothing. The rule runs inside the same gate as the probe, which H.264 consults on VOD only (`consultsUndecodableFormatGate`), so a live H.264 4:4:4 channel on tvOS or iOS still takes the native path; a live measurement is needed before the rule covers it. With `softwarePathHardwareDecode` on, these streams still decode on the CPU there, since the hwaccel would hand them back to the same hardware decoder.
 
 **8-bit HEVC under PQ goes to software on tvOS, without the probe.** The probe answers yes and AVPlayer plays the file, but the whole picture is green: the luma is right and the chroma is lost ([measurements](measurements.md#8-bit-hevc-under-pq-on-tvos)). On the software host VideoToolbox still decodes it, and the colours are right. That host asks VideoToolbox for 10-bit buffers under every HDR transfer. That this is what keeps the chroma is inferred from the code: the depth of the delivered buffers was not measured. This is for on-demand sources only, like the rest of the gate. HLG was not measured and stays native, and so do iOS and macOS, where the same file is right (`nativeRendersEightBitPQ`). Dolby Vision Profile 5 stays native. The title loses what only AVPlayer gives, such as Atmos as a copied stream and native subtitle renditions.
 
 The probe only judges a config record that carries its parameter sets out of band (in the record itself). A source with in-band VPS/SPS/PPS only (`hev1`, `numOfArrays = 0`) gives VideoToolbox no SPS to build a session from. A failed session there says nothing about hardware support, so those sources keep the native path (AetherPlayer#2).
+
+#### Open-GOP H.264 on the Apple TV 4K (1st generation)
+
+On this Apple TV (A10X) an on-demand H.264 file with open GOPs plays on the software path. Every other device keeps it native.
+
+An IDR is a keyframe that clears everything before it, so any decoder can start there. Blu-ray films have only a few of them, about 12 s apart in the one sample we could count. Between them they use ordinary I pictures with a recovery point message, which containers also list as keyframes. Most Apple hardware starts on those. On the A10X the sound started and the picture stood still or stayed black until a later keyframe, for up to 17 s after a resume ([measurements](measurements.md#h264-resumes-without-a-picture-on-the-a10x)).
+
+- **The check.** At load the engine reads the first keyframes of the file, at most four, and stops after about 12 MB or 2 s (`H264EntryPointProbe`). One that is no IDR sends the film to software. Only IDRs, or a sample that ended too early, keep the native path.
+- **Who is asked.** Only `AppleTV6,2`, only seekable VOD up to 1080p and 30 fps, and only when nothing else has already chosen the software path. No other device reads anything extra.
+- **Decoding.** libavcodec on the CPU, even with `softwarePathHardwareDecode` on, because the hwaccel would ask the same decoder again.
+- **The limits.** A file that opens with four IDRs and has open GOPs later is not recognised and keeps the native path. So does 1080p50, 1080p60 and 2160p, because nobody has measured whether the A10X decodes those on the CPU in time. Switching to another title of a disc opened through a custom reader does not check the new title.
+
+The log says `H.264 entry points: openEntry(atKeyframe: 2)` and names the route it took.
 
 #### 3D Blu-ray MVC
 
@@ -385,7 +402,7 @@ Interlaced sources (DVD-rip MPEG-2, SD / HD broadcast H.264) are deinterlaced th
 
 The GPU filter is `bwdif_videotoolbox`, a Metal port of bwdif from FFmpegBuild, so the GPU path and the CPU fallback deinterlace with the same algorithm (AE#1102). Moving text is the one difference, see below. The two paths still differ in cadence (the GPU runs at field rate by default, the CPU at frame rate) and the GPU path converts to 4:2:0 first.
 
-**Tickers (AE#1413).** bwdif keeps a sample that looks unchanged between the neighboring frames. The inside of a letter looks unchanged too when a news ticker moves by one letter stem per field, and bwdif then tears the text. The GPU filters run with `strict_still=1`: a sample is still only if the samples beside it in the row are unchanged as well. A still picture stays exact. The CPU fallback has no such option.
+**Tickers (AE#1413).** bwdif keeps a sample that looks unchanged between the neighboring frames. The inside of a letter looks unchanged too when a news ticker moves by one letter stem per field, and bwdif then tears the text. Above 576 lines the GPU filters run with `strict_still=1`: a sample is still only if the samples beside it in the row are unchanged as well. 480i and 576i run without it. On real and on compressed SD video it gained no more than about 0.1 dB, so they save its GPU time. A still picture stays exact. The CPU fallback has no such option.
 
 When the linked FFmpegBuild has no `bwdif_videotoolbox`, or its graph fails to build, the engine uses FFmpeg's `yadif_videotoolbox` instead. A GPU graph that errors while it runs falls back to the CPU (with the decomb opt-in below, a failed `bwdecomb_videotoolbox` goes to `bwdif_videotoolbox` first). `$sourceVideoStreamFormat`'s `deinterlace.filter` names the one that runs.
 
@@ -399,6 +416,7 @@ bwdecomb is bwdif plus a check per 16x16 block. Where a block's two fields come 
 - **Which devices.** Only a GPU of the Apple7 family (A14 and later, so Apple TV 4K from the 3rd generation) or a Mac (Mac2 family). The filter's kernels sum with a SIMD-group reduction that older GPUs do not have. Elsewhere the option changes nothing.
 - **Fallback.** A build without the filter, an older GPU, a graph that fails to build, or one that errors while running all go to `bwdif_videotoolbox`. A missing filter or an older GPU is logged once as `[Deinterlace] decomb asked for, but ...; the usual GPU deinterlacer runs instead`. A decomb error does not count toward the three graph errors after which frames go out as decoded. The CPU fallback stays bwdif.
 - **Cost.** On the reporter's Apple TVs (FFmpegBuild 4.1.3), a 1080i frame held the decoder thread for 19.4 ms on an A15 (bwdif 14.4 ms) and 15.5 ms on an A19 (bwdif 12.0 ms), out of 33.4 ms, with no dropped frames. FFmpegBuild 4.2.1 cuts the filter's GPU time per field by 29 to 47% on an M1 Max with the same output, and 4.2.2 takes another 8 to 12% off at 1080i NV12. On an Apple TV neither gain is measured yet. `[Deinterlace] timing` shows it per device.
+- **Tickers.** Since FFmpegBuild 4.5.0 (AE#1501) a tile that moves looks two columns further to each side before it takes a sample for still, so repeating letters are not torn. The check for combing after a weave is stricter too. The picture changes with both, in the filter's default settings the engine uses.
 - **Gain.** On the reporter's nine broadcast windows of the whole-picture kind, 5.0 dB PSNR over bwdif on average, up to 15.9 dB. On true interlace it is bwdif's output or within 0.001 dB.
 
 It stays off by default in the engine, so a host decides. Sodalite turns it on from 1.2, after the reporter compared it with bwdif on A15 and A19 Apple TVs.
@@ -459,6 +477,7 @@ Some files carry timestamps or bitstreams that a player would show wrongly. The 
 | A video sample whose NAL chain overruns it, or confirmed HEVC with an incomplete two-byte NAL header (AE#561, #960) | Cuts an overlong chain at its last complete NAL; removes incomplete HEVC headers while preserving valid NALs, dropping a sample with no complete header. A CoreMedia refusal that still happens rebuilds the session on the software path, once | None, or software decode | [architecture › A video sample whose NAL chain overruns it](architecture-native.md#a-video-sample-whose-nal-chain-overruns-it) |
 | HEVC coded 3840x2176 and cropped to 2160 by a conformance window, on tvOS. An Apple TV (AppleTV18,1, tvOS 27.2.1) restarts when its hardware decoder gets this SPS | On AppleTV18 and later, sets the window's offsets to zero in the init segment and in the in-band SPS of every sample, and crops the 16 padding lines with a `clap` box instead (`HEVCConformanceCrop`). Older models keep the window | None, hardware decode stays | [Below](#hevc-coded-3840x2176-and-cropped-to-2160) |
 | HDR (PQ, HLG or Dolby Vision) whose MP4 crops the picture with a `clap` box, such as a 2.40:1 film stored as 3840x2160 with a `clap` of 3840x1600. AVFoundation squeezes the whole frame into the `clap` instead of cropping | Leaves the crop out of the init segment, so the full frame plays with its bars (`MP4SegmentMuxer.dropsSourceCleanAperture`). SDR, and a crop of 16 lines or less, keeps the `clap` | Black bars show that the `clap` would have hidden | [Below](#hdr-with-a-clap-crop) |
+| Constant-rate Matroska on the software path (AE#1466). Its whole-millisecond timestamps make a 23.976 fps film step 41 and 42 ms | Shows each frame at its exact time, at most 1 ms earlier than the file says | None | [architecture › Even frame times](architecture-software.md#even-frame-times) |
 | 24p film stamped with 2:3 pulldown times, 50 and 33 ms per frame (Sodalite#236) | Puts each frame on its 24p slot on the native route (`PulldownCadenceRetimer`) | None | [architecture › 2:3 pulldown timing on 24p film](architecture-native.md#23-pulldown-timing-on-24p-film) |
 | Dolby Vision where some frames carry no RPU (a remux that lost the RPU and enhancement layer on 11 of every 24 frames). Apple's DV decoder drops such a frame and every frame that references it, so the picture moved once a second | Appends the last RPU seen to each frame without one, after the Profile 7 conversion (`DoviRpuGapFiller`). Frames before the first RPU, and from a keyframe without one on, are left alone | None, the stream stays Dolby Vision. A frame right after a cut can carry the previous frame's trims | [Below](#dolby-vision-frames-without-an-rpu) |
 | A Dolby Vision Profile 7 or 8 record over a stream that carries no RPU at all (a remux that dropped the RPU and enhancement layer but kept the container's record, AE#1310). Served as Dolby Vision, AVPlayer never presents a frame | Peeks the first video packets at load. When eight go by without an RPU, the session plays the base layer, the same route as `dolbyVisionHandling = .baseLayerOnly` | None, the peeked packets go to playback. A genuine source stops at its first packet | [Below](#a-dolby-vision-record-with-no-rpu-in-the-stream) |
@@ -606,6 +625,14 @@ An HDR master playlist is only served when the panel is ready for it. Otherwise 
 `DisplayCriteriaController` sends the HDMI content-frame-rate and dynamic-range hint through `AVDisplayManager` before the first segment is fetched. So the TV's handshake is already under way by the time `AVPlayer` is ready to render. (For why this ordering is mandatory on tvOS, see [guide › tvOS host setup](guide.md#tvos-host-setup).)
 
 **Frame rate is required (#130).** An HDR master also needs a known source frame rate. When AVPlayer parses the master, it drops a `VIDEO-RANGE=PQ`/`HLG` variant that has no `FRAME-RATE` attribute, and fails the item with `-1002` without ever fetching the media playlist. (SDR variants are accepted without it.) The manifest frame rate comes from the probe's `avg_frame_rate`, with `r_frame_rate` as the fallback. A source where both are unset (some live MPEG-TS ingests) goes media-direct instead of serving a master AVPlayer would provably reject.
+
+**48p is asked for as 60 Hz.** An Apple TV has no 48 Hz mode for Match Frame Rate, [Apple lists 24, 25, 30, 50 and 60](https://support.apple.com/102277). A request for 48 Hz is not rounded, tvOS starts no switch at all, and the HDR half of the request is lost with it. So the engine asks for 59.94 Hz for a 47.952 fps title and for 60 Hz for a 48 fps one.
+
+- Measured before the change: an HDR10 film at 47.952 fps stayed on 50 Hz SDR, on an Apple TV 4K (3rd generation, tvOS 27.3.1) that does switch for 23.976 fps titles.
+- Every frame is shown, and one in four stays for two refreshes, so motion is slightly less even than at a true 48 Hz.
+- The published rates do not change: `SourceProbe.videoFrameRate` reads 48, `sourceVideoFrameRate` the exact rate.
+- This covers the criteria the engine writes. With `displayCriteriaOwner = .avKit` or a host as the writer, the engine has no say in the rate.
+- Not yet checked on a TV with the new rate.
 
 #### Per-mode capability table
 
@@ -918,6 +945,49 @@ HDR10+ metadata (ST 2094-40) stays in the HEVC bitstream as user-data-registered
 
 See [whole-probe limits and cancellation](api.md#whole-probe-limits-and-cancellation) for bounded source reads.
 
+### HDR10+ to Dolby Vision
+
+`LoadOptions.convertsHDR10PlusToDolbyVision` plays an HDR10+ film as Dolby Vision. It is for a TV that has Dolby Vision and no HDR10+ (LG, Sony, most projectors). Such a TV ignores the HDR10+ and shows the film as plain HDR10, with one static grade from start to end. Off by default. Built by @stoleneggplant.
+
+**On a TV.** On an Apple TV 4K (A19, tvOS 27.3.1) with 4K SDR as its format and Match Dynamic Range on, a Philips 65OLED810/12 switches to Dolby Vision for an HDR10+ title. The picture looks right, also across scene changes, and by eye no different from the same title played as HDR10+ by the AIOStreams app for Android TV on the TV itself. This TV supports HDR10+ too; one without it has not been tried. The generated metadata is checked against dovi_tool.
+
+**What the engine sends.** Dolby Vision Profile 8.1, on the same route as a film that has it on disc (`hvc1`, `dvvC`, `SUPPLEMENTAL-CODECS="dvh1.08.LL/db1p"`, Dolby Vision display criteria).
+
+- The picture data is unchanged, and the HDR10+ stays in it.
+- Each picture gets one RPU, Dolby Vision's metadata unit, as its last NAL unit (before an end of sequence unit). The I-frame playlist carries them too.
+- The Dolby Vision level comes from the size and frame rate, by FFmpeg's table (`dv_levels[]` in `libavcodec/dovi_rpuenc.c`).
+
+**What is carried over.** The brightness of each scene, not the creative intent. The HDR10+ tone curves (Bezier) are not translated. The mapping is the one of [`dovi_tool generate --hdr10plus-json`](https://github.com/quietvoid/dovi_tool), and libdovi writes the RPUs.
+
+| Dolby Vision | Taken from |
+| --- | --- |
+| Level 1 maximum | The HDR10+ peak, the largest value of its distribution |
+| Level 1 average | `average_maxrgb` |
+| Level 1 minimum | Always 0 |
+| Level 6 | The static HDR10 metadata (mastering display, MaxCLL, MaxFALL), from the container or the first pictures. 1000 and 0.0001 cd/m² when the file states none |
+| Level 9 | The mastering primaries, when they are one of Dolby's predefined sets |
+
+Level 1 is clamped for CM v4.0 as dovi_tool clamps it.
+
+- **A picture without HDR10+** keeps the values of its scene. Before the first HDR10+ picture the static metadata is used.
+- **Scene cuts.** A picture opens a scene when its Level 1 differs from the picture shown just before it. Packets arrive in decode order, so an anchor picture can be marked as well. That is a refresh inside a scene with equal values, and changes nothing.
+
+**When it applies.** The decision falls at load, before the display is asked for a mode, so all of these have to hold:
+
+- The display presents Dolby Vision.
+- The source is HEVC with PQ and has no Dolby Vision of its own, neither in the container nor in the first pictures.
+- One of the first eight video packets carries HDR10+. They are read on the load's own connection and then played.
+- The session is VOD on the native path.
+- `dolbyVisionHandling` is not `.baseLayerOnly` and `hdr10PlusHandling` is not `.strip`.
+
+The log says which one failed (`convertsHDR10PlusToDolbyVision: not converting, ...`).
+
+**With bitstream passthrough the conversion does not happen.** Audio sent as a bitstream plays on the software path, and only the native path writes the RPUs. The film then plays as its HDR10+ source, on a display that was already switched to Dolby Vision. The same goes for every other session that ends up on the software path after the display was asked.
+
+**What a host sees.** `videoFormat` reads `.dolbyVision`, `sourceVideoFormat` keeps what the file carries, and `dolbyVisionConversion` reads `.hdr10PlusToProfile81`. `captureDisplayedFrame()` reads the frame the way it does for any Dolby Vision title, so a screenshot leaves the picture alone. In-place rebuilds keep the load's decision, because they do not ask the display again. So `reloadAtCurrentPosition(applying:)` refuses to change the option.
+
+**How it was checked.** On hdr10plus_tool's test stream, a reference model of these steps and dovi_tool itself gave the same Level 1 on all 259 pictures. `HDR10PlusDolbyVisionTests` pins the Swift side to that model and reads the RPUs back with libdovi.
+
 ### HDR Vivid (CUVA) dynamic metadata
 
 HDR Vivid (CUVA T/UWA 005.1) is built to be backward compatible: the base layer is plain HLG or PQ in BT.2020, and its dynamic metadata is an optional registered T.35 SEI on top (country 0x26, provider 0x0004, oriented code 0x0005).
@@ -950,6 +1020,7 @@ Stream-copy exceptions:
 - **HE-AAC / HE-AACv2** stream-copy when the source carries an AudioSpecificConfig (any movie container), and bridge only without one (live ADTS / MPEG-TS, where a synthesized ASC would mis-signal SBR).
 - **LATM/LOAS-framed AAC** (DVB broadcast framing) always bridges.
 - **AAC whose AudioSpecificConfig says `channelConfiguration` 0** bridges (AE#1047). That value means the channel layout sits in a Program Config Element (PCE), which FFmpeg's AAC encoder writes for any layout without a standard number, such as 6.0. CoreMedia refuses the record and the item fails with `-11829` / `-12848`. Relabelling it with a standard number opens the item but plays silence, because the PCE's element order no longer matches. libavcodec reads the PCE, so the bridge plays it.
+- **E-AC-3 with short syncframes** bridges (AE#1465). A normal syncframe holds six audio blocks (1,536 samples), a short one holds one, two or three. fMP4 puts six blocks into one sample, so a short-frame track gets several syncframes per sample, and in an HLS stream Apple's decoder refuses that: the item fails with `-11855`. (AVPlayer plays the same track from an audio-only MP4, so that route is unchanged.) A track above 1,024 kbps at 48 kHz is always built this way, unless it is split into a core and a dependent substream as on Blu-ray. The engine reads the first syncframe to find out. The bridge decodes the track, so Atmos objects in it are lost.
 - **FLAC whose `STREAMINFO` `min_blocksize` is below 192** bridges too (AE#764). CoreMedia drops a track that declares less, and hangs on frames smaller than the field claims, so such a stream cannot be copied. The bridge is bit-perfect for FLAC.
 - **FLAC in a layout CoreMedia would misplace** goes out as 24-bit PCM in its own layout, in either bridge mode (AE#1120). See [Layouts FLAC cannot label](#layouts-flac-cannot-label).
 - **Audio-only FLAC.** The same `min_blocksize` field sends an audio-only FLAC to the FFmpeg host instead of AVPlayer. So does any audio-only FLAC in the raw `flac` container, whose seeks CoreMedia misplaces (AE#946).
@@ -1108,7 +1179,7 @@ A file can hold stretches of bytes that read as zeros: a broken download, a fail
 - **Rendered object audio is filled too (AE#1414).** The object decoder counts what it is fed, so packets that never arrive move nothing there. `SpatialAudioBridge` compares each packet's time with the frames fed since the last timed one. It goes by the same quarter second and logs `AE#1414 source gap`. Up to 5 s are filled with silence. After a longer gap the encoder starts again at the new position. The software and audio-only hosts use the same bridge, so they are covered as well.
 - **Made-up times never count as a gap (AE#1366).** Some Matroska files pack many TrueHD units into one block, and only the first unit gets a time. The segment producer gives the others a time in whole ticks, which is only a guess (1 ms a step for units of 0.833 ms). It marks those packets (`SynthesizedAudioTime`), and both bridges measure gaps between the times the source gave. Before that, the guesses added up to a gap that was not there, and its silence put the sound 0.25 to 0.46 s behind the picture.
 - **Short decoder skips are filled to the sample (AE#1268).** A decoder can skip audio while its packets carry on without a gap. TrueHD does this with "Stream parameters not seen; skipping frame", and one Blu-ray remux skipped 16 stretches of 11 to 103 ms, 1.06 s in all. None reaches the quarter second above, so the bridge used to let them add up. It now fills a jump of 5 ms or more (`AudioBridge.decoderSkipMinimumSeconds`) when at least one packet since the last decoded one went in and gave no audio, and logs `AE#1268 decoder skipped`. Without such a packet a short jump is timestamp jitter (Matroska stores TrueHD times to the millisecond) and is left alone. These fills are not handed to the damaged-stretch check, because no packet was lost. The object-audio path already filled them (`SpatialAudioBridge`).
-- **Playback skips the stretch.** The producer finds the hole seconds to minutes before the playhead. When AVPlayer's clock comes within a quarter second before it, the engine seeks to the start of the next plan segment, which opens on a random-access point. A filled hole alone kept the segments on their timestamps, but played through, the frames after it refer to pictures the damage took, and the sound and subtitles still drifted slightly from the picture.
+- **Playback skips the stretch.** The producer finds the hole seconds to minutes before the playhead. When AVPlayer's clock comes within a quarter second before it, the engine seeks to the first keyframe from where the picture is back. That is the keyframe written across the gap, or, when the damage took it, the next one in the source's index. A source without a keyframe index resumes at the start of the next plan segment, which opens on a random-access point. The plan start alone is not enough: the plan merges keyframes that lie closer together than a segment, so it could be a whole segment further on, past film that is there. A filled hole alone kept the segments on their timestamps, but played through, the frames after it refer to pictures the damage took, and the sound and subtitles still drifted slightly from the picture.
 - **A folded segment is skipped too.** When the damage takes the keyframe at a plan boundary, the cutter folds that index ([Cutting segments at runtime](architecture-native.md#cutting-segments-at-runtime)). This skip is taken as soon as AVPlayer asks for the folded segment, because its request waits on it until then.
 
 **Only a stretch both tracks lost counts as damage.** Some intact files have gaps in the audio alone: Opus with DTX leaves out packets during silence, and joined files can have less audio than video at a seam. Such a gap is filled like any other hole, because left open it put the sound ahead of the picture for the rest of the segment, but playback never skips it.
@@ -1322,7 +1393,7 @@ With `LoadOptions.nativeAudioTrackMenu` on, a stock `AVPlayerViewController` lis
 
 ### Dolby Atmos
 
-EAC3+JOC packets are stream-copied through the muxer untouched, on every output route.
+EAC3+JOC packets are stream-copied through the muxer untouched, on every output route. The one exception is a track with [short syncframes](#audio), which Apple's decoder refuses as a copy.
 
 AVPlayer reads the segment and recognises JOC (Joint Object Coding, the Atmos layer of E-AC-3) from the `dec3` box's ETSI TS 103 420 extension: `flag_ec3_extension_type_a = 1` followed by `complexity_index_type_a`, the object count. The height channels that a dependent substream adds are named by that substream's `chan_loc` bits. AVPlayer then lets the downstream renderer decide:
 
@@ -1353,6 +1424,7 @@ So a stream-copied JOC session decodes its first muxed frames both ways on a sid
 
 - One object sample that is not zero decides for the objects. A healthy track decides on its first audible frame and its init stays as muxed.
 - About 1.5 s of audible core (peak at -60 dBFS or more) with every object sample at zero decides that the objects are silent. The init then goes out without `flag_ec3_extension_type_a` and `complexity_index_type_a`, and the track plays as its 5.1 core without Atmos.
+- Both decodes write 8 channels (7.1). In stereo the converter can leave out centre dialogue, so the probe can mistake audible objects for silence.
 - Anything else, a quiet opening that lasts 20 s of frames, no `ec+3` decoder, a decode error, keeps the extension, as every session did before.
 
 The first request for the init waits up to 1.5 s for that decision, and only a track that has not decided by then pays it. The form served first holds for the whole session, versioned inits included. When a probe had frames and its `ec+3` decoder still did not open by then, it stops, and later sessions in the process wait only 0.3 s until a probe opens the decoder again. Up to eight frames that fail to decode are skipped. On macOS the object decoder exists only once the process registered it, so the probe starts `AtmosDecoderPrimer`. The decoders are released as soon as the probe has decided.
@@ -1361,7 +1433,7 @@ When the init went out without the extension, `activeAudioDecoder` reads `Stream
 
 Two gaps remain. A verdict that lands after the init went out (a quiet opening or resume point that lasts past the wait) cannot change a VOD session, whose playlist is fixed. And the software host's compressed JOC route (`SoftwareEAC3Passthrough`, `objectAudioRendering` or the Profile 7 FEL route) hands the renderer the same object decoder without this check.
 
-Not verified on tvOS. There the change only touches a track whose objects the system decodes to silence anyway, but whether a receiver behind HDMI passthrough would have played it with its own decoder is not known.
+With the 7.1 check, a healthy track kept Atmos on tvOS 26.6.1. A track with truly silent objects has yet to be tested there. It is still unclear whether a receiver using its own decoder over HDMI passthrough could play objects that tvOS decodes as silence.
 
 **`dec3` / `dac3` from Matroska.** Matroska CodecPrivate does not usually carry the pre-parsed `dec3` / `dac3` box content the mov muxer needs at `avformat_write_header` time. So the muxer is configured with `+delay_moov` (alongside `+empty_moov+default_base_moof+frag_custom`):
 
@@ -2176,6 +2248,23 @@ The media never moves: AVPlayer still fetches A/V straight from the origin, whic
 - **The picked sidecar is fetched first.** Fills run one at a time, because each one can be an extraction the server runs from the file it is transcoding. Only the picked track's fill starts at load; the others wait until the item is ready to play. A pick takes over from a running fill of another track, which resumes right after it.
 - **A `.vtt` that is asked for early is answered 404, never held.** That only happens when something else selects the rendition (AVKit's own menu, for one), so the request also moves that sidecar to the front, unless the host's own pick is still on its way. AVPlayer retries every few seconds and gets the complete file on the first retry after the decode. A long wait still costs what is measured above, which is why the engine's own select never takes this route. After such 404s AVPlayer can stop asking, so a later pick of that track deselects and reselects it to make AVPlayer fetch it again. A sidecar that could not be read is served empty at once.
 
+#### Timing of the bypass renditions
+
+The engine writes the origin's timestamp offset into the subtitle file, so each line shows with its picture (AE#1463).
+
+**Why it is needed.** AVPlayer places a WebVTT cue by the timestamps inside the media segments. Many MPEG-TS transcodes do not start those at 0: ffmpeg with `-copyts -max_delay 5000000` starts them at 10 s. Jellyfin, Plex and Silo transcodes were all measured there. Without a note about that in the file, every line shows 10 s early.
+
+**What the engine does.**
+
+- When AVPlayer asks for the master and it names one variant, the engine reads the first 128 KB of the segment playback opens on. AVPlayer needs that segment first anyway, and the request carries AVPlayer's own User-Agent, because Jellyfin starts a second transcode for a different one.
+- It takes the first video timestamp (the PES PTS in MPEG-TS, `tfdt` in fMP4) and subtracts the segment's place in the playlist.
+- The result goes into the file as `X-TIMESTAMP-MAP`. The cue times stay as they are.
+- A picked rendition waits for this as it waits for its sidecar, for 20 s at most.
+
+**When the file stays without the note.** The offset is under 0.1 s or negative, the master names several variants, the playlist is encrypted or uses byte ranges, the server sets a cookie with its playlist, or the segment cannot be read. With several variants the engine cannot know which one AVPlayer picks, and asking a transcoder for the wrong one would start a job nobody watches. A negative offset usually means the server restarted its transcode at the keyframe before the segment's slot. The lines are then right already, and the engine measures how far the clock leads instead ([`sourceTime` on `nativeRemoteHLS`](api.md#sourcetime-on-nativeremotehls)).
+
+**Known limit (AE#763).** An MPEG-TS origin that has both, an offset and a restart at an earlier keyframe, still shows its lines early: by the length of the restart gap, or by the offset where the gap is longer.
+
 ### Track selection by language preference
 
 `LoadOptions` can seed the initial audio and subtitle tracks from an ordered language preference. It is resolved from the engine's single probe, so a host honors a saved preference without a separate pre-probe or a post-load reload.
@@ -2361,6 +2450,8 @@ When AVPlayer rejects the served master, the engine reloads the bare media playl
 - `-11848` for an SDR-parked panel,
 - `-1002` when every variant was filtered at master parse time.
 
+On the `nativeRemoteHLS` bypass the engine mounts the variant behind the origin's master instead, for the first two codes only: `-1002` can mean a bad address there. See [guide.md › Which route a remote HLS source takes](guide.md#which-route-a-remote-hls-source-takes).
+
 A VOD session comes back where the refused item was placed (after a stage-2 recovery reload, that is the recovered position, not the session's first start). A live session rejoins at the edge instead of replaying its stale start position.
 
 So HDR / DV on an SDR external display plays from the media playlist, and the `SUBTITLES` renditions do not travel there. This is an AVKit limitation: forcing `VIDEO-RANGE=SDR` does not fool the external-display compatibility gate, which checks the real `colr` / codec, not the manifest string.
@@ -2447,8 +2538,8 @@ A track whose container marks it hearing impaired gets `CHARACTERISTICS="public.
 The recommended host pattern for PiP / AirPlay:
 
 1. Observe `$nativeSubtitleRenditionAvailable` (wait for the first cues to be ready before activating).
-2. On entering PiP / AirPlay / external display: call `setNativeSubtitleRendering(true)` (or resolve the ordinal yourself via `setNativeSubtitleSelected(track:)`), and hide the host overlay. A wireless AirPlay receiver is covered even without that call: the engine raises the request itself when the host has not, since the overlay cannot reach a receiver, and withdraws its own request when the receiver lets go (AE#955). A host call takes over either way.
-3. On leaving: call `setNativeSubtitleRendering(false)` and re-enable the host overlay.
+2. On entering PiP / AirPlay / external display: call `setNativeSubtitleRendering(true)` (or resolve the ordinal yourself via `setNativeSubtitleSelected(track:)`), and hide the host overlay. A wireless AirPlay receiver (AE#955) and the window of a `PictureInPictureSession` (AE#1485) are covered even without that call, since the overlay cannot reach them. The engine raises a request of its own for each and withdraws it when that display ends.
+3. On leaving: call `setNativeSubtitleRendering(false)` and re-enable the host overlay. This withdraws only the host's request. A receiver that still shows the picture keeps its subtitles.
 
 This avoids double subtitles during inline playback (where the host overlay is already painting them), and makes sure the user sees subtitles the moment the stream is mirrored or sent to PiP.
 
@@ -2748,6 +2839,8 @@ A live HLS upstream can be ingested directly via `HLSLiveIngestReader` (a public
 
   The last row is the viewer's own network more often than not. A satellite link handing over (airplane Wi-Fi) goes silent for 10 to 15 s and then carries on, and the 12 s budget used to end such a channel just before it resumed. A tune, any 5xx, and origin-side transport errors (such as `cannotConnectToHost` or TLS failures) keep 12 s, so a channel that is dead at tune still fails over fast. The cost sits mid-stream: an origin that stops answering without refusing (it times out) or a CDN host that stops resolving looks like a lost link, so it takes the 28 s too before the host's fallback gets a turn. A reader the live reopen builds starts over at 12 s. On the native path the stall ladder can retune before the 28 s run out ([Architecture › A stall while AVPlayer waits on the loopback](architecture-native.md#a-stall-while-avplayer-waits-on-the-loopback)).
 
+- **A playlist that stops growing.** The ingest ends with `ingestStalled` when several refreshes in a row bring no new segment. The refreshes are paced by the last segment, and the limit lasts as long as it would behind the longest listed one, so a short last segment does not end a feed whose next segment is long. It also follows how much the playlist listed at a time in its last three growths, at least 6 s until it knows three and never more than 10 s. So 2 s segments that a packager cuts out of 6 s ones, and lists three together, do not end the feed between two batches.
+
 #### fMP4 segments (`EXT-X-MAP`)
 
 A playlist with `EXT-X-MAP` carries fMP4 (CMAF) segments. The ingest hands the demuxer one byte stream: the init section (`ftyp` + `moov`), then every segment (`moof` + `mdat`). FFmpeg's `mp4` demuxer reads it.
@@ -2854,6 +2947,22 @@ Measured through `aetherctl play --live` on a live-paced synthetic channel, medi
 - This skips content identification for the discarded track. Tracks missing the descriptor FFmpeg needs stay `bin_data`. Tracks FFmpeg identifies from their descriptors, such as DTS, AC-3, teletext and DVB subtitles, keep their usual handling.
 
 Measured with `aetherctl play --live` on a synthetic channel shaped like the report (HEVC Main 10 720p59.94, two AC-4 tracks, one caption track whose first packet comes before the first picture), paced at 7.3 Mbit/s. Before, the analysis had not finished after 40 s and 36 MB. After, it took 366 ms and 329 KB, and the session played.
+
+### Discontinuities in a live MPEG-TS source
+
+A live MPEG-TS source is one long connection, and what it carries can break off and start again inside it: the clock restarts or steps, an audio stream stops or disappears, packets are lost, or the connection is replaced by one that resumes in the past. It happens at a file boundary on a channel made of files, and in the middle of a program on an ordinary linear channel. What the engine does:
+
+- **The clock restarts near zero.** The native path keeps one continuous timeline and reopens the source only when the source really repeats itself. See [the native path](architecture-native.md#a-live-mpeg-ts-clock-that-starts-again-from-zero). The software path folds the step ([the fold](architecture-software.md#timestamp-jumps-the-discontinuity-fold)).
+- **The played audio stream is absent after the restart.** The next program can carry fewer audio streams than the one before, or its sound on another one. The native path moves its audio track to a stream of the same format that carries on. The software path switches to another track it keeps, in place, also to a stream that first appears behind the restart. Both go back to the chosen track once it delivers steadily again. Both ask the host for a fresh session (`liveSourceReset`) when the sound is on a stream they cannot take. See [the native path](architecture-native.md#a-played-audio-stream-that-is-absent-after-a-clock-step) and [the software path](architecture-software.md#a-played-audio-stream-that-is-absent-after-a-clock-step).
+- **Sound and picture cross the step apart.** The old program's sound can end a second before its picture, and the new program's sound can begin seconds after its picture. Each stream keeps its place against the other: the native path moves the audio track by what the picture moved by, and the software fold puts a stream that reads next to the other one on that stream's offset.
+- **libavformat takes its correction back.** libavformat reads the restart as a 33-bit wrap and adds 2^33 ticks. Minutes later, once the source's own time passes the session's wrap reference, it stops, and every timestamp steps back by exactly 2^33 ticks (95443.7 s) with nothing in the stream to cause it. Both paths treat that as one more step. On the software path each stored audio track finds the step by itself, so none of them lands a step away in the DVR ring.
+- **The clock steps a few seconds ahead in the middle of a program.** No flag announces it and nothing is missing, or a burst of every stream was lost. Written out as it is, the step is a hole: picture and sound stand still for its length. The native path closes it when both streams make the step ([the native path](architecture-native.md#a-clock-that-steps-a-few-seconds-ahead)). The software path folds it ([the fold](architecture-software.md#timestamp-jumps-the-discontinuity-fold)).
+- **The clock steps a few seconds back while the program carries on.** The native path rebases from 1.5 s. The software path folds the step by the same threshold, instead of dropping pictures until the timestamps have caught up. It does not for 30 s after a new connection, where a step back can be a repeat.
+- **The sound behind a backward step equals the sound before it.** Silence and a steady tone repeat bit for bit, and a step by a whole number of audio frames puts them on the same timestamps. The replay guard no longer takes that for the source sending itself again when the pictures are new.
+- **The connection resumes in the past.** The new connection sends packets again that were already played. Both paths remove exact repeats ([the native path](architecture-native.md#exact-overlap-after-a-live-source-reconnect)), on the native path also when the sound is bridged. That includes a connection that is replaced just after a clock restart and resumes in the program before it.
+- **A live HLS channel airs one recording over and over.** Every round is an exact repeat with the same timestamps, behind an `EXT-X-DISCONTINUITY`. On the software path that announcement clears what the replay guard remembers, so the round plays. Each announcement holds for one step back. It expires after 60 s of source clock and 32 MiB of packets without one. The seam the reader marks itself after it lost its place in the playlist does not count, because media can really arrive twice there.
+
+**Reproducing them.** [`Probes/LiveTSDiscontinuities`](../Probes/LiveTSDiscontinuities/README.md) holds a loopback channel server and a generator for small synthetic clips, with one `aetherctl` command per case and the log lines to look for.
 
 ### Live AC-3 that changes layout
 

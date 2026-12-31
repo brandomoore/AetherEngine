@@ -374,6 +374,8 @@ The run ends at the first hole or at the first segment that does not count. That
 
 The pump parks only when the run reaches at least 8 segments past its head, or the last plan index (the provider's forward-wait window). When the consumer plays past the run's end, the provider restarts a producer there.
 
+That needs the provider to know where the active producer is. It resets the write front (`resetHighWaterForRestart`) and moves its anchor for every restart it fires. A restart the engine fires itself, such as the revive after a read error or a wedge recovery, does both when it runs (`noteEngineRestart`, `performRestart`, AE#1494). A queued one that a newer seek drops moves nothing. Before that, a revive below a deep band kept the dead producer's front, the evicted segment counted as on its way, and playback froze there with the source healthy.
+
 The park lets go only for a gap in those 8 segments that the consumer has not reached yet. The provider waits on the active producer for an index that close to its restart point instead of restarting, so nobody else would fill it. A gap behind the consumer is an eviction behind the playhead, and cutting there would pull the band through a second time.
 
 The reader's open window still drains after the pump parks, a few MB in the measurements. On a 597 MB file resumed at 300 s and rewound to 0, the source traffic after the seek fell from 569 MB to 301 MB, and the 0 to 300 s stretch that had never been fetched is about 298 MB of that.
@@ -412,7 +414,7 @@ Measured with `aetherctl play` on a 300 s 1080p file at 15 Mbps with 10 s GOPs, 
 - The fresh reopen after a wedged restart skips `find_stream_info`, because the session already holds saved codec configs and the segment plan.
 - Lazy native subtitle readers wait while a restart runs.
 - A native subtitle reader that fails mid-read (a transport error, not EOF) restarts under the same budget as the forward prefetcher (#231). Only a real EOF marks a whole-program store finished. When the budget runs out the store is marked failed and serves what it has, so a truncated file is never taken for a complete one.
-- The first producer of a resumed session anchors directly at the resume segment, instead of producing seg0 into an immediate teardown.
+- The first producer of a resumed session anchors directly at the resume segment, instead of producing seg0 into an immediate teardown. With `LoadOptions.resumeSnapBackSeconds`, a keyframe-indexed VOD load can move the initial mount (and startup, AirPlay, and subtitle anchors) back to that segment's keyframe when the gap is within the configured tolerance; rebuilds (`reloadAtCurrentPosition`) keep the exact position.
 - With nothing in the cache, a request at the producer's anchor or up to 2 segments past it waits for that producer (a cold start). A request below the anchor restarts at once, because a producer never writes below where it was anchored.
 
 **Holes in the cache.** Scrubbing leaves retained bands of segments with gaps between them, inside the cache's stored min/max index range. So an index inside that range is no proof the segment exists. A fetch inside the range waits (2 s) only when the active producer's forward march actually covers the requested index. Otherwise it restarts at once (#129).
@@ -547,6 +549,16 @@ When a VOD pump dies (a read error, a refused credential renewed by the host, a 
 3. AVPlayer's rendered position.
 
 Rule 2 is what keeps a resume. Before the first frame the rendered position is still 0, so a revive during startup used to restart the producer at seg0 while AVPlayer waited for a segment near the resume point. A sequential origin is the exception: its first producer reads from byte 0 anyway, so there is no start position to keep.
+
+### A revive while the source is still down
+
+`BarrenReviveBudget` paces the read-error revives of a source that cannot be reached (AE#1496). A revive opens a fresh demuxer. While the source is down that open fails within milliseconds, the old reader is reused, serves what its window still holds, and fails again. Without a pause every revive was spent in 20 to 80 ms.
+
+A death counts as barren when the session read no byte from its source since the revive before it (`demuxerBytesFetched`). Stored segments are no measure here, because a segment cut again from bytes the reader already held is stored too. A barren death leaves `readErrorReviveGate` alone and waits 2, 4, 8, then 15 s. The stretch ends after 60 s of wall clock, and a revive that rides a whole reconnect ladder of its own uses that up as well. The aim is read when the wait is over, since playback may have gone on from the buffer.
+
+A source that does not count its bytes (a custom reader without `SourceTransferCounting`) keeps the ordinary budget.
+
+A revive is published as a seek only while a seek of the viewer is still pending. Otherwise the picture plays on from what AVPlayer holds, and `isSeeking` would be wrong.
 
 ### A stall while AVPlayer waits on the loopback
 
@@ -1011,6 +1023,7 @@ A run re-aimed just after it harvested a set leaves that set's own clear on the 
 
 - The forward prefetcher reports its own read position.
 - The pump's run begins where the producer opens or restarts, and reaches at least the playhead, since playback is rendering there.
+- On the software path that run begins at the load's start position and at every seek. The load states its start before the clock does (AE#1480). A track selected during the load otherwise opened the run at 0, and the next tick counted the whole film in front of the resume point as read.
 - A set whose ground up to the playhead is not covered cannot claim the landing (`landingWithheld=` on the delivery line), and the pass ends on the next authored set as it would have anyway.
 - A store nobody reports to has no ledger to ask (`harvestReadCheck()` is nil), so a path without coverage notes behaves exactly as it did: the landing is not withheld and holes are read from harvest order.
 
@@ -1118,9 +1131,9 @@ A paused session waits a short grace window before it tears down in the backgrou
 - Host seeks that arrive while the (re)built AVPlayer item is not yet ready are deferred (`shouldDeferHostSeek`), and the latest one replays at readiness. An early seek would clamp to 0 against empty seekable ranges and replace `load()`'s own startPosition seek.
 - Hosts observe the published `isSessionReady` to gate corrective actions (restore watchdogs, position clamps), instead of guessing readiness from `currentTime` being stuck at 0.
 
-### The loopback listener after a suspension (iOS)
+### The loopback listener after a suspension
 
-iOS shuts down the sockets of an app it suspends. The session's loopback listener is then dead, and `HLSLocalServer.ensureListening()` binds the same port again (AE#1217). It runs on `willEnterForeground`, before an AirPlay item swap, and before the engine reloads a stalled or dead item.
+iOS and tvOS shut down the sockets of an app they suspend. The session's loopback listener is then dead, and `HLSLocalServer.ensureListening()` binds the same port again (AE#1217). It runs on `willEnterForeground`, before an AirPlay item swap, and before the engine reloads a stalled or dead item.
 
 **The descriptor does not tell.** After the shutdown, `getsockname` still answers with the old port, and the accept loop's `poll` sees no connection to wake it (AE#1373). Only new connections are refused. So the check makes a non-blocking connect to `127.0.0.1` on its own port (`refusesConnections`), and only `ECONNREFUSED` counts as dead. A full backlog or a process out of descriptors does not.
 
@@ -1203,7 +1216,7 @@ The engine publishes the system Now-Playing card and answers the remote commands
 - **Tail prefetch and resumed head** ([`sourceTailPrefetchBytes`](api.md#sourcetailprefetchbytes), [`boundsResumedHeadFetch`](api.md#boundsresumedheadfetch)). An open asks for the head and, beside it, for the last 64 KB (#281). A host can raise the second for files with a large index at the end, and bound the first to 4 MB when the load resumes somewhere else. Both are set in `playbackOpenProfile`, so the probe, the loaders and the reload rebuild agree.
 
 - **Shared source bytes** ([`sharesSourceBytes`](api.md#sharessourcebytes)). How it works in detail: [the spec › As built](notes/shared-source-bytes-spec.md#as-built).
-  - **One store per load.** `SourceByteStore` (`Demuxer/`) holds the source bytes the session fetched, in 4 MiB blocks. `DemuxerOpenProfile.withSourceByteStore(_:)` hands it to the playback reader, every reopen, the subtitle forward prefetcher, the native subtitle readers, the attachment reader, the Atmos confirmation pass, the I-frame reader and `makeFrameExtractor()`.
+  - **One store per load.** `SourceByteStore` (`Demuxer/`) holds the source bytes the session fetched, in 4 MiB blocks. `DemuxerOpenProfile.withSourceByteStore(_:)` hands it to the playback reader, every reopen, the subtitle forward prefetcher, the native subtitle readers, the attachment reader, the Atmos confirmation pass, the I-frame reader and `makeFrameExtractor()`. An extractor from `makeFrameExtractor(url:)` looks the store up by URL and headers at each request (`SessionByteStoreLookup`), and gets none on a one-request origin.
   - **A plan before each request.** A reader asks the store first. Bytes it holds, or bytes another reader's connection is about to bring, come from the store (`StoreFeedTransfer`). Otherwise the reader claims the range, fetches it and writes it into the store. The pump takes a side reader's range over and never waits on it.
   - **The rank is set, not guessed.** `DemuxerOpenProfile.sourceStorePriority` makes the pump's profiles the playback reader. Every side reader is made with `asSideReader(label:)`.
   - **Fail closed.** The first response's length, strong `ETag` and `Last-Modified` key the store. A response that disagrees, or a fabricated-range origin (`RangeHonestyProbe`), empties the store and turns it off for the session.
@@ -1222,8 +1235,10 @@ These apply to the software host too: it reads through the same `AVIOReader`.
 - The bypass always mounts the AE#495 relay for such a load (`prepareRemoteHLSStandIn`), and `HLSOriginRelay` passes every media playlist it serves through `RemoteHLSTimelineGap.prefixed`. Masters stay as they are.
 - The prefix is `#EXT-X-GAP` entries of at most the target duration (a fractional one is floored) that add up to the origin to the millisecond, placed after the playlist's header tags and `EXT-X-MAP`. It adds no discontinuity and keeps `MEDIA-SEQUENCE`, so each refresh of a growing `EVENT` playlist gets the same prefix, including the first one that lists no segment yet. A forward `EXT-X-START` moves by the origin, and `EXT-X-VERSION` is raised to 8, the version that defines `EXT-X-GAP`.
 - The #316 whole-program subtitle rendition is one entry of `origin + program`, since its cues are item time already.
-- A seek below the origin never reaches AVPlayer (`timelineGapTarget`), and during `.loading` it is refused before the #178 stash, since the origin is a load option and needs no settled session; one within 0.05 s of it lands on it (`timelineSeekLanding`), and a growing stream (duration 0) is not clamped to 0. `TimelineGapObserver` watches `timeJumpedNotification` for jumps the engine did not make and reports a scrub once, 0.3 s after its last jump. Both publish `timelineGapSeek`, and neither snaps back.
-- A playlist AVPlayer opened while it still grew keeps no duration for the item's life, even after `EXT-X-ENDLIST` (measured on macOS 27). Only `seekableTimeRanges` grows. So `duration` reads `origin + stream` only for a load that found the playlist finished.
+- A seek below the origin never reaches AVPlayer (`timelineGapTarget`), and during `.loading` it is refused before the #178 stash, since the origin is a load option and needs no settled session; one within 0.05 s of it lands on it (`timelineSeekLanding`), and a growing stream (duration 0) is not clamped to 0 but to the listed end (next bullet). `TimelineGapObserver` watches `timeJumpedNotification` for jumps the engine did not make and reports a scrub once, 0.3 s after its last jump. Both publish `timelineGapSeek`, and neither snaps back.
+- The listed end is the end of the range the item reports as seekable plus its `recommendedTimeOffsetFromLive`, because AVPlayer keeps that range a hold-back short of the playlist (6 s with 2 s segments) and still plays and lands seeks in between. The bound is never below the playhead, which can catch up with the last refresh.
+- The engine's `duration` stays 0 for a playlist opened while it still grew, even after `EXT-X-ENDLIST`, because the host reads it once, at `readyToPlay`. So `duration` reads `origin + stream` only for a load that found the playlist finished.
+- The item itself does get a finite duration after `EXT-X-ENDLIST`, and its seekable range then reaches the real end (measured on macOS, PR #1475). `recommendedTimeOffsetFromLive` still reads 6 s there, so the hold-back counts only while the item has no duration.
 - `HLSOriginRelay.stop()` sets a flag under the lock its fetches create tasks under, so a request still in flight when the relay stops fails with a 502 instead of creating a task on the invalidated session, which raises an uncaught exception.
 
 ## Shared outputs and the display switch
@@ -1316,7 +1331,7 @@ A session with a DVR window keeps its place: there the held position is rewind t
 
 ### Exact overlap after a live source reconnect
 
-After a reconnect a live source often re-sends media the engine already has. On the single-demuxer stream-copy path the engine removes that overlap only on proof.
+After a reconnect a live source often re-sends media the engine already has. On the single-demuxer path the engine removes that overlap only on proof.
 
 **Proof of replay.**
 
@@ -1329,17 +1344,29 @@ After a reconnect a live source often re-sends media the engine already has. On 
 - A short unmatched run that includes the first packet of either track is quarantined, within a bounded source-time interval and a bounded unmatched-packet count per track.
 - Before any exact match on a track, the first unmatched timestamp anchors that bound.
 - Untimed packets stay under the producer's overall byte/packet limits and the source watchdog.
+- A damaged picture at the end of a program is let go when the next program starts on a lower clock. Held across that step, it gave the next overlap an end in the old program's time, and every packet was held until the clock came by there again.
 - Later exact matches, or crossing that track's old frontier, complete the interval. Discarding a candidate with gaps also requires distinct matching timestamps on every participating track.
 - Prolonged divergence, EOF, a read failure, or the scan limits still interrupt a confirmed prefix without forwarding it.
 - A short unconfirmed programme boundary keeps normal discontinuity handling.
 - A source clock reset with different content is never classified as replay on its timestamps alone.
+
+**A new connection that starts before a clock restart.** A connection that is replaced shortly after a clock restart can resume in the program before it, on that program's clock, and then cross the restart a second time. The guard above only looks behind the current clock position and starts over at every restart, so the end of the old program and the start of the new one played again. `LiveProgramReplayFilter` sits in front of it, on both paths:
+
+- It logs `historySeconds` of what was read, per stream and in read order, by timestamps modulo 2^33 and SHA-256. libavformat can present one source time with or without its wrap correction.
+- A repeat is that log read a second time. The filter finds the place where the new connection landed and only moves forward from there, so every match lies behind the one before it. The log has an end, and so has a repeat.
+- A source that airs the same file again sends the same packets as one that steps back. When the newest keyframe has aired before at the same source time, less than `loopSeconds` ago, the source is looping and nothing is dropped. And an origin sends what is past in one piece: when the repeat runs less than `minimumPace` times faster than live over `paceSeconds`, it is let go.
+- It acts only within `reconnectWindowSeconds` of a replaced connection (`AVIOReader.liveConnectionReplacedAt`), and only until that connection has delivered `maximumOutgoingPictures` new pictures. A file that comes again later is left alone. The time counts from the new connection's first byte, not from the request.
+- A packet that lands in an earlier program starts a check. Two pictures have to match exactly before anything is dropped. Until then every packet is held, for at most `checkSeconds`, and all of them go on when the proof does not come. A landing in the program being read is the guard's matter, unless another stream has crossed the restart already: the connection can be cut before one whole picture of the new program was read.
+- A picture of the repeat that is not in the log is held together with what follows it. The next match proves the first connection had lost it. Without one for `missingSeconds` it is other media, and all of it goes on.
+- A producer that takes over from another one gets the log up to the last packet that was used. What comes behind the filter sees one continuous stream and one restart. The log line is `[LiveReplay] the new connection resumed in the program before the last clock restart`.
 
 **Reopen.** A supported source reopens inside the same cache. Its fresh producer receives the bounded history of accepted packets and the source frontiers.
 
 - A seek, channel change or independent load starts without that history.
 - The failed socket is retired before the replacement opens.
 - Changed track layouts ask for fresh host negotiation.
-- Bridged audio and separate side-audio sources are excluded from paired replay recognition.
+- Bridged audio takes part. The guard reads the source's packets before the bridge, with the source's timestamps and payload, so the encoder's own clock plays no role. It used to be excluded, and a session with MPEG-1 Layer II or HE-AAC sound showed the overlap again. With bridged audio the guard looks for a replay only behind a new connection, because a short file that airs over and over repeats itself exactly too.
+- Separate side-audio sources are excluded from paired replay recognition, because they have a clock of their own.
 
 **Watchdog and host retry.**
 
@@ -1375,6 +1402,43 @@ Live packet admission also protects the outgoing transport boundary: the last pa
 **Limits.** The lookahead covers sparse-video cadence as well as the bounded source interval. The held-video packet count is capped, and it and the source interval bound the lookahead. The transport and no-cut watchdog deadlines handle a source that stops delivering.
 
 **Tests.** Encoded long-GOP H.264/AAC replay tests decode both the admitted software packets and the remuxed fragments, and compare every picture with the original.
+
+### A live MPEG-TS clock that starts again from zero
+
+A live MPEG-TS source can start its clock again near zero on the connection it holds and carry on with new media. It happens at a file boundary on a channel made of files, and in the middle of a program when the origin's encoder or muxer starts again. libavformat reads the step back as a 33-bit wrap and adds 2^33 ticks, so the media after the restart arrives about 26.5 hours ahead. An origin that restarted its stream and sends media again looks the same in the timestamps (#405). The pictures tell the two apart.
+
+- **The check.** The timeline is rebased in place at once, and `LiveClockRestartCheck` compares the next `followedKeyframes` video keyframes with the latest ones the pump accepted, by SHA-256. Three different ones in a row that repeat three played in a row before the restart are a replay: the pump ends with `sourceReplay`, as before. Anything else is new media, and the session carries on without reopening the source. The log line is `live source clock restart on video`.
+- **Why three.** One keyframe alone proves nothing, because files often open on the same black picture or station ident. Neither does a still picture. Its keyframes are all the same, or two that alternate, because x264 flips `idr_pic_id` on every IDR. Keyframes behind the restart are never compared with each other. In a real replay the first keyframes can be unknown, when the origin starts before the place where the session joined.
+- **Where the sound lands.** One transport stream stamps picture and sound from one clock. So the audio track moves by exactly what the picture moved by (`sharedClockAudioShift`). The first audio packet behind the step used to be snapped onto the step. When the new program's sound starts after its picture, or the producer follows another stream a few seconds in, that pulled the sound ahead of the picture by the wait, for the rest of the session. A stream that first appears behind the restart reads one 33-bit wrap below the streams read before it, and is matched with that taken into account. Sound more than a minute from its picture (`maximumSharedClockSeconds`) has a clock of its own and is snapped onto the step. A source that announces its discontinuities (HLS ingest) can carry ad creatives whose sound has a clock of its own. There the picture's step counts only when it puts the sound within `announcedSharedClockSeconds` of the picture, and any other sound is snapped onto the step.
+- **Audio never decides.** Silent frames repeat byte for byte, so an audio packet that crosses the restart is rebased and the picture is waited for.
+- **When the correction ends.** libavformat stops adding 2^33 once the source's own time passes the session's wrap reference, which is the first timestamp the demuxer read minus 60 s. That is a second step, backwards, and it is rebased like any other.
+- **The no-cut watchdog.** `NoCutStallWatchdog` reads how much video time a window covered from its first and last picture. Across a clock step that difference is the step, and a backward one read as a cutter that is fed and cannot cut. The time is now counted on each side of the step (`noteVideoSeam`).
+- **The limit.** A real replay shows two keyframe intervals again before it is recognized. A file that opens on three different keyframes in a row of the file before it is still taken for a replay, and the source is reopened as before.
+
+### A clock that steps a few seconds ahead
+
+A live MPEG-TS clock can step a few seconds ahead in the middle of a program, with no discontinuity flag and nothing missing. A burst of every stream lost on the way looks the same: both streams resume the same distance ahead. The pump rebases a forward step only from `discontinuityThresholdSeconds` on, so a shorter one was written out as it came, and AVPlayer stood still for its length, picture and sound.
+
+- **Both streams, or one.** A gap in one stream alone must stay: the other stream plays on through it, and closing it would leave the two apart for good. `LiveShortJumpCheck` tells the cases apart by what the other stream does next. It makes the same step within its next packets, or it plays on for `playedOnSeconds`. That is counted from where the first stream left, because a broadcast sends its picture a second or more ahead of the sound.
+- **Decided before it is written.** The pump cannot take a rebase back once a packet is in a segment. So on a step of `LiveShortJumpCheck.shortestSeconds` or more in one stream it reads ahead, up to `maximumLookaheadPackets`, until the other stream has answered or the one that jumped has run on for `longestWaitSeconds`. The packets it read stay queued and reach the pump in their order.
+- **Then the usual rebase.** A step both streams make is rebased like a long one: the timeline carries on, the segment is cut with `EXT-X-DISCONTINUITY`, and the sound moves by what the picture moved by. The log line is `live source clock jumps N s ahead in both streams`.
+- **Lost media.** After a burst loss the hole is closed the same way. The pictures between the end of the loss and the next keyframe cannot be decoded, so the picture still waits for that keyframe while the sound plays on.
+- **Where it applies.** A live source with one clock, sound, and no announced discontinuities. An HLS ingest announces its own.
+
+### A played audio stream that is absent after a clock step
+
+Behind a clock restart the next program can carry other audio streams than the one before: two tracks first and then only one of them, or the sound on a new PID. The producer used to read only the stream it bound at the open. A session bound to the missing one cut every later segment without sound.
+
+- **Every audio stream stays readable.** On a live source that does not announce its discontinuities the producer no longer discards the audio streams it did not bind, so `considerAudioFollow` (AE#996) sees them. The no-cut watchdog does not count their packets, because they say nothing about how fast the source delivers what is written.
+- **Which stream can take over.** One whose packets fit the track as it was written. Stream-copied ADTS AAC is compared frame by frame with the track's AudioSpecificConfig, as before. On a source that does not announce its discontinuities, a bridged track and a stream-copied track in another codec take a stream the demuxer reads the same codec, sample rate, channel count and profile for. Stream copy also needs the same bit rate.
+- **Only behind a clock step.** A stream the source had beside the bound one takes over when the picture has crossed a clock step the bound one has not followed, the bound one has been silent for `audioFollowBesideSilenceSeconds` of video, and the other one has delivered `audioFollowBesidePackets` packets in that time. Without a step the bound stream is only pausing, however long that takes. The end of libavformat's 33-bit wrap correction is no step of the source and does not count. A stream the demuxer adds in the middle of the session is followed as before (AE#996).
+- **The closest one first.** A stream in another language, an untagged one beside a tagged one, and an audio description wait `audioFollowOtherLanguageSilenceSeconds`, so a plain stream in the bound one's language goes first.
+- **Back to the choice.** The stream the producer was opened with is the choice of the viewer or the host, and no move changes it. While another one stands in, the track goes back as soon as the chosen stream has delivered `audioFollowBesidePackets` packets next to the picture without a gap of `audioFollowSilenceSeconds`, or `audioFollowSeamPackets` behind a clock step the stand-in has not followed. That needs no step.
+- **No sound twice.** A bridge plays everything it is fed back to back, so a repeated piece would push all later sound behind the picture. After a move, packets of the new stream that overlap what the bridge was already fed, by up to `discontinuityBackwardThresholdSeconds`, are left out. A hole between the two is handed to the bridge as a jump, or all later sound would play early. Behind a clock step nothing is repeated, so the check ends there.
+- **Short steps.** Behind a step of a few seconds the old program's last sound is close to the picture too. A packet counts as next to the picture only within half the step, at most 10 s (`nextToThePictureSeconds`). The first packet of the new stream takes over the step the old one never followed (`audioOwesClockStep`), even when its time is close to where the old one ended.
+- **A new producer** (a reopen, a rebuilt muxer) starts on the chosen stream again and is told whether that one is behind a clock step (`LiveChosenAudioState`), so it moves again instead of staying silent.
+- **No stream fits.** When the picture has crossed a clock step, the bound stream stays silent for `audioLostSilenceSeconds` and another audio stream delivers that the track cannot take, the pump ends with `audioStreamLost` and the engine publishes `liveSourceReset`. A fresh session probes the source as it is by then. Its connection can start before the restart, because an origin sends its backlog first, and then it loses the sound again within seconds. The engine remembers when it last asked (`LiveAudioLossSpacing`), and such a session keeps running until `LiveAudioLossSpacing.seconds` have passed: a host counts a second request that comes sooner as a channel that keeps failing. A source that announces its discontinuities (HLS ingest) is left as it was: an ad on a PID of its own ends by itself.
+- **What the host sees.** `activeAudioTrackIndex` names the stream the track carries, a few seconds before it is heard, because the producer runs ahead of the playhead. The engine keeps the choice beside it (`chosenAudioTrackIndex`), and a rebuild of the session opens the choice. A pick of the stand-in makes it the choice. A pick of the track that is already chosen changes nothing: the session goes back to it by itself. The log line is `audio follows the source to stream N`.
 
 ### Native video output diagnostics
 

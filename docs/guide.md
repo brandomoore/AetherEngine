@@ -23,7 +23,7 @@ import AetherEngine
 import SwiftUI
 
 struct PlayerScreen: View {
-    let player: AetherEngine   // one engine for the app's lifetime: `try AetherEngine()`
+    let player: AetherEngine   // one engine for the app's lifetime: `AetherEngine()`
     let videoURL: URL
 
     var body: some View {
@@ -79,7 +79,7 @@ A `CancellationError` out of `load()` is not a failure. It means a newer load re
 player.play()
 player.pause()
 player.togglePlayPause()
-player.setRate(1.5)        // clamped to player.maxSupportedRate (2x native video, 3x software video and audio-only)
+player.setRate(1.5)        // clamped to player.maxSupportedRate (2x native video, 3x software video and audio-only); $playbackRate publishes it
 await player.seek(to: 120)
 player.stop()
 ```
@@ -443,7 +443,7 @@ Details in [api.md › forceDolbyVisionOnNonDVDisplay](api.md#forcedolbyvisionon
 
 If your app calls `stop()` between items, use `stop(resetDisplayCriteria: false)` for the same result ([#128](https://github.com/superuser404notfound/AetherEngine/pull/128)). The plain `stop()` returns the TV to its default mode, which is right when leaving playback for the app UI.
 
-Audio-only sessions and hosts that turned the engine's criteria off clear leftover criteria automatically.
+Audio-only sessions and hosts that turned the engine's criteria off clear leftover criteria automatically, including on remote HLS. On an engine-owned remote HLS session there is no probe up front, so the engine acts once AVPlayer reports the format: HDR writes criteria, and SDR clears what the previous title left behind.
 
 ### Who owns the audio session
 
@@ -638,6 +638,7 @@ For most remote HLS you do not choose the route; the engine does. This table sho
 | A standard remote `master.m3u8` (for example a Jellyfin live channel) with `LoadOptions.nativeRemoteHLS` | Goes straight to AVPlayer, skipping the demuxer probe and the loopback server. AVPlayer handles the live edge and reconnects. |
 | A live master that advertises HEVC (or Dolby Vision / AV1) but delivers MPEG-TS | Rerouted onto the live ingest (#168) |
 | A live `nativeRemoteHLS` bypass that the origin refuses (HTTP 401 / 403) | Handed to the live ingest (#363) |
+| A `nativeRemoteHLS` master the display refuses (`-11868` or `-11848`, for example HDR10 on an external screen) | Its highest-bandwidth variant that carries its own sound is mounted in place, once. The master's subtitles leave the track list. Without such a variant, or behind a relay or a master that carries host sidecars, the session ends with `.masterPlaylistRejected` (#98) |
 | A live remote `m3u8` on the default (loopback) path | Rerouted onto the live ingest (#363) |
 | A non-live remote `m3u8` on the default (loopback) path | Rerouted onto the AVPlayer bypass (#154) |
 | A finished MPEG-TS playlist AVPlayer refuses, or one loaded with `preferredDecodePath: .software` | Played on the software host from the seekable TS ingest, seeks included (AE#990) |

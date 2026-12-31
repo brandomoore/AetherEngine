@@ -38,7 +38,7 @@ struct NetworkPhaseGate {
     }
 }
 
-final class AVIOReader: AVIOProvider, @unchecked Sendable {
+final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecked Sendable {
 
     let url: URL
     /// The host declared that this origin takes one request at a time.
@@ -1133,6 +1133,39 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// the tick can read the volume of the last `connStallTimeout`. Both reset with the generation.
     private var genDeliveredBytes: Int64 = 0
     private var trickleSamples: [(at: DispatchTime, bytes: Int64)] = []
+
+    // AE#1520: a dead channel whose server answers every request with its last few hundred KB and a clean
+    // close. Each answer looks like a healthy source that closes often, so it was asked again at once,
+    // 180 times a second. All winCond-guarded.
+    /// When the last live connections started, newest last, at most `liveFloodConnections`.
+    private var liveConnectionStarts: [DispatchTime] = []
+    /// The first bytes of this connection and of the one before it.
+    private var liveConnectionHead = Data()
+    private var previousLiveConnectionHead = Data()
+    /// The ladder was charged for a flood, and nothing new has come since.
+    private var liveFloodCharged = false
+    static let liveFloodConnections = 10
+    static let liveFloodWindowSeconds = 1.0
+    static let liveConnectionHeadBytes = 16 * 1024
+
+    /// A connection that has delivered for this long is a stream, whatever came before it.
+    static let liveFloodSettledSeconds = 5.0
+
+    /// As far as this connection has come: its first chunk can be read before the rest of the head is in.
+    private var liveConnectionRepeatsLocked: Bool {
+        !liveConnectionHead.isEmpty && previousLiveConnectionHead.starts(with: liveConnectionHead)
+    }
+
+    /// Whether live connections that end after real data still have to wait: too many of them started within
+    /// a second, or the ladder already took over and the source keeps sending the same bytes. winCond held.
+    private var liveSourceFloodsLocked: Bool {
+        guard isLive, Double(lastDeliveryAt.uptimeNanoseconds &- connStartedAt.uptimeNanoseconds) / 1_000_000_000
+                < Self.liveFloodSettledSeconds else { return false }
+        if liveFloodCharged, liveConnectionRepeatsLocked { return true }
+        guard liveConnectionStarts.count >= Self.liveFloodConnections, let first = liveConnectionStarts.first,
+              let last = liveConnectionStarts.last else { return false }
+        return Double(last.uptimeNanoseconds - first.uptimeNanoseconds) / 1_000_000_000 < Self.liveFloodWindowSeconds
+    }
     /// Starved-since clock: when the consumer first blocked in the forward wait, and at which
     /// offset. It survives consecutive reads, because FFmpeg reads at most one AVIO buffer
     /// (256 KB) at a time, and a drip of 256 KB every 15 s finishes every read inside
@@ -1548,6 +1581,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// forward-only streaming mode (one unranged GET) and never issues a ranged request - no tail
     /// prefetch, no optimistic persistent open, no size probe, no detours. `fileSize` stays -1 by
     /// construction, which keeps `isStreaming` true and the pb non-seekable (#126 block below).
+    /// A live open with prefetch on is the exception: it reads through the persistent connection either way, opened once.
     let sequentialOnly: Bool
 
     /// Detour cache is VOD-only: live feeds have no meaningful random access and a
@@ -1564,6 +1598,25 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// transcode respawn (re-serves from byte 0 on re-GET, invisible at byte level).
     /// Demux-thread-only (AVIO callback executes synchronously inside av_read_frame).
     private(set) var lastUnplannedReconnectAt: Date?
+    /// When reading last went over to a new connection of a live source, for whatever reason it was replaced: the
+    /// source ended it, it broke, or this reader did. The new one starts where the source likes, often in the
+    /// past. The request goes out while bytes of the old connection are still waiting to be read, so this answers
+    /// once they are through. Demux-thread-only.
+    var liveConnectionReplacedAt: Date? {
+        if let seam = liveConnectionSeams.first {
+            winCond.lock()
+            let position = position
+            winCond.unlock()
+            if position > seam {
+                liveConnectionSeams.removeAll { position > $0 }
+                lastLiveConnectionSeamAt = Date()
+            }
+        }
+        return lastLiveConnectionSeamAt
+    }
+    /// Where each new connection starts that has not been read into yet. A short-lived one can be replaced before that.
+    private var liveConnectionSeams: [Int64] = []
+    private var lastLiveConnectionSeamAt: Date?
 
     /// Seekable-path per-chunk Range-request budget (seconds) and retry passes.
     /// Defaults preserve the historical playback/probe behaviour; still extraction
@@ -1812,7 +1865,10 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             throw AVIOReaderError.sideFetchForbidden
         }
 
-        if sequentialOnly {
+        // A live open reads through the persistent connection whatever the host declared (`read()` asks
+        // `usePersistentReader` first), so the streaming GET below would be a second connection that
+        // nothing ever consumes, opened ahead of the one that plays. Live takes the next branch.
+        if sequentialOnly, !usePersistentReader {
             // Sequential origin: the only trustworthy request shape is one unranged GET from
             // byte 0. Everything the branches below would issue on top - the suffix tail
             // prefetch, the optimistic `Range: bytes=0-` persistent open, the dedicated size
@@ -1961,6 +2017,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                Self.bodyBeginsWithMPEGTS(openPrefix) {
                 noteOpenedLiveMPEGTSPrefix(true)
             }
+            liveBodyIsMP4 = isLive && gotData && Self.bodyBeginsWithMP4(openPrefix)
+            liveBodyTypeIsPending = isLive && !gotData
             if !isLive, routesDiscMediaType, gotData {
                 let contentType = openResponseContentType
                 var discPrefix: [UInt8] = []
@@ -2161,9 +2219,30 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         // parses an index it can never rewind to, and every sample read then dies with "partial
         // file" / zero produced packets. Non-seekable pb makes moov-at-end fail cleanly at open
         // and keeps faststart files on honest sequential reads.
-        if !isLive, isStreaming, let ctx = context {
+        // A live MP4 has the same trap with no end to it: a pb that claims to seek makes the mov demuxer
+        // skip every `mdat` to look for the next box, so on a feed that never ends the open never returns.
+        if (!isLive && isStreaming) || liveBodyIsMP4, let ctx = context {
             ctx.pointee.seekable = 0
         }
+    }
+
+    /// Set at open. Such a feed is read on one connection: MP4 has no sync byte to find again, so the bytes
+    /// of another connection cannot be appended. When this one ends, the read fails and the live reopen
+    /// starts over with the new connection's own `moov`.
+    private(set) var liveBodyIsMP4 = false
+    /// The open gave up waiting for the first byte (a tuner can take longer), so the first read decides.
+    private var liveBodyTypeIsPending = false
+    /// Demux thread only.
+    private var liveMP4Boxes = LiveMP4BoxFollower()
+    var deliveredUpToSegmentBoundary: Bool { liveBodyIsMP4 && liveMP4Boxes.endedOnMediaData }
+
+    private func endLiveMP4Feed(at offset: Int64, reason: String) {
+        EngineLog.emit("[AVIOReader] \(label) live MP4 connection \(reason) at offset \(offset); not continued on another one [live source lost]", category: .demux)
+        emitNetworkPhase(.exhausted)
+    }
+
+    static func bodyBeginsWithMP4(_ prefix: [UInt8]) -> Bool {
+        prefix.count >= 8 && prefix[4..<8].elementsEqual("ftyp".utf8)
     }
 
     /// Wait for the persistent connection's first window bytes within the open policy. The response
@@ -2903,7 +2982,15 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         guard !isClosed else { return -1 }
         if isReadInterrupted { return FFmpegErr.exit }
         if readDeadlinePassedOrAborted { readDeadlineFired = true; return -1 }
-        guard let allowed = readByteBudget.allowance(size) else { return -1 }
+        guard var allowed = readByteBudget.allowance(size) else { return -1 }
+        if liveBodyTypeIsPending { allowed = min(allowed, 8) }
+        if liveBodyIsMP4 {
+            guard !liveMP4Boxes.mediaDataCameFirst else {
+                EngineLog.emit("[AVIOReader] \(label) live MP4 with an mdat ahead of its moov is a finite file; refused", category: .demux)
+                return FFmpegErr.invalidData
+            }
+            allowed = liveMP4Boxes.readLimit(allowed)
+        }
         // Check usePersistentReader before isStreaming: live feeds without
         // Content-Length must use the reconnect-capable persistent path.
         let n: Int32
@@ -2911,6 +2998,12 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         else if isStreaming { n = readStreaming(into: buf, size: allowed) }
         else { n = readSeekable(into: buf, size: allowed) }
         if n > 0 {
+            if liveBodyTypeIsPending {
+                liveBodyTypeIsPending = false
+                liveBodyIsMP4 = Self.bodyBeginsWithMP4(Array(UnsafeBufferPointer(start: buf, count: Int(n))))
+                if liveBodyIsMP4 { context?.pointee.seekable = 0 }
+            }
+            if liveBodyIsMP4 { liveMP4Boxes.consumed(UnsafeBufferPointer(start: buf, count: Int(n))) }
             // Include reads served from a retained span or detour, outside the window lock.
             sourceByteStore?.noteReadPosition(storeReaderID, offset: position)
             applyThrottle(deliveredBytes: Int(n))
@@ -3037,6 +3130,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         // slow read that sinks its time into reconnecting names it as `connect=` instead of `unaccounted=`.
         func timedReconnect(seek: Bool, at offset: Int64) {
             diag.recordReconnect()
+            if isLive, liveConnectionSeams.last != offset { liveConnectionSeams.append(offset) }
             let connectStart = DispatchTime.now()
             if seek { seekReconnect(at: offset) } else { startPersistentConnection(at: offset) }
             diag.recordConnect(ms: msSince(connectStart))
@@ -3279,6 +3373,14 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 return totalRead > 0 ? Int32(totalRead) : FFmpegErr.eof
             }
 
+            // Ahead of every branch below that connects again, whatever ended this connection.
+            if liveBodyIsMP4, connEnded || activeTransfer == nil, !windowCanServe {
+                let offset = position
+                winCond.unlock()
+                endLiveMP4Feed(at: offset, reason: "ended")
+                return totalRead > 0 ? Int32(totalRead) : FFmpegErr.eio
+            }
+
             // #220: `connEndedByBackpressure` is excluded on purpose. This reconnects at the
             // READ position, which resets winStart and drops the window, so a backpressure
             // end would re-fetch up to winHighWater of already-resident bytes on every
@@ -3313,7 +3415,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             // still reconnects here, unpaced and off the books.
             let endedUnplanned = connEnded && !connEndedAtRangeEnd && !connEndedByBackpressure
             let endedInError = endedUnplanned
-                && (!connFirstDataSeen || (isLive && genDeliveredBytes <= Self.liveTextNoticeMaxBytes))
+                && (!connFirstDataSeen || (isLive && genDeliveredBytes <= Self.liveTextNoticeMaxBytes)
+                    || liveSourceFloodsLocked)
             if activeTransfer == nil, !connEndedByBackpressure, !windowCanServe, !endedInError {
                 let target = position
                 // Free, but not always planned: a live connection that broke (transport error,
@@ -3458,7 +3561,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                     // every request with 18 B cleared the streak on each serve and was retried at
                     // backoff zero forever. `recordReconnectAndShouldGiveUp` resets it once a
                     // reconnect has really delivered.
-                    if !isLive || genDeliveredBytes > Self.liveTextNoticeMaxBytes {
+                    if !isLive || (genDeliveredBytes > Self.liveTextNoticeMaxBytes && !liveSourceFloodsLocked) {
                         unproductiveReconnects = 0  // real progress
                     }
                     rateLimitStreak = 0             // real progress clears the 429 give-up streak (#71)
@@ -3491,7 +3594,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 let frontier = winStart + Int64(window.count)
                 // A side reader that gave up on a one-request origin has nothing to refill
                 // from; a seek plans again.
-                if activeTransfer == nil, undrained <= Self.winLowWater, !storeOnlyGaveUp,
+                if activeTransfer == nil, undrained <= Self.winLowWater, !storeOnlyGaveUp, !liveBodyIsMP4,
                    isLive || fileSize <= 0 || frontier < fileSize {
                     // A live source that closed a connection itself after real data ended it on
                     // plan. Charged here, a reader that lagged its source logged every such end as a
@@ -3499,6 +3602,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                     // failed. A watchdog cancel or a transport error is not this end and stays charged.
                     let liveEndedHealthy = isLive && connEnded && connCompletedBySource
                         && connFirstDataSeen && genDeliveredBytes > Self.liveTextNoticeMaxBytes
+                        && !liveSourceFloodsLocked
                     if connEndedAtRangeEnd || connEndedByBackpressure || liveEndedHealthy {
                         refillFrom = frontier
                     } else if connEnded, Date() >= nextFaultedRefillAt {
@@ -3636,6 +3740,14 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 // stall. Its feed ends by itself when the playback reader will not bring the bytes.
                 if !signaled, waitsForPlayback { continue }
                 if !signaled {
+                    if liveBodyIsMP4 {
+                        winCond.lock()
+                        let arrived = winStart + Int64(window.count) > frontier
+                        winCond.unlock()
+                        if arrived { continue }
+                        endLiveMP4Feed(at: frontier, reason: "stalled")
+                        return totalRead > 0 ? Int32(totalRead) : FFmpegErr.eio
+                    }
                     if recordReconnectAndShouldGiveUp() {
                         EngineLog.emit("[AVIOReader] \(label) stall gave up at offset \(frontier) (\(unproductiveReconnects) unproductive)\(isLive ? " [live source lost]" : "")", category: .demux)
                         emitNetworkPhase(.exhausted)   // ladder spent; the reopen owns recovery, the source is still down (#410)
@@ -3738,6 +3850,12 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
 
     /// Intentional reconnect for a seek; clears the unproductive streak.
     private func seekReconnect(at offset: Int64) {
+        startNewReadLineage()
+        startPersistentConnection(at: offset, spillWindowToDetour: true)
+    }
+
+    /// AE#1497: see `AVIOProvider`. The streaks of a refusing origin stay, so such a one gets a single request.
+    func startNewReadLineage() {
         unproductiveReconnects = 0
         bytesAtLastReconnect = cumulativeBytesFetched
         // A reposition starts a new lineage: the faulted-refill pacing belongs to the frontier
@@ -3745,14 +3863,21 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         winCond.lock()
         nextFaultedRefillAt = .distantPast
         winCond.unlock()
-        startPersistentConnection(at: offset, spillWindowToDetour: true)
     }
 
     /// Increments the unproductive-reconnect streak (resets if progress exceeded
     /// `minReconnectProgress`). Returns true when the cap is hit. Demux-thread-only.
     private func recordReconnectAndShouldGiveUp(status: Int = 0) -> Bool {
         let now = cumulativeBytesFetched
-        if now - bytesAtLastReconnect >= Self.minReconnectProgress {
+        winCond.lock()
+        let floods = liveSourceFloodsLocked
+        let repeats = liveConnectionRepeatsLocked
+        liveFloodCharged = floods
+        winCond.unlock()
+        // A flood of new bytes waits too, but it is a source that works: it never adds up to giving up.
+        if floods, !repeats {
+            unproductiveReconnects = 1
+        } else if !floods, now - bytesAtLastReconnect >= Self.minReconnectProgress {
             unproductiveReconnects = 0
         } else {
             unproductiveReconnects += 1
@@ -5175,6 +5300,11 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         throughput.resetInterval()
         lastDeliveryAt = connStartedAt       // #309: the gap is measured from here until data lands
         genDeliveredBytes = 0
+        if isLive {
+            liveConnectionStarts = (liveConnectionStarts + [connStartedAt]).suffix(Self.liveFloodConnections)
+            previousLiveConnectionHead = liveConnectionHead
+            liveConnectionHead = Data()
+        }
         trickleSamples = [(connStartedAt, 0)]
         forwardWaitSince = nil
         // `nextFaultedRefillAt` is deliberately NOT reset here. The faulted-refill ladder sets it
@@ -5681,6 +5811,9 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         let deliveryNow = DispatchTime.now()
         lastDeliveryAt = deliveryNow   // #309: the delivery-gap watchdog's only input
         genDeliveredBytes += Int64(data.count)
+        if isLive, liveConnectionHead.count < Self.liveConnectionHeadBytes {
+            liveConnectionHead.append(data.prefix(Self.liveConnectionHeadBytes - liveConnectionHead.count))
+        }
         var firstDataMs: Double? = nil
         if !connFirstDataSeen {
             connFirstDataSeen = true
@@ -5694,7 +5827,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 // Delivery is the proof that ends a faulted lineage: release the refill pacing (and
                 // a give-up latch, so an origin that recovered after the faulted ladder capped out may
                 // fault again later and deserves a fresh ladder, not `.distantFuture` forever).
-                nextFaultedRefillAt = .distantPast
+                // A flooding live source delivers every time, so there it proves nothing (AE#1520).
+                if !liveSourceFloodsLocked { nextFaultedRefillAt = .distantPast }
             }
         }
         let count = data.count

@@ -111,6 +111,18 @@ struct ProducerMarchCoverageTests {
         #expect(!provider.takeReadAheadRestart(136), "answers once")
     }
 
+    @Test("AE#1494: a segment the server sends straight from disk continues the run as well")
+    func restartAfterAFastPathHitIsReadAhead() async {
+        let cache = deviceShapedCache()
+        defer { cache.close() }
+        let recorder = Recorder()
+        let provider = makeProvider(cache: cache, recorder: recorder, producerBase: 15)
+        #expect(provider.mediaSegmentURL(at: 135) != nil)
+        #expect(await Self.onOwnThread { provider.mediaSegment(at: 136) != nil })
+        #expect(recorder.all == [136])
+        #expect(provider.takeReadAheadRestart(136))
+    }
+
     @Test("AE#1217: a restart for a jump is a scrub")
     func restartForAJumpIsAScrub() async {
         let cache = deviceShapedCache()
@@ -130,5 +142,39 @@ struct ProducerMarchCoverageTests {
         #expect(!VideoSegmentProvider.requestContinuesRun(index: 35, previous: 32))
         #expect(!VideoSegmentProvider.requestContinuesRun(index: 32, previous: 32))
         #expect(!VideoSegmentProvider.requestContinuesRun(index: 15, previous: 136))
+        // A retry of the same segment stays what its first request was.
+        #expect(VideoSegmentProvider.requestContinuesRun(index: 32, previous: 32, continuedBefore: true))
+    }
+
+    @Test("AE#1496: with two requests out, a retry of either one is no jump")
+    func retryOfAnOlderOpenRequest() {
+        var run = VideoSegmentProvider.RequestRun()
+        run.request(59)
+        run.served(59)
+        for index in [60, 61, 60, 61, 60] { run.request(index) }
+        #expect(run.continues(60) && run.continues(61))
+        // The next segment still follows the newest request, not the retried one.
+        run.served(60)
+        run.served(61)
+        run.request(63)
+        #expect(run.continues(63))
+    }
+
+    @Test("AE#1496: a jump back to a segment that was served, or left behind by another jump, stays a jump")
+    func jumpBackStaysAJump() {
+        var run = VideoSegmentProvider.RequestRun()
+        for index in [59, 60, 61] { run.request(index); run.served(index) }
+        run.request(60)
+        #expect(!run.continues(60))
+
+        var left = VideoSegmentProvider.RequestRun()
+        for index in [59, 60, 10, 60] { left.request(index) }
+        #expect(!left.continues(60))
+
+        // AVPlayer dropped 60 for 62 and played on. A jump back there is no retry.
+        var dropped = VideoSegmentProvider.RequestRun()
+        for index in [59, 60, 62, 63, 64, 65] { dropped.request(index); if index != 60 { dropped.served(index) } }
+        dropped.request(60)
+        #expect(!dropped.continues(60))
     }
 }

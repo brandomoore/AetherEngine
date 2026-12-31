@@ -112,7 +112,7 @@ struct FramePackingSEITests {
     @Test("A pending layout waits for the picture, never replaces a declaration, and dies with the session")
     @MainActor
     func publicationOrder() throws {
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { engine.stop() }
         let layout = VideoStereoLayout.sideBySide(rightViewFirst: false)
         engine.acceptFramePacking(layout)
@@ -145,9 +145,11 @@ struct FramePackingSEITests {
             ("BDMV/STREAM/00001.m2ts", try packedStream()),
             ("BDMV/STREAM/00002.m2ts", TinyTransportStreamFixture.data)
         ], preferredPlaylist: "00800.mpls")
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { engine.stop() }
-        var options = LoadOptions()
+        // Paused: the message sits on the clip's key picture. Playing, a busy machine is past it by the time of a
+        // reload, which then has nothing left to sample.
+        var options = LoadOptions(autoplay: false)
         options.preferredDecodePath = .software
         options.stereoPresentation = .mono
         let layout = VideoStereoLayout.sideBySide(rightViewFirst: false)

@@ -138,20 +138,24 @@ struct ItemSwapStillTests {
     func playingCapture() async throws {
         let file = try await Self.fixtureURL()
         defer { try? FileManager.default.removeItem(at: file) }
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { engine.stop() }
-        _ = try await engine.load(url: file)
+        // Started here, not by the load: the clip has 4 s, and a runner that came back later than that found
+        // it over. A quarter speed stretches it to 16 s of wall clock.
+        _ = try await engine.load(url: file, options: LoadOptions(autoplay: false))
         let host = try #require(engine.nativeHost)
-        try await waitFor { host.isVideoReadyForDisplay }
-        #expect(engine.state == .playing)
-        // A quarter speed stretches the 4 s clip to 16 s of wall clock: a starved CI run (132 s for
-        // this test) reached `.ended` before the read, which then had no item to vend from.
-        engine.setRate(0.25)
-        // "Playing" means the item's clock moves. A starved media server can hold it at 0 with the
-        // rate set and `timeControlStatus` playing (a full all-traits run beside four other AVPlayer
-        // processes: 15 s at t=0.000, no frame decoded, so no output could vend one). That is the
-        // player not starting, not the capture failing, so the test waits for it first.
-        try await waitFor { host.avPlayer.currentTime().seconds > 0 }
+        // Two CI runs sat out the limit in here without saying where (AE#1325).
+        var step = "first frame"
+        do {
+            try await waitFor { host.isVideoReadyForDisplay }
+            engine.setRate(0.25)
+            engine.play()
+            step = "clock moves"
+            try await waitFor { host.avPlayer.currentTime().seconds > 0 }
+        } catch {
+            Issue.record("stopped at \"\(step)\": \(engine.state), \(Self.playerReading(host))")
+            throw error
+        }
         // A playing item needs ~300 ms before a fresh output sees a frame (measured here); the
         // rebuild pauses first for that reason, but the playing read still has to work. The timeout
         // only has to catch an output that never vends: 2 s ran out once in a starved CI run (this
@@ -174,7 +178,7 @@ struct ItemSwapStillTests {
     func pausedCapture() async throws {
         let file = try await Self.fixtureURL()
         defer { try? FileManager.default.removeItem(at: file) }
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { engine.stop() }
         _ = try await engine.load(url: file)
         let host = try #require(engine.nativeHost)
@@ -192,7 +196,7 @@ struct ItemSwapStillTests {
     func rebuildHoldsThePicture() async throws {
         let file = try await Self.fixtureURL()
         defer { try? FileManager.default.removeItem(at: file) }
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { engine.stop() }
         // The 0.5 s default is a UI budget. Full suite runs missed it ("no frame from the outgoing
         // picture"); whether the swap holds is the question here, so the read gets the most allowed.
@@ -228,13 +232,14 @@ struct ItemSwapStillTests {
     func stopReleasesTheHold() async throws {
         let file = try await Self.fixtureURL()
         defer { try? FileManager.default.removeItem(at: file) }
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         let view = AetherPlayerView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
         engine.bind(view: view)
         _ = try await engine.load(url: file)
         let host = try #require(engine.nativeHost)
         try await waitFor { host.isVideoReadyForDisplay }
         engine.pause()
+        engine.heldPictureFrameWaitSeconds = AetherEngine.heldPictureDolbyVisionBudgetSeconds
         await engine.holdPictureAcrossItemSwap()
         #expect(view.isHoldingStill)
         engine.stop()
@@ -250,7 +255,8 @@ struct ItemSwapStillTests {
     func stillViewCarriesTheHold() async throws {
         let file = try await Self.fixtureURL()
         defer { try? FileManager.default.removeItem(at: file) }
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
+        engine.heldPictureFrameWaitSeconds = AetherEngine.heldPictureDolbyVisionBudgetSeconds
         defer { engine.stop() }
         let still = AetherStillView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
         engine.bindStillView(still)
@@ -281,7 +287,7 @@ struct ItemSwapStillTests {
     func noSurfaceIsLogged() async throws {
         let file = try await Self.fixtureURL()
         defer { try? FileManager.default.removeItem(at: file) }
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { engine.stop() }
         _ = try await engine.load(url: file)
         let host = try #require(engine.nativeHost)
@@ -296,7 +302,7 @@ struct ItemSwapStillTests {
     func stillViewWinsAndUnbindReleases() async throws {
         let file = try await Self.fixtureURL()
         defer { try? FileManager.default.removeItem(at: file) }
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { engine.stop() }
         let view = AetherPlayerView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
         let still = AetherStillView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
@@ -322,7 +328,7 @@ struct ItemSwapStillTests {
         #expect(AetherEngine.heldPictureFrameWait(seconds: -1) == .zero)
         #expect(AetherEngine.heldPictureFrameWait(seconds: .nan) == .zero)
         #expect(AetherEngine.heldPictureFrameWait(seconds: .infinity) == .zero)
-        #expect(try AetherEngine().heldPictureFrameWaitSeconds == 0.5)
+        #expect(AetherEngine().heldPictureFrameWaitSeconds == 0.5)
     }
 
     @Test("a huge wait is capped, and after an empty read the next one only probes")
@@ -338,7 +344,7 @@ struct ItemSwapStillTests {
     func hitClearsTheMiss() async throws {
         let file = try await Self.fixtureURL()
         defer { try? FileManager.default.removeItem(at: file) }
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { engine.stop() }
         let view = AetherPlayerView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
         engine.bind(view: view)
@@ -363,7 +369,7 @@ struct ItemSwapStillTests {
     func zeroWaitHoldsNothing() async throws {
         let file = try await Self.fixtureURL()
         defer { try? FileManager.default.removeItem(at: file) }
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { engine.stop() }
         let view = AetherPlayerView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
         engine.bind(view: view)
@@ -417,7 +423,7 @@ struct ItemSwapStillTests {
     func softwareRebuildHoldsThePicture() async throws {
         let file = try await Self.fixtureURL()
         defer { try? FileManager.default.removeItem(at: file) }
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { engine.stop() }
         let view = AetherPlayerView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
         engine.bind(view: view)
@@ -462,7 +468,7 @@ struct ItemSwapStillTests {
     @Test("a Profile 5 title holds a reshaped still",
           .enabled(if: FileManager.default.fileExists(atPath: ItemSwapStillTests.profile5URL.path)))
     func profile5HoldsAReshapedStill() async throws {
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { engine.stop() }
         let view = AetherPlayerView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
         engine.bind(view: view)
@@ -491,7 +497,7 @@ struct ItemSwapStillTests {
     @Test("without the reshaping trait a Profile 5 title holds its frame through the compositor",
           .enabled(if: FileManager.default.fileExists(atPath: ItemSwapStillTests.profile5URL.path)))
     func profile5WithoutReshapingHoldsThroughCompositor() async throws {
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { engine.stop() }
         let view = AetherPlayerView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
         engine.bind(view: view)
@@ -520,7 +526,7 @@ struct ItemSwapStillTests {
     @Test("a Profile 8.1 title holds its HDR10 base layer from the output",
           .enabled(if: FileManager.default.fileExists(atPath: ItemSwapStillTests.profile81URL.path)))
     func profile81HoldsTheBaseLayer() async throws {
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { engine.stop() }
         let view = AetherPlayerView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
         engine.bind(view: view)
@@ -528,6 +534,7 @@ struct ItemSwapStillTests {
         let host = try #require(engine.nativeHost)
         try await waitFor { host.isVideoReadyForDisplay }
         engine.pause()
+        engine.heldPictureFrameWaitSeconds = AetherEngine.heldPictureDolbyVisionBudgetSeconds
         await engine.holdPictureAcrossItemSwap()
         #expect(engine.heldPictureLastSkip == nil)
         #expect(engine.heldPictureLastRoute == "native output")

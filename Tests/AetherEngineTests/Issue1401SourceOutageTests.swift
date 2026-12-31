@@ -71,7 +71,7 @@ struct Issue1401SourceOutageTests {
         let (source, resumes) = Self.padded(try LongGOPTransportStreamFixture.data())
         let reader = OutageReader(data: source, outage: resumes)
         defer { reader.release() }
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { engine.stop() }
         var options = LoadOptions(preferredDecodePath: .software)
         options.maxAnalyzeDuration = 1_000_000
@@ -81,6 +81,7 @@ struct Issue1401SourceOutageTests {
         #expect(engine.errorInfo == nil)
         let stopped = engine.currentTime
         #expect(stopped > 1 && stopped < 8)
+        let stoppedClock = try #require(engine.softwareHost?.rendererSourceClock?.seconds)
 
         engine.play()
         try await Task.sleep(for: .seconds(1))
@@ -90,10 +91,14 @@ struct Issue1401SourceOutageTests {
         #expect(engine.isBuffering)
         #expect(abs(engine.currentTime - stopped) < 0.4)
 
+        let released = ContinuousClock.now
         reader.release()
         try await waitFor { !engine.isBuffering || engine.errorInfo != nil }
         #expect(engine.errorInfo == nil)
-        #expect(engine.currentTime < stopped + 1)
+        // The running clock, since the published time still names the stop. It may have played on for as long as
+        // a busy machine kept this task waiting, but not further (AE#1325).
+        let resumed = try #require(engine.softwareHost?.rendererSourceClock?.seconds)
+        #expect(resumed < stoppedClock + (ContinuousClock.now - released) / .seconds(1) + 1)
         try await waitFor { engine.currentTime > stopped + 0.5 || engine.state == .idle }
     }
 }

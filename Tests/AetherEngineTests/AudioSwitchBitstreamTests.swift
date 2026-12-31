@@ -14,7 +14,7 @@ struct AudioSwitchBitstreamTests {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("switch-\(UUID().uuidString).mp4")
         try bytes.write(to: file)
         defer { try? FileManager.default.removeItem(at: file) }
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         engine.volume = 0
         // Use the simulated HDMI route, not the simulator's actual two-channel audio device.
         engine.rendererAudioSessionActivationEnabled = false
@@ -55,7 +55,7 @@ struct AudioSwitchBitstreamTests {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("switch-\(UUID().uuidString).mp4")
         try bytes.write(to: file)
         defer { try? FileManager.default.removeItem(at: file) }
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         engine.volume = 0
         engine.rendererAudioSessionActivationEnabled = false
         engine.bitstreamRouteIsHDMIForTesting = true

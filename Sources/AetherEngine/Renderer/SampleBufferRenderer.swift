@@ -64,6 +64,16 @@ final class SampleBufferRenderer: @unchecked Sendable {
         reorderLock.unlock()
     }
 
+    /// AE#1466. Guarded by `reorderLock`.
+    private var frameCadence: SoftwareFrameCadence?
+
+    /// Set by the host per load, nil for a source that needs no evening out.
+    func setFrameCadence(_ cadence: SoftwareFrameCadence?) {
+        reorderLock.lock()
+        frameCadence = cadence
+        reorderLock.unlock()
+    }
+
     /// Arrival-order handover: frames go to the renderer the moment they arrive, in decode order,
     /// and `presentationTimeExpectation = .minimumUpcoming(_:)` tells it the lowest timestamp still to
     /// come (`PresentationFloor`), so the renderer sorts by presentation time itself. The reorder
@@ -1293,12 +1303,9 @@ final class SampleBufferRenderer: @unchecked Sendable {
         #endif
         let outputBuffer = subtitleCompositor.composite(pixelBuffer, ptsSeconds: pts.seconds)
         let windowTag = UpscaleWindowTag.read(from: pixelBuffer)
-        reorderLock.lock()
-        let timeline = _timeline
-        reorderLock.unlock()
+        let timing = sampleTiming(pts: pts, nextPTS: nextPTS)
         guard let sampleBuffer = createSampleBuffer(
-            from: outputBuffer, pts: timeline?.rendererTime(forSource: pts) ?? pts,
-            duration: Self.frameDuration(from: pts, to: nextPTS), presentedSize: windowTag?.logicalSize) else {
+            from: outputBuffer, pts: timing.pts, duration: timing.duration, presentedSize: windowTag?.logicalSize) else {
             // #407: a frame the decoder produced and the layer never saw. Counted, because the
             // per-second frame count is taken on the decoder's side of this line.
             reorderLock.lock()
@@ -1434,6 +1441,15 @@ final class SampleBufferRenderer: @unchecked Sendable {
     static func presentationSize(of desc: CMVideoFormatDescription) -> CGSize {
         CMVideoFormatDescriptionGetPresentationDimensions(
             desc, usePixelAspectRatio: true, useCleanAperture: true)
+    }
+
+    /// When and how long the layer shows a frame: on the even rhythm (AE#1466), then on the renderer's timeline.
+    func sampleTiming(pts: CMTime, nextPTS: CMTime?) -> (pts: CMTime, duration: CMTime) {
+        reorderLock.lock()
+        defer { reorderLock.unlock() }
+        let shownAt = frameCadence?.place(pts) ?? pts
+        let length = Self.frameDuration(from: pts, to: nextPTS)
+        return (_timeline?.rendererTime(forSource: shownAt) ?? shownAt, frameCadence?.duration(length) ?? length)
     }
 
     /// #407: the length a frame is presented for, from the successor the reorder buffer is already

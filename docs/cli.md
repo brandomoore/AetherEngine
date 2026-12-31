@@ -119,6 +119,7 @@ These flags mean the same on every subcommand that takes them. The per-command t
 | `--no-dv` | `serve`, `validate`, `segverify` | Forces the SDR / HDR10 route, see [Dolby Vision routes](#dolby-vision-routes). | off |
 | `--force-dv` | `serve`, `validate`, `segverify` | `LoadOptions.forceDolbyVisionOnNonDVDisplay`: serves Profile 8.1 as Profile 5 (AE#455). Only with `--no-dv`. | off |
 | `--dv-base-layer` | `serve`, `validate`, `segverify`, `play` | `LoadOptions.dolbyVisionHandling = .baseLayerOnly`. | off |
+| `--hdr10plus-dv` | `serve`, `validate`, `segverify`, `play` | `LoadOptions.convertsHDR10PlusToDolbyVision`: serves an HDR10+ source as Dolby Vision Profile 8.1, see [formats](formats.md#hdr10-to-dolby-vision). `play` also needs a display with Dolby Vision or `--assert-dv`. The other three convert without looking for HDR10+ first. | off |
 | `--untagged-color hdr10\|hlg` | `probe`, `serve` | `LoadOptions.untaggedVideoColor` (AE#1103): a 10-bit stream with no colour description is shown as HDR10 or HLG. A stream that declares anything keeps it. | off |
 | `--audio-index <n>` | `serve`, `customio` | Names the source audio stream at load. | engine choice |
 | `--standard-join` | `play`, `live` | `LoadOptions.liveJoinProfile = .standard`, see [Live join and cushion](#live-join-and-cushion). | `.fastZap` |
@@ -380,7 +381,7 @@ open 'http://127.0.0.1:<port>/<token>/master.m3u8'   # macOS QuickTime
 | `--picture-area x,y,w,h` | `LoadOptions.declaredPictureArea`, normalized to the frame with the origin top-left. On SDR the init declares it as a centred `clap`. | no `clap` |
 | `--detect-picture-area` | Runs the `PictureAreaSurvey` a load runs for `LoadOptions.declaresDetectedPictureArea`, prints it, and serves with the area it would declare. `--picture-area` wins. | off |
 | `--picture-area-budget S` | The survey's budget in seconds (`pictureAreaDetectionBudgetSeconds`). | 3 |
-| `--no-dv`, `--force-dv`, `--dv-base-layer` | Dolby Vision route. See [Shared flags](#shared-flags). | off |
+| `--no-dv`, `--force-dv`, `--dv-base-layer`, `--hdr10plus-dv` | Dolby Vision route. See [Shared flags](#shared-flags). | off |
 | `--start-position S`, `--throttle-kbps N` | See [Shared flags](#shared-flags). | none, no cap |
 | `--atmos-bed <layout>`, `--bed-format apac\|lpcm\|auto`, `--audio-index <n>` | Object-audio bed and audio stream. See [Shared flags](#shared-flags). | off, `apac`, engine choice |
 | `--audio-delay <ms>` | Parks the server with the audio offset in its muxer. See [Shared flags](#shared-flags). | 0 |
@@ -443,7 +444,7 @@ Without the flag the session is what this system gets: 2D everywhere except visi
 
 Runs `serve`, then runs `xcrun mediastreamvalidator` against the loopback manifest, prints the report, and tears the engine down. Needs Xcode (`xcrun`) on the PATH.
 
-**Usage:** `aetherctl validate [--no-dv] [--force-dv] [--dv-base-layer] <url>`
+**Usage:** `aetherctl validate [--no-dv] [--force-dv] [--dv-base-layer] [--hdr10plus-dv] <url>`
 
 The flags mean the same as on [serve](#dolby-vision-routes). `validate` also runs the AE#532 record audit first.
 
@@ -462,13 +463,13 @@ A segment that yields `framesDecoded == 0` is not self-contained. Its first samp
 
 This check is the ground truth the #92 fix was validated against. For comparison, ffmpeg's `hls` muxer scores every segment independent.
 
-**Usage:** `aetherctl segverify [--from N] [--count K] [--no-dv] [--force-dv] [--dv-base-layer] [--dump <dir>] <url>`
+**Usage:** `aetherctl segverify [--from N] [--count K] [--no-dv] [--force-dv] [--dv-base-layer] [--hdr10plus-dv] [--dump <dir>] <url>`
 
 | Flag | Meaning | Default |
 |---|---|---|
 | `--from N` | First segment to test. | 0 |
 | `--count K` | Number of segments to test. | 12 |
-| `--no-dv`, `--force-dv`, `--dv-base-layer` | Dolby Vision route. See [Shared flags](#shared-flags). | off |
+| `--no-dv`, `--force-dv`, `--dv-base-layer`, `--hdr10plus-dv` | Dolby Vision route. See [Shared flags](#shared-flags). | off |
 | `--dump <dir>` | Writes `segverify_seg<N>.mp4` (`init.mp4` plus segment N) for each tested segment. | off |
 
 **Exit codes**
@@ -667,6 +668,7 @@ Other lines `play` prints:
 | `--no-sw-escalation` | `LoadOptions.escalatesToSoftwarePath = false` (AE#629). | escalation on |
 | `--assert-dv` | `LoadOptions.panelPresentsDolbyVision` (AE#493). | off |
 | `--dv-base-layer` | `LoadOptions.dolbyVisionHandling = .baseLayerOnly`. See [Shared flags](#shared-flags). | off |
+| `--hdr10plus-dv` | `LoadOptions.convertsHDR10PlusToDolbyVision`. See [Shared flags](#shared-flags). | off |
 | `--dv-base-layer-p7` | `LoadOptions.dolbyVisionHandling = .baseLayerOnlyForProfile7` (AE#1157): the base layer for a Profile 7 source only. The `[AetherEngine] dolbyVisionHandling=` line says which way it resolved. `play` only, and not together with `--dv-base-layer`. | off |
 | `--fel` | `LoadOptions.preferDualLayerDolbyVision = true`. | off |
 | `--fel-output` | `LoadOptions.dualLayerRoute = .avPlayerOutput`. Needs `--fel`. | off |
@@ -736,6 +738,7 @@ A misspelt call is not an error: it prints `HOSTCALL unknown '<call>'` and the r
 | `setrate` | Calls `setRate(1.0)`. |
 | `pausestart` | `pause()` the instant load returns, before any frame exists, then `play()` at t=8 (Sodalite#104 round 4). See below. |
 | `ratehold` | Sets rate 1.5, pauses at tick 3, resumes at tick 5, then reads the rate back off the transport. Fails the run if the resume came back at 1.0 (#436). |
+| `retune` | Answers `liveSourceReset` the way a live host does ([the retune request](api.md#live-the-retune-request)): waits half a second, calls `retryLiveSourceRecovery()`, and loads the URL again when that returns `false`. One retune runs at a time, with 20 s between two of them. Each step prints a `HOSTCALL retune` line, and `--audio-stats` moves its tap to the new session. Without it a session that asks for a retune stays parked for the rest of the run. |
 | `reloadlive` | Reloads the URL on the live path when the probe flags it live (the AetherPlayer Open URL flow). |
 | `reloadnext` | A host's episode seam. See below. |
 | `seekback` | Rewinds 20 s into the DVR window at t=15, returns to the live edge at t=30. |
@@ -754,7 +757,7 @@ A misspelt call is not an error: it prints `HOSTCALL unknown '<call>'` and the r
 | `lanreload@N` | Fires `reloadAtCurrentPosition()` (AE#955). Default t=10. |
 | `stopreopen@N`, `stopreopen@N:off` | Stop at t=N (default 20), then load the same URL at the stopped position, with `retainsSessionCacheAfterStop` on, or off for the control arm (AE#1095). See below. |
 
-**`pausestart`.** This is the shape of a host that holds a fresh load paused. On a software session the healthy reading is: the `[SWHost] #104` lines show the first frame presented at a stopped clock, and `startup 8/8 presenting` arrives while paused. The defect reading is eight ticks of `enq=+0 status=unknown r4d=n`: a black picture under a paused clock.
+**`pausestart`.** This is the shape of a host that holds a fresh load paused. On a software session the healthy reading is: the `[SWHost] #104` lines show the first frame presented at a stopped clock, and `startup 8/8 presenting` arrives while paused. A film whose picture begins more than a second after its sound is the exception: the line ends in `the picture begins later, clock kept`, and the picture comes when playback reaches it. The defect reading is eight ticks of `enq=+0 status=unknown r4d=n`: a black picture under a paused clock.
 
 **`stopreopen`.** The viewer who leaves to the detail page and presses Resume. The first session plays N seconds without telemetry, then `stop()`, two seconds of nothing, and a `load()` of the same URL at the stopped position. The telemetry after that describes the reopened session. Three lines carry the result: `stopped at <s>, retained <n> MiB`, `load returned after <ms>` and `clock moving after <ms>`, the last one being the wait a viewer feels. Run both arms against an origin with a delay and a rate limit, or loopback hides the difference:
 
@@ -769,7 +772,7 @@ Also run it on a source whose timestamps do not start at zero (`-output_ts_offse
 
 **`pausehold`** (Sodalite#104). Pauses at t=10 and HOLDS until ten seconds before the end, printing the playhead, the edge and the resident depth every second. This measures a session paused longer than its own DVR window without waiting out a real one. Pair it with `--dvr-window 30` and `--seconds 90`, and the ninety-minute question becomes a ninety-second run.
 
-**`pauseseek`.** With `--sw`, the paused ticks between landing and resume show the landed frame being decoded at the stopped clock (AE#1023): `[SWHost] AE#1023 paused landing` at the seek, then `#104 first frame in under the pause` with the frame's timestamp, and `enq=+N r4d=y` on the next `[SWDiag]` line while `cur=` stays on the target. The defect reading (before AE#1023) is `enq=+0 r4d=n` until `play()`. Once the frame is in, the pump parks again, so the remaining ticks still show the AE#479 shape of a pump that reads nothing.
+**`pauseseek`.** With `--sw`, the paused ticks between landing and resume show the landed frame being decoded at the stopped clock (AE#1023): `[SWHost] AE#1023 paused landing` at the seek, then `#104 first frame in under the pause` with the frame's timestamp, and `enq=+N r4d=y` on the next `[SWDiag]` line while `cur=` stays on the target. Where the target lies in front of a video that begins more than a second later, that line ends in `the picture begins later, clock kept`, and no frame shows until playback reaches it. The defect reading (before AE#1023) is `enq=+0 r4d=n` until `play()`. Once the frame is in, the pump parks again, so the remaining ticks still show the AE#479 shape of a pump that reads nothing.
 
 **`still`** (#544). On a live session it asks for a scrub still at three aims: 20 s behind the playhead at t=15, 5 s behind at t=20, and at the edge at t=25. Each is written to `aetherctl-still-<tick>.png` in aetherctl's private per-user temporary directory (the path is printed), with hit or MISS and the decode time.
 

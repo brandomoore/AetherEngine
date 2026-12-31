@@ -838,6 +838,24 @@ public struct LoadOptions: Sendable, Equatable {
     /// `SessionReloadRefusal.videoProcessingRouteNeedsFreshLoad`.
     public var videoProcessing: VideoProcessingOptions? = nil
 
+    /// Convert HDR10+ to Dolby Vision for a display that presents Dolby Vision. Default `false`.
+    ///
+    /// A Dolby Vision TV without HDR10+ (LG and Sony panels, most projectors) otherwise receives an HDR10+
+    /// title as plain HDR10 and one static grade for the whole film. With this set, an HEVC PQ source that
+    /// carries HDR10+ and no Dolby Vision of its own is served as Dolby Vision Profile 8.1 on such a display:
+    /// the HDR10 base layer unchanged (its HDR10+ included), a Profile 8.1 configuration record, and one RPU per
+    /// picture generated from that picture's HDR10+, the way `dovi_tool generate --hdr10plus-json` does it
+    /// (`HDR10PlusDolbyVisionMapping` documents the mapping). `dolbyVisionConversion` reads
+    /// `.hdr10PlusToProfile81` and `videoFormat` `.dolbyVision`.
+    ///
+    /// Whether the source carries HDR10+ is read from its first video packets before the display is asked
+    /// for Dolby Vision, on the load's own connection. A display without Dolby Vision, a source without
+    /// HDR10+, a live session, and a session on the software path keep their route, and so does one with
+    /// `dolbyVisionHandling = .baseLayerOnly` or `hdr10PlusHandling = .strip`. A load identity field: it
+    /// decides what the display is asked for at load, which an in-place rebuild does not ask again, so
+    /// `reloadAtCurrentPosition(applying:)` refuses to change it and the next load takes it.
+    public var convertsHDR10PlusToDolbyVision: Bool
+
     /// Mirror of `AVDisplayManager.isDisplayCriteriaMatchingEnabled`. Default `true`. When `false`, engine routes HDR sources through the media playlist (auto-tonemap path) because AVKit cannot switch the panel.
     public var matchContentEnabled: Bool
 
@@ -1275,6 +1293,19 @@ public struct LoadOptions: Sendable, Equatable {
     /// discontinuity. Ignored for VOD.
     public var liveJoinsAtPlaylistStart: Bool = false
 
+    /// Seconds of audio a software live session without a DVR window has ahead of its clock before it plays
+    /// on from its first picture. Default `nil`: it plays at once.
+    ///
+    /// A source that delivers exactly in real time never adds to the lead it starts with, so a session that
+    /// opens quickly keeps a lead of a few tenths of a second for as long as it plays, and a delivery that
+    /// is late by that much pauses it until 2 s stand ahead. Set, the first picture stands still for the
+    /// time the source needs to deliver the rest of this lead, once per load, and `rebufferProgress` reports
+    /// it as any rebuffer. A source that opens with this much audio is not held. A later pause waits for this
+    /// lead as well, and for 2 s when it comes within 30 s of the one before it (the start hold does not
+    /// count). Values up to 0.15 s ask for no hold, and values over 2 s are read as 2 s. Ignored
+    /// for VOD, with a DVR window and on the AVPlayer paths.
+    public var liveStartAudioLeadSeconds: Double? = nil
+
     /// Whether `play()` may move a behind-live playhead by itself. Default `true`, which is the historical
     /// behaviour (AE#444).
     ///
@@ -1401,7 +1432,8 @@ public struct LoadOptions: Sendable, Equatable {
     /// non-seekable, so byte seeking is unavailable and a dropped connection surfaces as a read
     /// error (EOF would read as end-of-media) for the host to re-request. FFmpeg's tail-read
     /// duration estimate is skipped with the rest of the ranged reads; pair with
-    /// `declaredDurationSeconds` on VOD or the load fails with `zeroDuration`. Default `false`.
+    /// `declaredDurationSeconds` on VOD or the load fails with `zeroDuration`. On a live load this
+    /// changes nothing: the live reader opens the source once and reconnects as for any other. Default `false`.
     public var sequentialOrigin: Bool = false
 
     /// Most requests the reader may have open against this source's origin at once, across every
@@ -1621,6 +1653,20 @@ public struct LoadOptions: Sendable, Equatable {
     /// `nativeRemoteHLS` and the software path.
     public var vodStartsPromptly: Bool = false
 
+    /// Start a native VOD resume at the keyframe that opens its segment, when that keyframe is at most
+    /// this many seconds before the resume position. nil, the default, resumes at the exact position.
+    ///
+    /// An exact resume shows nothing until AVPlayer has fetched and decoded every frame from that
+    /// keyframe up to the position, which on a long GOP is tens of megabytes before the first frame.
+    /// Starting on the keyframe shows it at once. The cost is replaying up to this many seconds.
+    /// Only a plan cut on the container's own keyframe index snaps; the uniform grid, live,
+    /// `nativeRemoteHLS`, video transcodes, a sequential origin and the software path keep the exact
+    /// position. Seeks and the engine's own rebuilds are never snapped. A non-finite value is nil,
+    /// since NaN would make two equal option sets compare unequal.
+    public var resumeSnapBackSeconds: Double? = nil {
+        didSet { if let v = resumeSnapBackSeconds, !v.isFinite { resumeSnapBackSeconds = nil } }
+    }
+
     /// Optional temporary session-cache budget. Nil retains automatic sizing; zero keeps only the working window.
     public var sessionCacheByteBudget: Int? = nil
     /// Opt-in hard total for resident AND in-flight fMP4 bytes. Unlike retention, this is not raised to the old hard window.
@@ -1662,6 +1708,7 @@ public struct LoadOptions: Sendable, Equatable {
         // None of these changes a byte of a segment. `vodSegmentDuration` does, and stays in the key.
         // So does `embeddedClosedCaptionPreference`: the parked captions hold only the formats it read.
         copy.vodStartsPromptly = false
+        copy.resumeSnapBackSeconds = nil
         copy.sourceTailPrefetchBytes = nil
         copy.boundsResumedHeadFetch = false
         copy.sharesSourceBytes = false
@@ -1898,6 +1945,7 @@ public struct LoadOptions: Sendable, Equatable {
         upscaleYieldsToAtmos: Bool = false,
         lineArt: LineArtSettings = LineArtSettings(),
         videoProcessing: VideoProcessingOptions? = nil,
+        convertsHDR10PlusToDolbyVision: Bool = false,
         matchContentEnabled: Bool = true,
         panelIsInHDRMode: Bool = false,
         attemptsHDRMasterOnUnprovenPanel: Bool = true,
@@ -1927,6 +1975,7 @@ public struct LoadOptions: Sendable, Equatable {
         liveRebufferResumeSeconds: Double? = nil,
         rejoinsLiveEdgeAfterStall: Bool = true,
         liveJoinsAtPlaylistStart: Bool = false,
+        liveStartAudioLeadSeconds: Double? = nil,
         clampsLiveResumeToWindow: Bool = true,
         nativeRemoteHLS: Bool = false,
         nativeRemoteHLSIngestFallback: Bool = true,
@@ -1957,6 +2006,7 @@ public struct LoadOptions: Sendable, Equatable {
         forwardBufferSegments: Int? = nil,
         vodSegmentDuration: Double? = nil,
         vodStartsPromptly: Bool = false,
+        resumeSnapBackSeconds: Double? = nil,
         sessionCacheByteBudget: Int? = nil,
         sessionCacheHardLimitBytes: Int? = nil,
         sessionCacheFreeReserveBytes: Int = 0,
@@ -2003,6 +2053,7 @@ public struct LoadOptions: Sendable, Equatable {
         self.ewaLanczos = ewaLanczos
         self.upscaleYieldsToAtmos = upscaleYieldsToAtmos
         self.videoProcessing = videoProcessing
+        self.convertsHDR10PlusToDolbyVision = convertsHDR10PlusToDolbyVision
         self.matchContentEnabled = matchContentEnabled
         self.panelIsInHDRMode = panelIsInHDRMode
         self.attemptsHDRMasterOnUnprovenPanel = attemptsHDRMasterOnUnprovenPanel
@@ -2032,6 +2083,7 @@ public struct LoadOptions: Sendable, Equatable {
         self.liveRebufferResumeSeconds = liveRebufferResumeSeconds
         self.rejoinsLiveEdgeAfterStall = rejoinsLiveEdgeAfterStall
         self.liveJoinsAtPlaylistStart = liveJoinsAtPlaylistStart
+        self.liveStartAudioLeadSeconds = liveStartAudioLeadSeconds
         self.clampsLiveResumeToWindow = clampsLiveResumeToWindow
         self.nativeRemoteHLS = nativeRemoteHLS
         self.nativeRemoteHLSIngestFallback = nativeRemoteHLSIngestFallback
@@ -2062,6 +2114,7 @@ public struct LoadOptions: Sendable, Equatable {
         self.forwardBufferSegments = forwardBufferSegments
         self.vodSegmentDuration = vodSegmentDuration.flatMap { $0.isFinite ? $0 : nil }
         self.vodStartsPromptly = vodStartsPromptly
+        self.resumeSnapBackSeconds = resumeSnapBackSeconds.flatMap { $0.isFinite ? $0 : nil }
         self.sessionCacheByteBudget = sessionCacheByteBudget
         self.sessionCacheHardLimitBytes = sessionCacheHardLimitBytes
         self.sessionCacheFreeReserveBytes = max(0, sessionCacheFreeReserveBytes)
@@ -2126,6 +2179,10 @@ public enum DolbyVisionConversion: Sendable, Equatable {
     /// discarded: a MEL carries next to nothing, and a FEL played on this route loses its refinement (a FEL
     /// on the software dual-layer route keeps it).
     case profile7ToProfile81
+    /// An HDR10 source with HDR10+ served as Dolby Vision Profile 8.1 on a display that presents Dolby
+    /// Vision (`LoadOptions.convertsHDR10PlusToDolbyVision`): one RPU per picture, generated from its HDR10+.
+    /// The base layer and its HDR10+ are unchanged; `sourceVideoFormat` keeps saying what the file carries.
+    case hdr10PlusToProfile81
 }
 
 /// What the Profile 7 FEL curve fold does in the current session (`AetherEngine.dolbyVisionFoldState`, AE#1158).

@@ -240,6 +240,118 @@ struct AudioLookaheadStateTests {
         #expect(directLive(rebuffering: true, running: true, fed: 15.9 + AudioLookaheadPolicy.underrunPauseLeadSeconds + 0.001, dry: true) == .resume)
     }
 
+    @Test("one long step of the video is not video read without audio")
+    func aStillPictureDoesNotLookLikeAnAudioHole() {
+        #expect(AudioLookaheadPolicy.audioMark(.nan, videoSteppedFrom: .nan, to: 10) == 10)
+        #expect(AudioLookaheadPolicy.audioMark(10, videoSteppedFrom: 10, to: 15) == 15)
+        var mark = 10.0
+        for i in 0..<50 {
+            mark = AudioLookaheadPolicy.audioMark(
+                mark, videoSteppedFrom: 10 + Double(i) * 0.04, to: 10 + Double(i + 1) * 0.04)
+        }
+        #expect(mark == 10)
+    }
+
+    private func hole(
+        rebuffering: Bool, running: Bool, audio: Double, video: Double, withoutAudio: Double? = nil
+    ) -> AudioLookaheadPolicy.ClockAction {
+        AudioLookaheadPolicy.directLiveClockAction(
+            rebuffering: rebuffering, clockRunning: running, lastFedAudioPTS: audio,
+            newestVideoPTS: video, videoReadSinceAudioSeconds: withoutAudio ?? (video - audio),
+            clockSeconds: 10, sourceDry: { true })
+    }
+
+    @Test("a source that keeps sending video through an audio hole is not held")
+    func directLivePlaysOnThroughAnAudioHole() {
+        #expect(hole(rebuffering: false, running: true, audio: 10.1, video: 11.8) == .none)
+        #expect(hole(rebuffering: false, running: true, audio: 7.0, video: 10.2) == .none)
+        #expect(hole(rebuffering: true, running: false, audio: 10.14, video: 11.14) == .resume)
+        #expect(hole(rebuffering: true, running: false, audio: 10.14, video: 10.9) == .none)
+    }
+
+    @Test("a source that always sends its audio behind its video waits for the audio after a stall")
+    func directLiveWaitsForAudioThatIsOnlyLate() {
+        #expect(hole(rebuffering: true, running: false, audio: 9.8, video: 11.0, withoutAudio: 0.04) == .none)
+        #expect(hole(rebuffering: true, running: false, audio: 11.9, video: 13.1, withoutAudio: 0.04) == .none)
+        #expect(hole(rebuffering: true, running: false, audio: 12.0, video: 13.2, withoutAudio: 0.04) == .resume)
+        #expect(hole(rebuffering: false, running: true, audio: 10.1, video: 11.3, withoutAudio: 0.04) == .pauseForRebuffer)
+    }
+
+    @Test("a source that stops both tracks is held, inside an audio hole too")
+    func directLiveHoldsWhenVideoStopsToo() {
+        #expect(hole(rebuffering: false, running: true, audio: 10.1, video: 10.3) == .pauseForRebuffer)
+        #expect(hole(rebuffering: false, running: true, audio: 7.0, video: 10.1) == .pauseForRebuffer)
+        #expect(hole(rebuffering: true, running: false, audio: 7.0, video: 10.1) == .none)
+    }
+
+    @Test("a live start is held once its first picture is due, and resumes at the lead asked for")
+    func liveStartHold() {
+        func start(lead: Double, first: Double, clock: Double) -> AudioLookaheadPolicy.LiveStartHold {
+            AudioLookaheadPolicy.liveStartHold(
+                startLeadSeconds: 0.8, lead: lead, firstPicturePTS: first, clockSeconds: clock)
+        }
+        #expect(start(lead: 0.4, first: .nan, clock: 11) == .wait)
+        #expect(start(lead: 0.4, first: 10, clock: 10.01) == .wait)
+        #expect(start(lead: 0.4, first: 10, clock: 10.05) == .hold)
+        #expect(start(lead: 0.9, first: 10, clock: 10.05) == .over)
+        #expect(start(lead: 0.4, first: 10, clock: 11.1) == .over)
+        func action(_ rebuffering: Bool, lead: Double) -> AudioLookaheadPolicy.ClockAction {
+            AudioLookaheadPolicy.directLiveClockAction(
+                rebuffering: rebuffering, clockRunning: !rebuffering, lastFedAudioPTS: 10 + lead, clockSeconds: 10,
+                pauseLeadSeconds: 0.8, resumeLeadSeconds: 0.8, sourceDry: { true })
+        }
+        #expect(action(false, lead: 0.4) == .pauseForRebuffer)
+        #expect(action(false, lead: 0.9) == .none)
+        #expect(action(true, lead: 0.7) == .none)
+        #expect(action(true, lead: 0.85) == .resume)
+    }
+
+    @Test("a join between two keyframes is held on the keyframe's picture, not on the video in front of it")
+    func firstPictureIsTheKeyframe() {
+        var mark = Double.nan
+        for pts in [10.0, 10.04, 12.4] {
+            mark = AudioLookaheadPolicy.firstPicture(mark, videoRead: pts, awaitsKeyframe: true)
+        }
+        #expect(mark.isNaN)
+        mark = AudioLookaheadPolicy.firstPicture(mark, videoRead: 12.5, awaitsKeyframe: false)
+        mark = AudioLookaheadPolicy.firstPicture(mark, videoRead: 12.42, awaitsKeyframe: false)
+        #expect(mark == 12.5)
+        func start(clock: Double) -> AudioLookaheadPolicy.LiveStartHold {
+            AudioLookaheadPolicy.liveStartHold(
+                startLeadSeconds: 0.8, lead: 0.3, firstPicturePTS: mark, clockSeconds: clock)
+        }
+        #expect(start(clock: 12.48) == .wait)
+        #expect(start(clock: 12.55) == .hold)
+    }
+
+    @Test("a host play during the start hold does not cut it short of the lead asked for")
+    func hostPlayKeepsTheStartHold() {
+        func played(lead: Double, dry: Bool) -> AudioLookaheadPolicy.ClockAction {
+            AudioLookaheadPolicy.directLiveClockAction(
+                rebuffering: true, clockRunning: true, lastFedAudioPTS: 10 + lead, clockSeconds: 10,
+                pauseLeadSeconds: 0.8, resumeLeadSeconds: 0.8, sourceDry: { dry })
+        }
+        #expect(played(lead: 0.3, dry: true) == .pauseForRebuffer)
+        #expect(played(lead: 0.3, dry: false) == .none)
+        #expect(played(lead: 0.8, dry: true) == .resume)
+    }
+
+    @Test("one late delivery waits for the start lead, a second one soon after for the full lead")
+    func underrunResumeLead() {
+        let full = AudioLookaheadPolicy.rebufferResumeLeadSeconds
+        #expect(AudioLookaheadPolicy.underrunResumeLead(startLeadSeconds: 0.8, secondsSinceHold: .nan) == 0.8)
+        #expect(AudioLookaheadPolicy.underrunResumeLead(startLeadSeconds: 0.8, secondsSinceHold: 31) == 0.8)
+        #expect(AudioLookaheadPolicy.underrunResumeLead(startLeadSeconds: 0.8, secondsSinceHold: 10) == full)
+        #expect(AudioLookaheadPolicy.underrunResumeLead(startLeadSeconds: nil, secondsSinceHold: .nan) == full)
+    }
+
+    @Test("the start lead asked for is validated", arguments: [
+        (nil, nil), (.nan, nil), (0, nil), (0.15, nil), (0.8, 0.8), (9, 2)
+    ] as [(Double?, Double?)])
+    func liveStartLead(asked: Double?, held: Double?) {
+        #expect(AudioLookaheadPolicy.liveStartLead(asked) == held)
+    }
+
     @Test("AE#1121: a clock armed off video (no audio buffer yet) never pauses for audio")
     func directLiveWithoutFedAudioNeverPauses() {
         #expect(directLive(fed: .nan, clock: 3.0, dry: true) == .none)

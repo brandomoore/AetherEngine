@@ -24,7 +24,8 @@ final class DirectLiveAudioReadAhead: @unchecked Sendable {
     init(
         demuxer: Demuxer,
         videoIndex: Int32,
-        audioIndex: Int32
+        audioIndex: Int32,
+        replayContext: LiveReplayContext? = nil
     ) throws {
         guard
             let vb = demuxer.withStream(at: videoIndex, { $0.pointee.time_base }),
@@ -34,7 +35,9 @@ final class DirectLiveAudioReadAhead: @unchecked Sendable {
         }
         let admission = LiveReplayPacketReader(
             videoIndex: videoIndex, audioIndex: audioIndex,
-            videoTimeBase: av_q2d(vb), audioTimeBase: av_q2d(ab)
+            videoTimeBase: av_q2d(vb), audioTimeBase: av_q2d(ab),
+            reconnectedAt: { demuxer.liveConnectionReplacedAt }, context: replayContext,
+            announcedClockRestarts: { demuxer.announcedClockRestarts }
         )
         // The producer parks after crossing its 24 MiB / 16 s forward pacing bound so bursts and
         // catch-up chunks grow the cushion dynamically. Consumed packets retain no seek history.

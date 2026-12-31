@@ -289,6 +289,342 @@ the public-API contract.
   Closing companion audio leaves a shared key request running for video. Rejecting a software
   reload with an authored playback range closes its preopened demuxer once, off the main thread.
 
+## [8.0.0] - 2026-12-31
+
+A major version, because an app that lists FFmpegBuild itself has to change that line.
+
+### Added
+
+- **Optionally resume a film on the keyframe before the position.** `LoadOptions.resumeSnapBackSeconds` starts
+  a keyframe-indexed native VOD resume (and its clock) on the covering segment's keyframe when that keyframe is
+  at most that far before `startPosition`. Off by default; seeks and rebuilds keep the exact position.
+- **`setVarispeed(_:)` plays faster or slower with the pitch following, like a turntable (AE#1461).** `setRate` keeps the
+  pitch and silences the renderer for 30 to 100 ms at every change, so a speed that follows a finger was mostly silence.
+  Varispeed multiplies with it and can change many times a second without a gap. `supportsVarispeed` says whether the
+  session can do it: audio-only sessions the engine decodes to PCM. See
+  [api.md › Varispeed](docs/api.md#varispeed).
+- **Dolby bitstreams can go out without the receiver turning them down (asked for by FunnyBoy on Discord).** A Dolby
+  Digital or Dolby Digital Plus track names its dialogue level, and a receiver lowers it by up to 30 dB for that. With
+  `LoadOptions.audioBitstreamIgnoresDialnorm` the level goes out as -31, which lowers nothing. Off by default, and not
+  tried on a receiver yet. See [formats.md › Dialogue level](docs/formats.md#dialogue-level-dialnorm-of-dolby-bitstreams).
+- **`captureDisplayedFrame(.decodedOnly)` takes a screenshot without touching the player (AE#1499, asked for by
+  @meguoe).** The normal read attaches a video output to the paused item, and on an iPhone 12 Pro Max that flashed the
+  picture. This one decodes the frame at the playhead from the segment the session holds, and is nil when it cannot.
+- **The playback speed can be observed (AE#1483, asked for by @jihongboo).** `$playbackRate` is the clamped speed and
+  keeps its value while paused. `$maxSupportedRate` is published as well.
+- **`$airPlayActive` is public (AE#1484, asked for by @jihongboo).** It holds across the short drop AVPlayer reports while
+  an item is replaced, so a host needs no debounce.
+- **The engine can restore a released video session itself (AE#1486, asked for by @jihongboo).** Opt in with
+  `automaticallyRestoresForegroundVideo`. `$needsForegroundVideoRestore` is published for hosts that do it themselves. See
+  [api.md › Letting the engine restore the video](docs/api.md#letting-the-engine-restore-the-video).
+- **A live channel can start with some sound in reserve (by @playovahq).** On the software path without a DVR window, a
+  source that delivers in real time never adds to the lead it starts with, so each delivery a few tenths of a second late
+  cost a pause of 2 s. `LoadOptions.liveStartAudioLeadSeconds` holds the first picture until that much audio stands ahead.
+  Off by default. See [architecture-software.md](docs/architecture-software.md#live-sources-on-the-software-host).
+- **`setNowPlayingMetadata(_:)` stages the Now Playing card from a `MediaMetadata` (AE#1488, asked for by @jihongboo).** The
+  cover is decoded off the main thread.
+- **HDR10+ films can play as Dolby Vision on a TV that has Dolby Vision but no HDR10+ (built by @stoleneggplant, asked for by
+  FunnyBoy on Discord).** Such a TV gets an HDR10+ film as plain HDR10 otherwise, with one setting for the whole film.
+  With `LoadOptions.convertsHDR10PlusToDolbyVision` the engine turns the brightness values of each scene into Dolby
+  Vision metadata, the way dovi_tool does. The picture data stays as it is. The HDR10+ tone curves are not carried over.
+  Off by default. On an Apple TV 4K (A19), a Philips 65OLED810/12 switches to Dolby Vision for it. See
+  [formats.md › HDR10+ to Dolby Vision](docs/formats.md#hdr10-to-dolby-vision).
+- **External subtitle tracks can be found by their URL (AE#1510, asked for by @jihongboo).** `externalSubtitleTrackIDs(for:)`
+  returns every id registered for a file, so a host needs no list of its own.
+- **A host can ask which tracks work as the second subtitle (AE#1512, asked for by @jihongboo).**
+  `canSelectSecondarySubtitleTrack(index:)` answers for the running session, and `TrackInfo.isClosedCaption` marks
+  CEA-608 and CEA-708 tracks.
+
+### Changed
+
+- **`AetherEngine()` no longer throws.** Nothing in it could fail, so `try`, `do`/`catch` and the fallback for a missing
+  engine can go. `try AetherEngine()` still compiles, with a warning about the unneeded `try`. Asked for by @jihongboo in
+  [discussion #1424](https://github.com/superuser404notfound/AetherEngine/discussions/1424), where @vynazevedo traced it back to the old Metal renderer.
+- **`makeFrameExtractor(url:)` reuses the bytes the session already fetched.** With `sharesSourceBytes`, an extractor on
+  the loaded URL (and with the same headers) reads what the session still holds instead of downloading it again. It also
+  works when the host builds it before `load()`. Any other URL, and a one-request origin, keeps its own requests. See [api.md › sharesSourceBytes](docs/api.md#sharessourcebytes).
+- **LibDovi 2.4.0 (libdovi 3.5.0).** Damaged Dolby Vision metadata now gives an error where the old version could end the
+  app: 13,600 damaged samples ended 3.4 212 times and 3.5 not once. The engine already refused the known cases. Metadata
+  with a level 253 block, which 3.4 refused, is read too.
+- **FFmpegBuild 4.5.0.** H.266 (VVC) plays on the software path (decoder by @jstvn). `deinterlaceDecomb` keeps news
+  tickers whole and combs less (AE#1501, by @classicjazz), and the GPU deinterlacers send both fields of a frame in one
+  go (AE#1493, by @classicjazz). Software decoding on Intel Macs uses FFmpeg's assembly, up to 2.8 times fewer CPU
+  cycles in @jstvn's measurements. dav1d 1.6.0 and libzvbi 0.2.47, which closes two out-of-bounds writes with teletext
+  and XDS data. The frameworks grow by about 1 MB on iOS and tvOS.
+- **FFmpeg comes from FFmpegBuild-SPM (FFmpegBuild#20, reported by @altaywtf).** A fresh clone of FFmpegBuild carries
+  every binary ever released, about 890 MB. The new package downloads the ZIPs of one release, about 90 MB, with the
+  same frameworks. **If your app lists FFmpegBuild itself, change that line to
+  `https://github.com/superuser404notfound/FFmpegBuild-SPM` and its `package:` name in the same step.** With both in the
+  graph SwiftPM refuses to resolve. Apps that only list AetherEngine have nothing to do. See
+  [installation.md › The FFmpeg package](docs/installation.md#the-ffmpeg-package).
+- **The ticker fix runs above 576 lines only (AE#1413).** `strict_still` gains at 1080i, and stays on there. On 480i and
+  576i television it gained no more than about 0.1 dB, so those sizes now save its GPU time. See
+  [formats.md › Deinterlacing](docs/formats.md#deinterlacing).
+
+### Fixed
+
+- **On a nearly full disk, a film on the software path ran on without picture and sound when its source stopped
+  answering.** The packet cache was left out when the disk had no room, and with it the pause from AE#1401. The cache now
+  moves to memory. iPhone, iPad and Mac only, since Apple TV keeps it in memory anyway. Found by a test that hung on a
+  loaded Mac (AE#1325).
+- **`setRate(_:)` ignores what is not a speed (AE#1511, reported by @jihongboo).** A negative rate or NaN passed the upper
+  limit and ended up in `playbackRate`. Negative rates, NaN and the infinities now change nothing. 0 is still a pause.
+- **A dead live channel is no longer asked 180 times a second (AE#1520, reported by @cmcpherson274).** Some servers answer every
+  request for a dead channel with 200, its last few hundred KB and a clean close. The reader took that for a source that
+  closes often and asked again at once, without end. More than ten connections within a second now wait like any other
+  failed one, and a source that keeps sending the same bytes is given up on. See
+  [api.md › Which kind a failed source open publishes](docs/api.md#which-kind-a-failed-source-open-publishes).
+- **A hole in an E-AC-3 7.1 track is filled again (AE#1505, reported by @Enf0).** The encoder that writes the silence stops at
+  5.1, so such a hole stayed open and the sound ran ahead of the picture until the next seek. It now gets 5.1 silence. Apple's
+  decoder took that in a 7.1 track on a Mac, with the sound after it on time; not tried on an Apple TV yet.
+- **The channel count goes up only once the output has settled (AE#1521, reported by @cmcpherson274).** After an HDMI output came back,
+  the write that raised the count hung for 10 s on an Apple TV and tvOS restarted its media services. It now waits 2.5 s. A
+  lower count still goes out at once. The `[SWDiag]` line reads the audio renderer off the main actor, so a hang there no
+  longer freezes the app.
+- **A failure after an interruption without an end reads as `.rebuffering` again (AE#1525, found and fixed by @cmcpherson274).** On
+  the native path a `play()` did not clear the interruption, so a later failure of the item showed as `.paused` first.
+- **The package builds with Xcode 26.6 again (AE#1507, fix by @qgadrian).** Its compiler gave up on one expression in
+  `PerFrameBenchmark.swift`.
+- **A seek on the software path no longer stalls the app's interface (#254).** Every seek emptied the decoders and the
+  audio renderer on the main actor, and the audio renderer alone takes about 50 ms, so animations missed a few frames.
+  Both now run on a queue of their own. A rewind in a live DVR window still waits. See
+  [architecture-software.md](docs/architecture-software.md#clock-and-transport). Covered by `SoftwareSeekFlushTests`.
+- **Playback goes on when an Apple TV gets its HDMI output back (by @playovahq).** When the output drops for a moment, for
+  example because another device on the same screen starts up, tvOS interrupts the audio session and never reports the end.
+  The software path then stood still until the host loaded again. The return of the output now ends that interruption, and
+  a session that was playing resumes. See [api.md › Background behaviour](docs/api.md#background-behaviour).
+- **An MPEG-TS HLS playlist on the software path, finite or still growing, starts at once (by @playovahq).** Its segments
+  start at 1.4 s when ffmpeg wrote them, and the clock started at zero: a still picture without sound for 1.4 s at every
+  open, and every position published 1.4 s late. The first segment is now zero, as the playlist says. A resume position
+  stored from such a playlist before this release lands up to that much later in the content.
+- **An HDR title on the remote-HLS bypass plays when the display refuses its master (by @playovahq).** An iPhone with an external
+  screen on USB-C can refuse a master with `VIDEO-RANGE=PQ` (`-11868`). The loopback route already fell back to its media
+  playlist there (#98); the bypass did not, showed nothing and reported nothing. It now mounts the variant behind the
+  master. A master whose variants all keep their sound apart ends with `.masterPlaylistRejected` instead.
+- **A live HLS feed that lists several segments at a time no longer ends between two batches (#1529, by @playovahq).** A packager
+  that cuts 6 s segments into 2 s ones lists three together, then nothing for 6 s. The feed was given up after six reads a
+  second apart, just as the next three were due (`ingestStalled`), and the channel opened again. The limit now follows how
+  much the playlist lists at a time.
+- **A remote HLS stream whose tracks AVPlayer lists late reports them.** The engine read the item's tracks at
+  `readyToPlay` and 2.5 s after the first `.playing`. When AVPlayer listed them outside those two moments, or only some of
+  them, `audioTracks` stayed empty for the whole session. What is missing is now read again when the list changes.
+- **A remote HLS session clears stale HDR and frame-rate modes instead of inheriting the previous session's.**
+  When a direct `nativeRemoteHLS` load or a probe-failure reroute (AE#154) uses `displayCriteriaOwner: .host` or
+  `.avKit`, `suppressDisplayCriteria`, or `audioOnly`, the engine now resets any previously applied display criteria
+  (deferring while another engine stays active). Engine-owned remote HLS video sessions also clear stale criteria once
+  AVPlayer reports SDR, without bouncing HDR-to-HDR transitions.
+- **A live channel that airs one recording over and over keeps playing on the software path.** Each round repeats the
+  one before it to the byte. The replay guard took that for a source sending itself again after a reconnect and held back
+  whole rounds, so the picture stood still from the second one on. The guard now starts over when the HLS playlist
+  announces the restart (`EXT-X-DISCONTINUITY`). See
+  [formats.md](docs/formats.md#discontinuities-in-a-live-mpeg-ts-source).
+- **Skipping in a Blu-ray film no longer freezes the picture on the Apple TV 4K (1st generation) (reported by DerPicknicker on
+  Discord).** After a skip or a resume the sound went on and the picture stood still or stayed black, for up to 17 s.
+  Most keyframes of such a film are not IDRs, and this device showed a picture only from certain later keyframes on.
+  On-demand H.264 up to 1080p30 with such keyframes now plays on the software path there. Every other device is unchanged. Not
+  confirmed on the device yet. See
+  [formats.md](docs/formats.md#open-gop-h264-on-the-apple-tv-4k-1st-generation).
+- **A paused seek to the start no longer skips the sound before a late picture (by @playovahq).** On the software path, a
+  film whose video begins seconds after its audio had its stopped clock moved onto the first picture, so play went on
+  from there and the sound before it was never heard. The clock now stays where the viewer put it.
+- **Apple TV keeps Atmos when playback starts on centre dialogue.** The stereo check mistook the dialogue
+  for silence and fell back to 5.1. The check now includes the centre channel in a 7.1 decode.
+- **H.264 4:4:4 films play on an iPhone (by @playovahq).** VideoToolbox answers that it can decode High 4:4:4 Predictive,
+  so the native path kept the film, reached `readyToPlay` and showed no picture. On iOS such a film now takes the
+  software path without asking, as it already does on tvOS. 4:2:2 plays natively there and keeps the probe's answer.
+  See [formats.md › High profiles](docs/formats.md#high-profiles-without-a-hardware-decoder).
+- **Playback no longer freezes minutes after a long source outage (AE#1494, reported and analysed by @samimt55).** With a
+  deep buffer, the native path restarted its producer below the media it still held once the source was back. When it
+  reached a segment it had to write again, nobody did, and the item failed about two minutes later. The engine now
+  restarts there. Such a restart also no longer reports `isSeeking` when the player simply read on.
+- **A source that is still down no longer uses up every retry in a tenth of a second (AE#1496, reported and measured by
+  @samimt55).** Once the reader's own reconnects were spent, the native path opened the source again at once, up to five
+  times within 20 to 80 ms, and then failed. While not one byte arrives it now waits 2 to 15 s between tries, for a
+  minute in all. A retry nobody asked for by seeking is no longer reported as `isSeeking`, also when AVPlayer has two
+  requests out and repeats the older one.
+- **The software path asks a lost source again while it still has film to play (AE#1497, reported and measured by
+  @samimt55).** After a failed read it played what it held and then failed, even when the source had been back for half
+  a minute. It now goes back to the last stored keyframe and reads on, every 5 to 30 s until that works or the stored
+  film has run out.
+- **`bufferedPosition` follows the read-ahead on VP9 and AV1 in Matroska.** The software path measured these two by packet
+  duration, and Matroska writes 16 ms durations over 16/17 ms timestamps at 60 fps, so the position stopped at the first
+  1 ms gap and a player saw nothing ahead with 20 s held. Each picture now lasts until the next one, as for H.264 and HEVC.
+- **Subtitles stay on the AirPlay receiver when PiP ends, and show in the engine's PiP window by themselves (AE#1485,
+  reported by @jihongboo).** `setNativeSubtitleRendering(false)` after PiP also took them off a receiver that was still
+  showing the picture. Needs `prepareNativeSubtitles`. The host, the receiver and the window of a `PictureInPictureSession` now ask separately.
+- **`preferredSubtitleLanguages` and `initialSubtitleTrackID` work on the remote-HLS bypass (AE#1487, reported by
+  @jihongboo).** AVPlayer picked by the system language there, or nothing at all.
+- **A live start after a hole in the audio no longer shows a still picture for seconds (#1481, by @playovahq).** On the software
+  path without a DVR window, audio from in front of the first keyframe could still start the clock: as a packet that the
+  demuxer hands over late, or because the timeline fold took the hole for a jump and moved the good audio back.
+- **A live channel whose audio stops for a few seconds keeps its picture moving (#1482, by @playovahq).** On the software path
+  without a DVR window the clock paused when the audio lead ran out, also when the broadcast went on with video alone, and
+  the picture stood still until 2 s of new audio had arrived. See
+  [architecture-software.md](docs/architecture-software.md#software-live-without-dvr).
+- **Playback no longer skips good film after a damaged stretch (#1476, by @playovahq).** Since 7.79.0 a stretch both tracks lost
+  is skipped, but the skip went to the next plan segment and not to where the picture is back. In a file with four holes of
+  1.3 s each it cost about 4 s of film at every hole. Playback now resumes on the first keyframe behind the hole.
+- **Subtitles come back after a seek to before the resume point on the software path (AE#1480, reported and analysed by
+  @SuperHangman).** With a text track selected while a resumed film was still loading, a later seek to in front of the
+  resume point showed no lines until the first one the session had already stored, 27 s in the report. The engine had
+  noted everything before the resume point as read. See
+  [architecture-native.md](docs/architecture-native.md#the-landing-after-a-seek-416). Covered by
+  `Issue1480SoftwareStartAnchorTests`.
+- **A live channel joined just before its timestamps wrap no longer drops pictures until the wrap.** FFmpeg gives the last
+  minute before the 33-bit wrap negative timestamps. On the software path the display layer took far more frames than it
+  could hold while its clock was negative, and dropped many of them. Sound was not affected. The renderers of such a
+  session now run on positive times. See [architecture-software.md](docs/architecture-software.md#clock-and-transport).
+  Covered by `LiveJoinBelowZeroTests`.
+- **A live channel joined just before its timestamps wrap no longer stands still at the start (#1478, by @playovahq).** FFmpeg
+  gives an MPEG-TS joined within 60 s of the 33-bit wrap negative timestamps. On the software path the clock started at
+  zero and waited until the broadcast got there, up to a minute. It now starts on the first sample. See
+  [architecture-software.md](docs/architecture-software.md#clock-and-transport). Covered by `SWClockAnchorPolicyTests`.
+- **A seek while paused is no longer undone by the next pause or play (#1474, by @playovahq).** On the software path, a `pause()` right after such a seek
+  read the clock before it had taken the new position over, and wrote the old one back: `seek(to:)` reported its landing,
+  and `play()` went on from where the film had stood before. Measured on an iPhone SE (2nd generation). See
+  [architecture-software.md](docs/architecture-software.md#clock-and-transport). Covered by `Issue549RendererClockResumeTests`.
+- **23.976 and 24 fps MKVs run evenly on the software path (AE#1466, suggested by @DrHurt).** Matroska rounds its
+  timestamps to milliseconds, so frames came 41 and 42 ms apart. They are now shown at their exact times, like on the
+  native path. See [architecture-software.md › Even frame times](docs/architecture-software.md#even-frame-times).
+- **Sidecar subtitles on a server's MPEG-TS transcode no longer show 10 s early (AE#1463, reported and measured by
+  @secunit404, fix by Rhainland in Silo-Server/AetherEngine#14).** ffmpeg starts such a stream's timestamps at 10 s, and
+  the subtitles the engine adds for `nativeRemoteHLS` did not say so. The engine now reads the first timestamp of the
+  segment playback opens on and writes it into the subtitle file. See
+  [formats.md › Timing](docs/formats.md#timing-of-the-bypass-renditions).
+- **Films with short E-AC-3 frames start at once (AE#1465, reported and analysed by @Componics).** Apple's decoder
+  refuses such a track in an HLS stream, so the film failed, was reloaded three times and only then moved to the software path,
+  about 15 s in on an Apple TV. E-AC-3 above 1,024 kbps is usually built like this. The engine now sees it
+  on the first frame and converts the audio, and the picture stays on the native path. See
+  [formats.md › Audio](docs/formats.md#audio).
+- **A live source loaded with `sequentialOrigin` is opened once (#1467, by @playovahq).** The open started a streaming GET that nothing reads on
+  live, and then the persistent connection that does. On a live origin the second connection joined later in the stream,
+  so a container that states its layout only at the start (FLV, Matroska) lost its header and did not play. Covered by
+  `Issue1100LiveSourceReuseTests`.
+- **A live MPEG-2 channel no longer starts with grey blocks (#1468, by @playovahq).** The pictures shown before the first keyframe of an open group
+  of pictures refer to pictures a late joiner never received. When the channel is coded as single fields, FFmpeg draws
+  them anyway and does not mark them. A live MPEG-2 session now starts with that keyframe, after each open and each
+  flush. Covered by `LiveStartLeadingPicturesTests`.
+- **A short segment at the end of a live playlist no longer ends the feed (#1470, by @playovahq).** The ingest reads the
+  playlist again after half of the last segment and gives up after a fixed number of reads without a new one. After a
+  1.6 s segment that limit was over in about 6 s, less than the origin needs for the 6.5 s segment that follows. The
+  ingest ended with `ingestStalled`, and the source was opened again further behind the live edge. The limit now lasts as
+  long as it does behind the longest listed segment.
+- **A seek in a playlist that is still growing keeps its target (#1471, by @playovahq).** Such a playlist (`EVENT`, no
+  `ENDLIST` yet) has no duration, which the engine publishes as 0, and the seek was clamped to that 0, so it landed at the
+  start of the film. Measured on an iPhone SE (2nd generation), where a seek to 9 s logged `began target=0.00`. The end of
+  what the playlist lists is the bound now, and `canSeek` no longer answers false there. AVPlayer reports a range that
+  ends a hold-back earlier, which can be behind the playhead, so that hold-back is added.
+- **A live fragmented MP4 over HTTP opens, and a finite MP4 sent as live is refused at once (#1469, by @playovahq).**
+  FFmpeg's `mp4` demuxer looks for the end of a source it believes is seekable, and a live feed has none, so the open
+  never returned. A live body that begins with `ftyp` is now read as not seekable, on one connection. When that ends, the
+  native route opens the source again instead of continuing in the middle of a box; the software and audio-only routes
+  report an error. The demuxer's index is dropped after each `mdat`, so it does not grow. A `moov` that lists samples or
+  comes after the `mdat` names a file and not a feed, and its open fails instead of waiting. A fragmented feed whose
+  `moov` also carries its first samples is refused too.
+- **A source that fails to open no longer makes the TV switch modes (AE#1460, reported by @CHANTXU64).** After a
+  failed first open the engine asked for SDR at 24 Hz before trying again, so the screen went black for a film that never
+  started. It now waits until the second open has read the real format and frame rate, and asks for nothing when that
+  one fails too. A film that opens on the second try gets its own mode, HDR included. Not tried on an Apple TV yet.
+- **`nativeVideoFrameRecovery` really sees a keyframe-only picture (AE#1346, found by @chicring).**
+  AVPlayer reports a frame rate of 0 for the engine's own playlist, and without a rate the check added in 7.87.0 never
+  ran. It now falls back to the rate the engine probed. It also judges the picture after going back from 2x to normal
+  speed, after a seek that comes in the first seconds, and in a session that resumes in the middle and shows only
+  keyframes from the start. The first repair comes 2 s sooner. @chicring measured on an iPhone 17 Pro that the
+  half-second hold brings the picture back.
+- **A slow seek reads the same on a Mac as on an Apple TV (AE#1459, reported and measured by @maximecmb).** At the seek
+  deadline macOS measured the buffer from the target and compared it with the old picture. A forward seek then never
+  read as starved and a backward one always did. Both are now measured from the picture on screen.
+- **A live MPEG-TS source that restarts its clock no longer has its connection reopened on the native path.** A source
+  can start its 33-bit clock again near zero and carry on with new media, at a file boundary on a channel made of files
+  or in the middle of a program. The native path read every such restart as an origin that re-sends played media, ended
+  the pump (`live source AXIS RESET detected`) and reopened the source, which could stall playback for seconds. It now
+  compares the keyframes after the restart with the ones played before it and reopens only when the source
+  really repeats itself. The no-cut watchdog also no longer reads the later backward step, when libavformat ends its
+  wrap correction, as video time going backwards. See [formats.md › Discontinuities in a live MPEG-TS
+  source](docs/formats.md#discontinuities-in-a-live-mpeg-ts-source).
+- **A live channel keeps its sound when the next program leaves the played audio stream out (native path).** Behind a
+  clock restart a live MPEG-TS source can carry fewer audio streams than before, for example two identical tracks and
+  then only one of them. The producer read only the stream it bound at the open, so a session bound to the missing one
+  cut every later segment without sound. It now keeps every audio stream readable and moves the track to a stream of
+  the same format that carries on, bridged tracks included, and back to the chosen one once that delivers again.
+  `activeAudioTrackIndex` moves with it. When no stream fits, it asks the host for a fresh session
+  through `liveSourceReset`. See [formats.md › Discontinuities in a live MPEG-TS
+  source](docs/formats.md#discontinuities-in-a-live-mpeg-ts-source).
+- **Sound that starts late after a live clock restart stays in sync (native path).** When the new program's sound began
+  seconds after its picture, the native path placed the first audio packet on the restart itself, and the sound played
+  ahead of the picture by that wait for the rest of the session. The audio track now moves by exactly what the picture
+  moved by.
+- **Sound keeps its place at every discontinuity of a live HLS source (native path).** The first audio packet behind a
+  discontinuity was placed on the discontinuity itself, although it rarely belongs exactly there. The sound then played
+  ahead of the picture by the difference, from a few milliseconds up to seconds when the sound starts late, until the next one. It now moves
+  by what the picture moved by when both are on one clock. Ad creatives whose sound has a clock of its own are placed as
+  before.
+- **Sound and picture that cross a live clock restart apart stay in sync (software path).** Each stream estimated its
+  own offset at the restart and took over the other stream's only when the two estimates were within 1 s. Sound that
+  ended more than a second before its picture, or started seconds after it in the new program, missed that, and stayed
+  that far off the picture until the next restart. A stream that reads next to the other one after its step now takes
+  that stream's offset.
+- **A DVR window survives a live clock restart and the step that follows it (software path).** A software live session
+  with a DVR window stores the audio tracks it does not play, and gave them the watched track's offset. A stored track
+  that crossed a clock step at another moment than that track landed 26.5 hours ahead in the ring, and everything real
+  was evicted again and again (`DVR eviction recovery`, `live source underrun`). It happened at the restart when the
+  stored track crossed first, minutes later when libavformat took its wrap correction back, and whenever the watched
+  track was absent from the new program. Stored tracks now find their own steps.
+- **A live channel keeps its sound when the next program leaves the played audio stream out (software path).** The
+  session played on without sound, and with a DVR window its clock stopped where the old stream ended. It now moves to
+  another audio track it keeps, in place, the same language first: a track the DVR ring stores, or one from the backlog
+  of a session without a ring. A stream the source adds after the open is kept too, in any format, and becomes a track
+  of the session when the sound moves to it. `activeAudioTrackIndex` moves with it. The choice of the viewer or the
+  host is kept, and the session goes back to it once it delivers steadily again. A track that only pauses is not left.
+- **A live clock that steps a few seconds ahead no longer freezes the native path.** A live MPEG-TS source can step its
+  clock 2 to 10 s ahead in the middle of a program, with no discontinuity flag and nothing missing. The native path
+  wrote the step out as a hole, and picture and sound stood still for its length. It now reads ahead until the other
+  stream has made the step too, and then carries the timeline on. A burst of every stream lost on the way is closed the
+  same way, and only the wait for the next keyframe is left of it. A gap in one stream alone stays as it was. See
+  [formats.md › Discontinuities in a live MPEG-TS source](docs/formats.md#discontinuities-in-a-live-mpeg-ts-source).
+- **A live clock that steps a few seconds back no longer skips program on the software path.** When a live source
+  stepped its clock back by less than 10 s while the program carried on, the software path dropped every picture until
+  the timestamps had caught up: a step of 5 s skipped 5 s of program. A backward step of 1.5 s or more now folds into the
+  timeline, as it already did on the native path. It is left alone for 30 s after a new connection, where it can be a
+  repeat.
+- **A short step back of the clock no longer costs the picture up to the next keyframe on the software path.** A live
+  session without a DVR window flushed its decoders at every folded jump of the picture, also where the program simply
+  carried on under a clock that stepped back a few seconds. The picture then stood still until the next keyframe. The
+  decoders are now flushed at such a step only where the source was damaged. A jump ahead is flushed as before, because
+  media may be missing there.
+- **A backward clock step under silence or a steady tone no longer stalls a software live session.** When the step
+  was a whole number of audio frames, the sound behind it equalled the sound before it bit for bit, at the same
+  timestamps. The replay guard read that as the source sending itself again and held every packet while it waited for
+  the picture to match, which new pictures never do. The session stood still for minutes. The guard now ends such a
+  scan once the picture has run on with nothing repeated.
+- **A live channel no longer stops at the first reconnect after a program that ended in a damaged picture.** When the
+  next program started on a lower clock, the replay guard kept that picture on hold. After the next reconnect it waited
+  for the old program's end time to come by again, held every packet, and ended the session when its limit was reached.
+- **A reconnect after a change of audio track no longer stalls or repeats on the software path.** The replay guard compared
+  the track the session opened with. When that one was gone, a repeat never ended for it and every packet was held for
+  minutes. When it was only not the played one, the played track's repeat passed. The guard now goes by the picture then,
+  and the repeat is taken out of every audio track.
+- **Bridged sound no longer falls further behind at every live discontinuity (native path).** When sound the engine
+  encodes again had to skip ahead at a discontinuity, the skip was applied again at each one that followed. A channel
+  with MPEG-1 Layer II or HE-AAC sound lost a little sync at every program change.
+- **A connection that resumes in the past is no longer shown twice when the sound is bridged (native path).** When a live
+  connection ends and the next one starts some seconds back with the same packets, a guard removes what was already
+  played. The native path left it out for sound it has to decode and encode again (MPEG-1 Layer II, HE-AAC in ADTS), took
+  the step back for a clock restart, and showed those seconds again. The guard reads the source's packets before the
+  bridge, so it now covers them.
+- **A connection replaced just after a live clock restart no longer replays the program before it.** A new live connection
+  starts some seconds in the past. Right after a clock restart that is the program before the restart, so both paths
+  played its end again, crossed the restart a second time and played the start of the new program again. Both now
+  remember what they read across the restart, recognize the repeat by timestamps and bytes, and carry on where the old
+  connection ended.
+- **tvOS: a paused session kept through a suspension finds its loopback server again (follow-up to AE#1373, by @Enf0).**
+  With `retainsVideoPipelineWhenBackgrounded` the player came back to a port that refused every connection (`-1004`),
+  because the check on return to the foreground only ran on iOS. The picture stood still until the stall recovery
+  replaced the server. tvOS now runs the same check, so the port is bound again before the viewer presses play.
+- **A 48 fps film asks the TV for a mode an Apple TV has (reported by FunnyBoy on Discord).** The engine asked for
+  48 Hz. tvOS ignored the whole request, HDR included, so an HDR10 film stayed in SDR. The engine now asks for
+  59.94 or 60 Hz. Not yet checked on a TV. See [formats.md](docs/formats.md#when-an-hdr-master-is-served).
+
 ## [7.87.0] - 2026-12-26
 
 ### Added

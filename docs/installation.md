@@ -14,7 +14,7 @@ How to add AetherEngine to an app, what it needs, and how to turn on the optiona
 Swift Package Manager:
 
 ```swift
-.package(url: "https://github.com/superuser404notfound/AetherEngine", from: "7.87.0")
+.package(url: "https://github.com/superuser404notfound/AetherEngine", from: "8.0.0")
 ```
 
 Then link the `AetherEngine` product. Add `AetherEngineSMB` too if you want to play from SMB shares ([guide.md › SMB shares](guide.md#smb-shares)).
@@ -120,7 +120,7 @@ How each works and how close the fold gets to the composed picture: [Dolby Visio
 List the traits on the package dependency:
 
 ```swift
-.package(url: "https://github.com/superuser404notfound/AetherEngine", from: "7.87.0",
+.package(url: "https://github.com/superuser404notfound/AetherEngine", from: "8.0.0",
          traits: ["TrueHDObjectAudio", "DTSXObjectAudio", "DolbyVisionFelCurves", "DolbyVisionStillReshaping"])
 ```
 
@@ -132,6 +132,21 @@ List the traits on the package dependency:
 2. Depend on a small local package that depends on AetherEngine with the traits set and re-exports it (`@_exported import AetherEngine`). [Probes/AllTraits](../Probes/AllTraits/Package.swift) is such a package with every trait on, and `Probes/DolbyVisionPulse/Device/PulseEngine` one with `DualLayerDolbyVision` alone.
 
 **Building the engine itself** with traits: `swift build --traits TrueHDObjectAudio,DTSXObjectAudio,DualLayerDolbyVision,DolbyVisionFelCurves,DolbyVisionStillReshaping,BitstreamMediaClock` (or `--enable-all-traits`). CI builds and tests the all-traits configuration on every code change and the default one on `main`, and nightly builds the all-traits engine for tvOS and iOS through `Probes/AllTraits`.
+
+## The FFmpeg package
+
+The engine gets FFmpeg from [FFmpegBuild-SPM](https://github.com/superuser404notfound/FFmpegBuild-SPM), which downloads the ZIPs of one [FFmpegBuild](https://github.com/superuser404notfound/FFmpegBuild) release, about 90 MB. Up to 7.87.0 it used FFmpegBuild itself. That repository holds the same frameworks plus every older binary in its history, about 890 MB in a fresh clone.
+
+**If your app lists FFmpegBuild itself,** for example to import `AetherLibavformat`, change it together with the engine:
+
+```swift
+.package(url: "https://github.com/superuser404notfound/FFmpegBuild-SPM", from: "4.5.0")
+
+// Target:
+.product(name: "AetherLibavformat", package: "FFmpegBuild-SPM")
+```
+
+The switch comes with a major version (8.0.0), so `from: "7.x"` does not pull it in by itself. Module names and version numbers stay the same. Both packages declare the same targets, so with FFmpegBuild still in the graph SwiftPM stops with an error about similar targets.
 
 ## FFmpeg in the same app
 
@@ -228,4 +243,4 @@ AetherEngine uses [Semantic Versioning](https://semver.org). The public API (eve
 | Minor | Adds public API or codec / format support |
 | Patch | Fixes bugs, no public API change |
 
-Teams that want to opt into minor versions explicitly pin `.upToNextMinor(from: "7.87.0")`.
+Teams that want to opt into minor versions explicitly pin `.upToNextMinor(from: "8.0.0")`.

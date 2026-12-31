@@ -24,6 +24,9 @@ nonisolated func preferredOutputChannels(sourceChannels: Int?, maxOutput: Int) -
 
 extension AetherEngine {
 
+    /// How long a route has to stay as it is before the channel count goes up again.
+    nonisolated static let channelRaiseSettleSeconds: Double = 2.5
+
     /// Pure: the value to write, or nil when the session already holds it. The compare runs where
     /// the write does (on the session queue, against freshly read values), so a burst of route
     /// notifications, or the one a write may itself trigger, ends at the first no-op.
@@ -33,10 +36,11 @@ extension AetherEngine {
     /// change the step-down itself triggers would climb straight back up.
     nonisolated static func channelPreferenceTarget(
         preferredNow: Int, sourceChannels: Int?, maxOutput: Int,
-        route: String = "", landed: LandedChannelPreference? = nil
+        route: String = "", landed: LandedChannelPreference? = nil, mayRaise: Bool = true
     ) -> Int? {
         let wanted = preferredOutputChannels(sourceChannels: sourceChannels, maxOutput: maxOutput)
         if wanted == preferredNow { return nil }
+        if !mayRaise, wanted > preferredNow { return nil }
         if let landed, landed.wanted == wanted, landed.maxOutput == maxOutput, landed.route == route,
            landed.landed == preferredNow {
             return nil
@@ -58,6 +62,7 @@ extension AetherEngine {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                self.raiseChannelPreferenceOnceSettled()
                 let generation = self.loadGeneration
                 if self.loadedOptions.sendsAnyBitstream {
                     await BitstreamOutput.refreshRoute()
@@ -72,24 +77,47 @@ extension AetherEngine {
                     await self.resolveBitstreamContinuousAudio(routeIsFresh: true)
                     guard generation == self.loadGeneration else { return }
                 }
-                self.refreshRendererChannelPreference(reason: "route change")
+                self.refreshRendererChannelPreference(reason: "route change", mayRaise: false)
                 self.reconcileBitstreamRoute(reason: "route change")
             }
         }
         retainLifecycleObserver(observer)
     }
 
+    /// AE#1521: a higher count written the moment an HDMI output is listed again did not return for 10 s on an
+    /// Apple TV 4K, five times out of five, and took the media services down with it. Written 2.6 s after the
+    /// return it was harmless, three out of three. A lower count still goes out at once.
+    func raiseChannelPreferenceOnceSettled() {
+        channelPreferenceRaise?.cancel()
+        channelPreferenceRaise = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(Self.channelRaiseSettleSeconds)) } catch { return }
+            self?.refreshRendererChannelPreference(reason: "route settled")
+        }
+    }
+
+    /// Whether an activation may raise the count itself. Any other route change does not hold it back: a title
+    /// that starts behind a display mode switch gets its count before the first sample, not in the middle of it.
+    var channelRaiseIsSafe: Bool {
+        // Lost, or back and not noticed yet: reading the route can take seconds.
+        if hdmiOutputLost { return false }
+        guard let hdmiReturnedAt else { return true }
+        let passed = Double(DispatchTime.now().uptimeNanoseconds - hdmiReturnedAt.uptimeNanoseconds) / 1_000_000_000
+        return passed >= Self.channelRaiseSettleSeconds
+    }
+
     /// Rewrites the channel preference when the route or the source's channel count moved. Also run
     /// after an in-place live audio switch (AE#1100), which changes the source side without a load.
-    func refreshRendererChannelPreference(reason: String) {
-        guard ownsChannelPreference else { return }
+    func refreshRendererChannelPreference(reason: String, mayRaise: Bool = true) {
+        let isOwed = mayRaise && channelRaiseOwedToLoad == loadGeneration
+        if mayRaise { channelRaiseOwedToLoad = nil }
+        guard ownsChannelPreference || isOwed else { return }
         // Bitstream passthrough keeps "no preference" (`BitstreamOutput`); the MAT detour's own route
         // changes land here too.
         guard !bitstreamPrepareInFlight, !bitstreamPassthroughCandidate() else { return }
         holdRendererChannelPreference()
         // Same source the activation path resolves: the engines' coordinated maximum, else this
         // engine's own track, so a stereo title is never presented to the route as 8 channels.
-        let sources = SharedOutputCoordinator.shared.preferredSourceChannels ?? ownSourceChannels()
+        let sources = sharedOutputCoordinator.preferredSourceChannels ?? ownSourceChannels()
         _ = enqueueAudioSessionTransition {
             // Off the main actor (AE#538): the reads, the compare and the write are one step.
             let session = AVAudioSession.sharedInstance()
@@ -98,7 +126,7 @@ extension AetherEngine {
                 preferredNow: session.preferredOutputNumberOfChannels,
                 sourceChannels: sources, maxOutput: session.maximumOutputNumberOfChannels,
                 route: AetherEngine.channelPreferenceRouteIdentity(session),
-                landed: ChannelPreferenceLedger.shared.landed
+                landed: ChannelPreferenceLedger.shared.landed, mayRaise: mayRaise
             ) else { return }
             guard let landed = AetherEngine.writeRendererChannelPreference(
                 wanted: wanted, maxOutput: session.maximumOutputNumberOfChannels, reason: reason) else { return }

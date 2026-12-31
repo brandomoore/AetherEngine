@@ -1,3 +1,4 @@
+import os
 import Testing
 import Foundation
 import CoreMedia
@@ -13,7 +14,7 @@ struct CaptureDisplayedFrameTests {
 
     @Test("nothing loaded captures nothing")
     func idleEngine() async throws {
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         #expect(await engine.captureDisplayedFrame() == nil)
     }
 
@@ -22,9 +23,10 @@ struct CaptureDisplayedFrameTests {
     func nativePaused() async throws {
         let file = try await ItemSwapStillTests.fixtureURL()
         defer { try? FileManager.default.removeItem(at: file) }
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { engine.stop() }
-        _ = try await engine.load(url: file)
+        // Never started: the clip has 4 s, and a busy machine could get here after its end (AE#1325).
+        _ = try await engine.load(url: file, options: LoadOptions(autoplay: false))
         let host = try #require(engine.nativeHost)
         try await waitFor { host.isVideoReadyForDisplay }
         engine.pause()
@@ -44,7 +46,7 @@ struct CaptureDisplayedFrameTests {
     func softwarePaused() async throws {
         let file = try await ItemSwapStillTests.fixtureURL()
         defer { try? FileManager.default.removeItem(at: file) }
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { engine.stop() }
         let view = AetherPlayerView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
         // The renderer reads back only a frame it has drawn, and it draws only on screen.
@@ -86,7 +88,7 @@ struct CaptureDisplayedFrameTests {
     func softwarePlaying() async throws {
         let file = try await ItemSwapStillTests.fixtureURL()
         defer { try? FileManager.default.removeItem(at: file) }
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { engine.stop() }
         let view = AetherPlayerView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
         engine.bind(view: view)
@@ -110,6 +112,8 @@ struct CaptureDisplayedFrameTests {
         #expect(AetherEngine.frameCaptureReadsNativeOutput(videoFormat: .hdr10, externalPlaybackActive: false))
         #expect(!AetherEngine.frameCaptureReadsNativeOutput(videoFormat: .dolbyVision, externalPlaybackActive: false))
         #expect(!AetherEngine.frameCaptureReadsNativeOutput(videoFormat: .sdr, externalPlaybackActive: true))
+        #expect(!AetherEngine.frameCaptureReadsNativeOutput(policy: .decodedOnly, videoFormat: .sdr,
+                                                            externalPlaybackActive: false))
     }
 
     static func p010(tagged: Bool, width: Int = 64, height: Int = 32) throws -> CVPixelBuffer {
@@ -159,19 +163,23 @@ struct CaptureDisplayedFrameTests {
                 != kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String)
     }
 
-    nonisolated static func blockedRead() { Thread.sleep(forTimeInterval: 3) }
+    nonisolated static func blockedRead(until released: DispatchSemaphore) { _ = released.wait(timeout: .now() + 120) }
 
     @Test("a decode that overruns its budget gives up, even one that ignores cancellation")
     func decodeBudget() async throws {
         let extractor = FrameExtractor(url: URL(fileURLWithPath: "/nonexistent-ae1318.mp4"))
-        let started = ContinuousClock.now
+        let released = DispatchSemaphore(value: 0)
+        let readEnded = OSAllocatedUnfairLock(initialState: false)
         let image = await AetherEngine.boundedDecode(on: extractor, budgetSeconds: 0.05) { _ in
             // A blocked read: it neither checks nor answers cancellation.
-            Self.blockedRead()
+            Self.blockedRead(until: released)
+            readEnded.withLock { $0 = true }
             return nil
         }
         #expect(image == nil)
-        #expect(ContinuousClock.now - started < .seconds(2))
+        // Back while the read still blocks, however long a busy machine took to get here.
+        #expect(!readEnded.withLock { $0 })
+        released.signal()
     }
 
     nonisolated static let profile81URL = URL(fileURLWithPath: #filePath)
@@ -185,7 +193,7 @@ struct CaptureDisplayedFrameTests {
           .enabled(if: ItemSwapStillTests.vendsPausedFrames
                    && FileManager.default.fileExists(atPath: CaptureDisplayedFrameTests.profile81URL.path)))
     func profile81() async throws {
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { engine.stop() }
         _ = try await engine.load(url: Self.profile81URL)
         let host = try #require(engine.nativeHost)

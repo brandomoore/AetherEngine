@@ -82,6 +82,15 @@ struct SWClockAnchorPolicyTests {
         #expect(r.sessionZeroSeconds == 0)
     }
 
+    @Test("a live join below the 33-bit wrap starts the clock on its first sample")
+    func liveJoinBelowWrap() {
+        let r = SWClockAnchorPolicy.resolve(initialSeconds: 0, firstSampleSeconds: -15, isLive: true)
+        #expect(r.anchorSeconds == -15)
+        #expect(r.sessionZeroSeconds == 0)
+        let small = SWClockAnchorPolicy.resolve(initialSeconds: 0, firstSampleSeconds: -0.3, isLive: true)
+        #expect(small.anchorSeconds == 0)
+    }
+
     @Test("a large negative first PTS on a cold start keeps the zero anchor")
     func largeNegativeFirstPts() {
         let r = SWClockAnchorPolicy.resolve(initialSeconds: 0, firstSampleSeconds: -5)
@@ -103,6 +112,37 @@ struct SWClockAnchorPolicyTests {
         for origin in [0, 0.021, 1.4, 2.0] {
             #expect(SWClockAnchorPolicy.resumeSessionZero(sourceOriginSeconds: origin) == 0)
         }
+    }
+
+    @Test("a source read by playlist time starts on its origin, however small")
+    func playlistTimeStartsAtItsOrigin() {
+        let load = SWClockAnchorPolicy.loadZero(sourceOriginSeconds: 1.44, isReadByPlaylistTime: true)
+        #expect(load.sessionZero == 1.44)
+        #expect(load.coldStartAnchor == 1.44)
+        // The first sample then keeps that anchor, so the zero of the load stands.
+        let armed = SWClockAnchorPolicy.resolve(initialSeconds: load.coldStartAnchor, firstSampleSeconds: 1.483)
+        #expect(armed == .init(anchorSeconds: 1.44, sessionZeroSeconds: 0))
+        #expect(SWClockAnchorPolicy.sourceSeconds(forSession: 0, sessionZeroSeconds: load.sessionZero) == 1.44)
+    }
+
+    @Test("a file keeps its lead-in, and one that starts at 600 s is still anchored by its first sample")
+    func fileKeepsItsLeadIn() {
+        let near = SWClockAnchorPolicy.loadZero(sourceOriginSeconds: 1.44, isReadByPlaylistTime: false)
+        #expect(near.sessionZero == 0 && near.coldStartAnchor == 0)
+        let far = SWClockAnchorPolicy.loadZero(sourceOriginSeconds: 600, isReadByPlaylistTime: false)
+        #expect(far.sessionZero == 600 && far.coldStartAnchor == 0)
+    }
+
+    @Test("a hole at the head does not move the playlist's zero, a file's resolved zero counts")
+    func holeAtTheHeadKeepsThePlaylistsZero() {
+        let armed = SWClockAnchorPolicy.resolve(initialSeconds: 1.44, firstSampleSeconds: 9.44)
+        #expect(armed.anchorSeconds == 9.44)
+        #expect(SWClockAnchorPolicy.zeroAfterAnchoring(
+            loadZero: 1.44, resolvedZero: armed.sessionZeroSeconds, isReadByPlaylistTime: true) == 1.44)
+        #expect(SWClockAnchorPolicy.zeroAfterAnchoring(
+            loadZero: 0, resolvedZero: 600, isReadByPlaylistTime: true) == 600, "no origin was known at the load")
+        #expect(SWClockAnchorPolicy.zeroAfterAnchoring(
+            loadZero: 600, resolvedZero: 603, isReadByPlaylistTime: false) == 603)
     }
 
     @Test("an unknown or negative origin is no session zero")

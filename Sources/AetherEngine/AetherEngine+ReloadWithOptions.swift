@@ -195,9 +195,9 @@ extension AetherEngine {
         }
         if !loadDecided.isEmpty {
             EngineLog.emit(
-                "[AetherEngine] #460: \(loadDecided.joined(separator: ", ")) not applied to this session: the "
-                + "load decided it together with the display rate it asked for, and a rebuild keeps that "
-                + "decision (#853). It takes effect at the next load",
+                "[AetherEngine] #460: \(loadDecided.joined(separator: ", ")) not applied to this session: "
+                + "only a fresh load decides it (a rebuild keeps the session's display rate and position, "
+                + "#853). It takes effect at the next load",
                 category: .engine
             )
         }
@@ -227,6 +227,9 @@ extension AetherEngine {
             // #853: a load-decided field is not applied to this session, but the loads the engine makes
             // from `loadedOptions` later (a title switch, the ingest reroute) must see the correction.
             if loadDecided.contains("inverseTelecine") { setLoadedInverseTelecine(proposed.inverseTelecine) }
+            if loadDecided.contains("resumeSnapBackSeconds") {
+                setLoadedResumeSnapBackSeconds(proposed.resumeSnapBackSeconds)
+            }
             return SessionOptionCorrectionOutcome(
                 applied: applied, sessionOwned: sessionOwned + loadDecided, rebuilt: false)
         }
@@ -415,6 +418,7 @@ enum SessionOptionCorrection {
         "sharedOutputRole",
         "timelineOrigin",
         "decryption",
+        "convertsHDR10PlusToDolbyVision",
     ]
 
     /// The fields a running SESSION owns, which a correction may name and the rebuild then decides
@@ -427,10 +431,10 @@ enum SessionOptionCorrection {
     /// which is the half that a host actually reads while its correction is happening.
     static let sessionOwnedFields: [String] = ["autoplay"]
 
-    /// #853: fields the LOAD decides together with the display rate it asks for. Every rebuild keeps the
-    /// session's decision (a session-preserving reload must not move the panel's refresh rate), so a
-    /// correction of one is reported and takes effect at the next load, with or without a transport.
-    static let loadDecidedFields: [String] = ["inverseTelecine"]
+    /// #853: fields only a fresh load decides. Every rebuild keeps the session's decision (display rate
+    /// for `inverseTelecine`, exact position for `resumeSnapBackSeconds`), so a correction is reported
+    /// and stored for later loads without tearing down the session.
+    static let loadDecidedFields: [String] = ["inverseTelecine", "resumeSnapBackSeconds"]
 
     /// Split what the correction changed into what the reload applies, what the session decides, and
     /// what only the next load decides.
@@ -484,6 +488,11 @@ enum SessionOptionCorrection {
         }
         // AE#1180: the keys belong to the source, and a session opened without them has already failed.
         if proposed.decryption != current.decryption { refused.append("decryption") }
+        // HDR10+ -> Dolby Vision decides what the display was asked for at load (Dolby Vision instead of
+        // HDR10), and an in-place rebuild runs no criteria handshake, so the next load takes the change.
+        if proposed.convertsHDR10PlusToDolbyVision != current.convertsHDR10PlusToDolbyVision {
+            refused.append("convertsHDR10PlusToDolbyVision")
+        }
         return refused
     }
 
@@ -674,20 +683,20 @@ enum SessionOptionCorrection {
     static let knownFields: [String] = [
         "sourceDiagnosticsContext",
         "omitCriteriaColorExtensions", "suppressDisplayCriteria", "displayCriteriaOwner", "httpHeaders", "decryption", "nativeVideoFrameDiagnostics", "nativeVideoFrameRecovery", "hostRetriesExhaustedLiveReplay",
-        "keepDvh1TagWithoutDV", "forceDolbyVisionOnNonDVDisplay", "preferHDR10PlusOverForcedDolbyVision", "dolbyVisionHandling", "hdr10PlusHandling", "untaggedVideoColor", "preferDualLayerDolbyVision", "dualLayerRoute", "foldsDolbyVisionFEL", "upscalesLowResolutionVideo", "upscaleScaler", "lineArt", "upscalesFullHDVideo", "limitsUpscalingTo720p", "ewaLanczos", "upscaleYieldsToAtmos", "videoProcessing", "matchContentEnabled",
+        "keepDvh1TagWithoutDV", "forceDolbyVisionOnNonDVDisplay", "preferHDR10PlusOverForcedDolbyVision", "dolbyVisionHandling", "hdr10PlusHandling", "untaggedVideoColor", "preferDualLayerDolbyVision", "dualLayerRoute", "foldsDolbyVisionFEL", "upscalesLowResolutionVideo", "upscaleScaler", "lineArt", "upscalesFullHDVideo", "limitsUpscalingTo720p", "ewaLanczos", "upscaleYieldsToAtmos", "videoProcessing", "convertsHDR10PlusToDolbyVision", "matchContentEnabled",
         "panelIsInHDRMode", "attemptsHDRMasterOnUnprovenPanel", "panelPresentsDolbyVision",
         "audioBridgeMode", "objectAudioRendering", "rendersDTSXObjectAudio", "audioBitstreamPassthroughCodecs", "audioBitstreamDTSHDHighBitRate", "audioBitstreamDecodesDTSX", "audioBitstreamIgnoresDialnorm", "audioBitstreamMediaClock", "legacyBitstreamLossless",
         "stereoPresentation", "declaredPictureArea", "declaresDetectedPictureArea",
         "pictureAreaDetectionBudgetSeconds", "isLive", "audioOnly",
         "dvrWindowSeconds",
         "softwareDVRRetention", "liveDVRByteBudget",
-        "liveBlockingReload", "liveJoinProfile", "sourceOpenPolicy", "detourBlockBudgetSeconds", "sourceTailPrefetchBytes", "boundsResumedHeadFetch", "liveStartupGraceSeconds", "liveStartupSingleSegmentMinimumSeconds", "liveEdgeCushionSeconds", "recordingLookbackSeconds", "liveJoinStartsImmediately", "liveFastJoin", "prefersDirectLiveH264", "liveRebufferResumeSeconds", "rejoinsLiveEdgeAfterStall", "liveJoinsAtPlaylistStart",
+        "liveBlockingReload", "liveJoinProfile", "sourceOpenPolicy", "detourBlockBudgetSeconds", "sourceTailPrefetchBytes", "boundsResumedHeadFetch", "liveStartupGraceSeconds", "liveStartupSingleSegmentMinimumSeconds", "liveEdgeCushionSeconds", "recordingLookbackSeconds", "liveJoinStartsImmediately", "liveFastJoin", "prefersDirectLiveH264", "liveRebufferResumeSeconds", "rejoinsLiveEdgeAfterStall", "liveJoinsAtPlaylistStart", "liveStartAudioLeadSeconds",
         "clampsLiveResumeToWindow", "nativeRemoteHLS", "nativeRemoteHLSIngestFallback", "nativeRemoteHLSReadinessBudgetSeconds", "timelineOrigin",
         "preserveASSMarkup", "prepareNativeSubtitles", "recognizesBitmapSubtitleText", "eagerNativeSubtitleReaders", "nativeAudioTrackMenu", "serveIFramePlaylist", "generatesBackgroundScrubPreviews", "confirmAtmos",
         "nativeSubtitlePreferredLanguages", "sequentialOrigin", "maxConcurrentSourceRequests", "heldSourceConnection",
         "sharesSourceBytes", "sourceByteStoreMemoryBytes",
         "declaredDurationSeconds", "probesize", "maxAnalyzeDuration", "skipsContainerAttachments", "readsContainerAttachmentsAtOpen", "readsContainerAttachmentsAtFirstFrame", "preferredAudioLanguages",
-        "preferredSubtitleLanguages", "externalSubtitles", "initialSubtitleTrackID", "forwardBufferSegments", "vodSegmentDuration", "vodStartsPromptly", "sessionCacheByteBudget", "sessionCacheHardLimitBytes", "sessionCacheFreeReserveBytes", "softwarePacketCacheStorage", "retainsSessionCacheAfterStop", "progressiveSegmentDelivery", "autoplay", "nativeSourcePlaybackRange",
+        "preferredSubtitleLanguages", "externalSubtitles", "initialSubtitleTrackID", "forwardBufferSegments", "vodSegmentDuration", "vodStartsPromptly", "resumeSnapBackSeconds", "sessionCacheByteBudget", "sessionCacheHardLimitBytes", "sessionCacheFreeReserveBytes", "softwarePacketCacheStorage", "retainsSessionCacheAfterStop", "progressiveSegmentDelivery", "autoplay", "nativeSourcePlaybackRange",
         "audioDelaySeconds", "audioShaping", "normalizationGainDB", "teletextPage", "embeddedClosedCaptionPreference", "deinterlaceMode", "deinterlaceFieldRate", "deinterlaceDecomb", "inverseTelecine", "softwarePathHardwareDecode", "preferredDecodePath", "transcodesVideoForAirPlayReceiver",
         "escalatesToSoftwarePath", "sharedOutputRole", "preparesNativeHLSVolumeGain", "isLiveRejoin", "subtitleSessionCarryover", "hlsPlaylistProvenByBody",
         "inverseTelecineCarryover",

@@ -328,7 +328,7 @@ struct VideoFrameTapTests {
 
     @Test("nothing loaded finishes the stream at once")
     func idleEngine() async throws {
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         var frames = 0
         for await _ in engine.installVideoFrameTap() { frames += 1 }
         #expect(frames == 0)
@@ -339,7 +339,7 @@ struct VideoFrameTapTests {
     func session(software: Bool) async throws {
         let file = try await ItemSwapStillTests.fixtureURL()
         defer { try? FileManager.default.removeItem(at: file) }
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { engine.stop() }
         let view = AetherPlayerView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
         engine.bind(view: view)
@@ -353,7 +353,10 @@ struct VideoFrameTapTests {
         var lead = -Double.infinity
         for await frame in stream {
             frames.append(frame)
-            lead = max(lead, frame.presentationTime - engine.sourceTime)
+            // The running clock where there is one. The published time is as old as the main actor's last turn,
+            // and a busy machine then read a frame as early that was not (AE#1325).
+            let now = engine.softwareHost?.rendererSourceClock?.seconds ?? engine.sourceTime
+            lead = max(lead, frame.presentationTime - now)
             if frames.count == 4 { engine.stop() }
         }
         #expect(frames.count >= 4)
@@ -368,7 +371,7 @@ struct VideoFrameTapTests {
     func suspends() async throws {
         let file = try await ItemSwapStillTests.fixtureURL()
         defer { try? FileManager.default.removeItem(at: file) }
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { engine.stop() }
         _ = try await engine.load(url: file)
         engine.setRate(0.25)

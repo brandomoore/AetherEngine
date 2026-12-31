@@ -767,6 +767,20 @@ For subtitles that left the rebuilt session without a drain target: no cue was d
 
 The native host shell had the same split (Sodalite#149): checking `playbackBackend` alone threw away the `NativeAVPlayerHost` the teardown had kept, and the viewer came back from a tvOS screensaver to playing video with a dead system Now-Playing card.
 
+### Main-actor time of a software seek
+
+Current rule: [architecture-software.md › Clock and transport](architecture-software.md#clock-and-transport).
+
+**Mac (M5 Pro),** measured on 2026-12-30 in a Release build with `aetherctl play --sw`, 20 seeks per run, one second apart, while playing. The value is the longest time the main thread did not answer a ping from a second thread, per seek.
+
+| Source | Seeks per version | Flushes on the main actor (shortest / median / longest) | Flushes off it |
+| --- | --- | --- | --- |
+| AV1 10-bit, 3840x2160 at 60 fps, AAC | 80 | 39.5 / 52.6 / 59.4 ms | under 4 ms, every seek |
+| MPEG-2, 1920x1080 at 30 fps, AC-3 | 20 | 39.7 / 50.5 / 54.0 ms | under 4 ms, every seek |
+
+- Nearly all of it is `AVSampleBufferAudioRenderer.flush()`: 46 to 58 ms over eight AV1 seeks. The video decoder's flush took about 1 ms, once 9 ms.
+- Not measured on an Apple TV.
+
 ### Dual-layer in-place output metadata
 
 Measured on the Mac only: writing output metadata in place changes no pixel, so the dual-layer base-layer decoder does it (`allowsInPlaceOutputMetadata`).
@@ -1367,6 +1381,18 @@ Measured on 2026-12-10, Apple M1 (7 GPU cores), macOS 27.2. **The answer first: 
 | A15: 1280x720 | 33.9 ms | 16.7 ms | 2.5 ms | 5.3 ms |
 | A15: 1920x1080 | | | 2.8 ms | 6.0 ms |
 
+**Cost on an A19.** Savahd ran `runPerFrameBenchmarks` on an Apple TV 4K (4th generation, tvOS 27.3) with a Release build of `b738f9c7a` ([AE#1473](https://github.com/superuser404notfound/AetherEngine/issues/1473), 2026-12-27). Median of three runs, wall time per frame back to back:
+
+| Source to 3840x2160 | Automatic | Lanczos-3 | `ewa_lanczos` |
+|---|---|---|---|
+| 720x480 | 2.0 ms (ML 2x, then Lanczos-3) | 0.7 ms | 11.4 ms, any-ratio kernel |
+| 1280x720 | 4.8 ms (ML 1.5x, then Lanczos-3) | 0.8 ms | 0.8 ms |
+| 1920x1080 | | 0.9 ms | 0.8 ms |
+
+- The automatic column is not comparable with the A15 row above, which still had MetalFX after the ML pass. The 720p case is there for comparison only: playback takes a 720p source straight to Lanczos-3 (AE#1229).
+- Paced by a clock the same work reads higher. The stage's median for 1080p with Lanczos-3 was about 3.5 ms at 24 to 60 fps, and 14.5 to 15.3 ms for 720p with ML 1.5x then Lanczos-3. That test kept one frame in flight at a time.
+- VideoToolbox offers no ML factor for 1920x1080 on the A19 either (`supportedScaleFactors` is empty). It lists 1.5x for 1280x720, and 1.5x and 2x for 720x480.
+
 **Lanczos finishes the SD plan since 2026-12-12.** The table above already holds the answer, so no new run was made:
 
 - After the ML pass the final scaler does not matter: on the 480p MPEG-2 frames ML then Lanczos-3 scored 49.26 and ML then MetalFX 49.23.
@@ -1684,6 +1710,25 @@ On 2026-12-21 the same Apple TV played the file on the software host, still on 7
 Measured again on 2026-12-25 on the same Apple TV (tvOS 26.6.1), with a stand-alone app and no host patch, after 7.85.0: upstream main showed the paused picture at 14 s green, the same main with this rule showed it in its own colours. On the software host the 24 fps film then ran at the clock's rate with no decoder drop and took about 8% of a core.
 
 Current rule: [formats.md › High profiles without a hardware decoder](formats.md#high-profiles-without-a-hardware-decoder).
+
+### H.264 resumes without a picture on the A10X
+
+Read from a tester's log of 2026-12-29: Apple TV 4K (A10X, tvOS 26.6.1), Sodalite on engine 7.85.0, a 1080p H.264 High L4.1 film with DTS-HD in an MKV. Four native starts in the same few minutes of film:
+
+| First segment opens at | First picture (`isReadyForDisplay`) |
+| --- | --- |
+| 2904.57 s | 6.1 s after the sound, at the keyframe at 2912.58 s |
+| 2916.58 s | before the sound |
+| 2920.50 s | none in the 15 s until the viewer stopped |
+| 2936.52 s | 16.9 s after the sound, at the keyframe at 2956.54 s |
+
+AVPlayer reported `playing` throughout, and segments arrived in time. Five skips each landed within 0.4 s. The tester saw the picture stand for 5 to 10 s after a skip while the sound went on. The log does not show that part, because the layer stays ready.
+
+Inferred, not measured: the keyframes that brought a picture were IDRs and the others were not. The film itself was not at hand. A 30 s sample of another Blu-ray that froze on the same device has IDRs at 0, 12.6 and 25.1 s and an ordinary I picture about every second between them.
+
+The device can decode such films on the CPU. The same log holds two software sessions of 2026-12-19 with H.264 1080p24 on libavcodec, 30 and 78 minutes long. The whole app mostly took 18 to 30% CPU (`cpuprobe`), and the layer dropped 2 and 5 pictures. The new rule itself has not run on an A10X yet.
+
+Current rule: [formats.md › Open-GOP H.264](formats.md#open-gop-h264-on-the-apple-tv-4k-1st-generation).
 
 ### H.264 HDR on the media playlist on tvOS
 

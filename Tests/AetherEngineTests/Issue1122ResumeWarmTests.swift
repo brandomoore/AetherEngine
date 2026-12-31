@@ -36,6 +36,9 @@ struct Issue1122ResumeWarmTests {
         let boundary = try #require(RemoteHLSResumeWarm.target(
             startPosition: 12, playlist: media, playlistURL: Self.variantURL, variantCount: 1))
         #expect(boundary.index == 2, "a position on a boundary belongs to the segment that starts there")
+        let hairBefore = try #require(RemoteHLSResumeWarm.target(
+            startPosition: 11.9999, playlist: media, playlistURL: Self.variantURL, variantCount: 1))
+        #expect(hairBefore.index == 2, "the same segment RemoteHLSTimestampAnchor reads (AE#1463)")
     }
 
     @Test("Nothing to warm where the init request already lands right, or nothing is transcoded")
@@ -322,7 +325,7 @@ struct Issue1122ResumeWarmTests {
         let server = try Self.origin()
         defer { server.stop() }
         server.route("/videos/42/hls1/main/2.mp4", .body("seg2", contentType: "video/mp4"))
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { Self.release(engine) }
 
         let played = try #require(try await Self.standIn(engine, origin: server, startPosition: 13))
@@ -355,7 +358,7 @@ struct Issue1122ResumeWarmTests {
     @Test("A resume the warm cannot help still gets the served variant, and no segment is asked for")
     @MainActor
     func resumeWithoutWarmStillServesTheVariant() async throws {
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { Self.release(engine) }
         let noMap = Self.originVariant.replacingOccurrences(of: "#EXT-X-MAP:URI=\"hls1/main/-1.mp4\"\n", with: "")
         let cases: [(name: String, start: Double, variant: String)] = [
@@ -384,7 +387,7 @@ struct Issue1122ResumeWarmTests {
     @Test("With no sidecars, a load that cannot be served from the stand-in mounts nothing and AVPlayer gets the origin")
     @MainActor
     func noSidecarsAndNothingToServeMountsNothing() async throws {
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { Self.release(engine) }
         let variant = CannedHTTPOrigin.Answer.body(Self.originVariant, contentType: "application/vnd.apple.mpegurl")
         let cookieVariant = CannedHTTPOrigin.Answer.header("Set-Cookie", "edge=abc; Path=/", variant)
@@ -414,7 +417,7 @@ struct Issue1122ResumeWarmTests {
     @Test("A master that set a cookie keeps a resume on the origin, because AVPlayer would never get the cookie")
     @MainActor
     func cookieMasterMountsNothing() async throws {
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { Self.release(engine) }
         let server = try Self.origin()
         defer { server.stop() }
@@ -434,7 +437,7 @@ struct Issue1122ResumeWarmTests {
         let server = try Self.origin()
         defer { server.stop() }
         server.route("/videos/42/hls1/main/2.mp4", .body("seg2", contentType: "video/mp4"))
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { Self.release(engine) }
 
         let played = try #require(try await Self.standIn(
@@ -480,7 +483,7 @@ struct Issue1122ResumeWarmTests {
     func resumeStandInAttachesNoCueClock() async throws {
         let server = try Self.origin()
         defer { server.stop() }
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { Self.release(engine) }
         let host = NativeAVPlayerHost()
         defer {
@@ -511,7 +514,7 @@ struct Issue1122ResumeWarmTests {
     func resumeStandInReloadsOnAirPlay() async throws {
         let server = try Self.origin()
         defer { server.stop() }
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { Self.release(engine) }
 
         #expect(try await Self.standIn(engine, origin: server, startPosition: nil) == nil)

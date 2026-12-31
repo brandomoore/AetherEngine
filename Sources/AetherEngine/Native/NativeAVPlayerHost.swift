@@ -23,7 +23,7 @@ struct PrematureEndReading: Sendable {
 }
 
 struct SeekBufferSnapshot: Sendable {
-    /// End of the contiguous buffered span covering the playhead.
+    /// End of the contiguous buffered span from the rendered position on.
     let bufferedEnd: Double
     /// Loaded seconds measured AT the pending seek target, not at the playhead.
     let targetIsland: Double
@@ -133,6 +133,8 @@ final class NativeAVPlayerHost {
     /// not where the session first started (#98). A startup-failed item has no reliable
     /// `renderedTime`, which is why the fallback reads the placement rather than the clock.
     private(set) var mountedStartPosition: Double?
+    /// The URL the current item was mounted from, which behind a stand-in is not the origin's.
+    private(set) var mountedURL: URL?
     /// How the current load settled its mount seek (`LiveMountSeek`).
     private(set) var liveMountSeek: LiveMountSeek = .none
     /// The mount seek a live join left to its first playlist, for the session that left it and the
@@ -285,6 +287,10 @@ final class NativeAVPlayerHost {
     /// to mediaserverd, and clock-tick sinks plus the 1 Hz paused-live timer read this at a
     /// cadence that turns a busy media server into a main-thread hang (#134).
     @Published private(set) var seekableEnd: Double = 0
+    /// How far `seekableEnd` stays behind what a growing playlist lists, 0 when the item names none or the
+    /// playlist has ended. Read off the main actor, at ready and with `duration`, which AVPlayer notifies on
+    /// every playlist refresh.
+    private(set) var liveHoldBack: Double = 0
     /// AE#446 round 4: the start of the same range. See `seekableStart(from:)`.
     @Published private(set) var seekableStart: Double = 0
 
@@ -487,9 +493,13 @@ final class NativeAVPlayerHost {
     /// remote-HLS route publishes its buffer frontier from it (AE#935).
     @Published private(set) var loadedVideoRanges: [(Double, Double)] = []
     private var loadedVideoObservation: NSKeyValueObservation?
+    private var itemTracksObservation: NSKeyValueObservation?
+    private var saidNoAudioTrackRead = false
     private var videoHealthSummaryAt: Double?
-    /// `sparse`: pictures still arrive, but only one per GOP (AE#1346).
-    var onVideoPresentationRecovery: ((_ action: VideoPresentationProgress.Action, _ position: Double, _ sparse: Bool) -> Void)?
+    /// Whether the loopback source has pictures between the shown ones, given by item time (AE#1346).
+    var sourceHasMorePictures: (_ shown: [Double]) -> Bool = { _ in false }
+    /// `sparse`: pictures still arrive, but only one per GOP (AE#1346). Returns whether anything was done.
+    var onVideoPresentationRecovery: ((_ action: VideoPresentationProgress.Action, _ position: Double, _ sparse: Bool) -> Bool)?
     var pictureInPictureActive = false {
         didSet {
             // Detach BEFORE AVKit takes the layer, not on the first background polling tick.
@@ -551,6 +561,7 @@ final class NativeAVPlayerHost {
     /// observation alone leaves the decision to whether AVFoundation happens to republish the status.
     private var waitingReasonObservation: NSKeyValueObservation?
     private var seekableObservation: NSKeyValueObservation?
+    private var durationObservation: NSKeyValueObservation?
     /// Raises a host's live cushion to the origin's own recommended offset (its HOLD-BACK) once the
     /// playlist is read, so the cushion never plays closer to the edge than the origin asks for.
     private var liveOffsetFloorObservation: NSKeyValueObservation?
@@ -748,6 +759,9 @@ final class NativeAVPlayerHost {
         /// Preserve opt-in decoded-output sampling across same-session playlist/item swaps.
         var nativeVideoFrameDiagnostics: Bool = false
         var nativeVideoFrameRecovery: Bool = false
+        /// The probe's frame rate. AVPlayer reports a nominal rate of 0 for the loopback's track (seen on
+        /// iOS and macOS), and the sparse check does not judge without a rate (AE#1346).
+        var probedVideoFrameRate: Double?
         /// Read the item's audio tracks back into `detectedAudioTracks`. Only the remote-HLS bypass needs
         /// them; the loopback's probe already listed its audio, and the reads are XPC round trips.
         var readsBackAudioTracks: Bool = false
@@ -802,6 +816,7 @@ final class NativeAVPlayerHost {
 
         self.sessionContract = contract
         self.sourceDiagnosticContext = diagnosticContext
+        mountedURL = url
         mountedStartPosition = skipInitialSeek ? nil : (startPosition ?? 0)
         noteSeekLanding(mountedStartPosition)
         mountSeekPending = Self.mountHoldsClock(inPlaceSwap: inPlaceSwap, skipInitialSeek: skipInitialSeek,
@@ -965,6 +980,7 @@ final class NativeAVPlayerHost {
         lastSuppressedStartupFailure = nil
         isReady = false
         seekableEnd = 0
+        liveHoldBack = 0
         // AE#454 round 2: both ends, or the mirror is a mixture. Only the end was reset here, so after
         // an in-place swap `seekableStart` still carried the RETIRED item's window while `seekableEnd`
         // already read the fresh item's. Anything reading the pair across a hand-off then measures one
@@ -993,6 +1009,15 @@ final class NativeAVPlayerHost {
                 self.seekableStart = start
             }
         }
+        // The first range arrives before the item knows its hold-back, and the last one before it knows
+        // that the playlist has ended, so the range is not the place to read it.
+        durationObservation = item.observe(\.duration, options: []) { [weak self] item, _ in
+            let holdBack = Self.liveHoldBack(of: item)
+            Task { @MainActor in
+                guard let self, self.sessionID == sid else { return }
+                self.liveHoldBack = holdBack
+            }
+        }
 
         // Observe on the item's queue; do not poll a potentially wedged media server on main.
         loadedVideoObservation = item.observe(\.loadedTimeRanges, options: [.initial]) { [weak self] item, _ in
@@ -1005,6 +1030,13 @@ final class NativeAVPlayerHost {
             Task { @MainActor in
                 guard let self, self.sessionID == sid else { return }
                 self.noteLoadedRanges(ranges, arrivedAt: arrivedAt)
+            }
+        }
+
+        itemTracksObservation = item.observe(\.tracks, options: []) { [weak self] _, _ in
+            Task { @MainActor in
+                guard let self, self.sessionID == sid else { return }
+                await self.readTracksListedAfterReady()
             }
         }
 
@@ -1042,10 +1074,12 @@ final class NativeAVPlayerHost {
                 }
             }
 
+            let holdBack = item.status == .readyToPlay ? Self.liveHoldBack(of: item) : 0
             Task { @MainActor in
                 guard let self, self.sessionID == sid else { return }
                 switch item.status {
                 case .readyToPlay:
+                    self.liveHoldBack = holdBack
                     self.duration = item.duration.seconds.isFinite ? item.duration.seconds : 0
                     self.isReady = true
                     // Re-assert play() if the replaceCurrentItem swap swallowed it (playIntent latch).
@@ -1514,6 +1548,7 @@ final class NativeAVPlayerHost {
         waitingReason = nil
         timeControlStatus = .paused
         seekableEnd = 0
+        liveHoldBack = 0
     }
 
     // MARK: - Failure handling
@@ -1899,6 +1934,21 @@ final class NativeAVPlayerHost {
     /// stamping `sourceTime`/`renderedTime` to a target the picture has not reached yet (#123).
     var isBufferingTowardSeekTarget: Bool { avPlayer.timeControlStatus == .waitingToPlayAtSpecifiedRate }
 
+    nonisolated static func liveHoldBack(of item: AVPlayerItem) -> Double {
+        liveHoldBack(offset: item.recommendedTimeOffsetFromLive.seconds, duration: item.duration.seconds)
+    }
+
+    /// An ended playlist has a duration and a range up to its real end, and the item still names the offset.
+    nonisolated static func liveHoldBack(offset: Double, duration: Double) -> Double {
+        offset.isFinite && !duration.isFinite ? max(0, offset) : 0
+    }
+
+    /// Where a growing playlist ends. AVPlayer keeps the seekable range the HOLD-BACK short of that, so its
+    /// end can stand behind the playhead, and it still lands a seek in the part between. 0 when unmeasured.
+    nonisolated static func listedEnd(seekableEnd: Double, holdBack: Double) -> Double {
+        seekableEnd > 0 ? seekableEnd + holdBack : 0
+    }
+
     /// AE#446 round 4: the START of the first seekable range, the other end of `seekableEnd`.
     ///
     /// A live item's seekable range is a WINDOW, and only its end was ever mirrored, which is enough
@@ -1943,16 +1993,21 @@ final class NativeAVPlayerHost {
     /// on the main actor (one island, three `bufferedEnd`). The reporter measured 13.3 s of fully
     /// blocked app on one such read, returning 30 ms after the re-engage watchdog fired. Batching
     /// also makes the two figures one consistent reading rather than four moments.
-    func seekBufferSnapshot(target: Double, excludeAtOrAbove: Double?) async -> SeekBufferSnapshot {
+    ///
+    /// `bufferedEnd` is measured from `rendered`, the position the caller subtracts from it. On macOS
+    /// `currentTime()` already reads the target while the seek is pending, so measured from there a
+    /// forward seek never read as starved and a backward one always did (AE#1459). On tvOS both are the
+    /// old position.
+    func seekBufferSnapshot(target: Double, rendered: Double,
+                            excludeAtOrAbove: Double?) async -> SeekBufferSnapshot {
         guard let item = avPlayer.currentItem else { return SeekBufferSnapshot(bufferedEnd: 0, targetIsland: 0) }
         return await AVFoundationOffMain.read(item, on: Self.offMainReadQueue) { item in
-            let now = item.currentTime().seconds
             let ranges = item.loadedTimeRanges.map { value -> (Double, Double) in
                 let r = value.timeRangeValue
                 return (r.start.seconds, (r.start + r.duration).seconds)
             }
             return SeekBufferSnapshot(
-                bufferedEnd: NativeAVPlayerHost.contiguousBufferedEnd(ranges: ranges, now: now),
+                bufferedEnd: NativeAVPlayerHost.contiguousBufferedEnd(ranges: ranges, now: rendered),
                 targetIsland: NativeAVPlayerHost.bufferedSecondsInWindow(
                     ranges: ranges, target: target, tolerance: 1.0, window: 30.0,
                     excludeAtOrAbove: excludeAtOrAbove))
@@ -1962,7 +2017,7 @@ final class NativeAVPlayerHost {
     /// Seconds of media buffered *at the pending seek target*, i.e. how much the producer has actually
     /// served where the seek is trying to land.
     ///
-    /// Deliberately measures against no playhead. `bufferedEnd` and `avPlayerBufferAheadSeconds()` are both
+    /// Deliberately measures against no playhead. `avPlayerBufferAheadSeconds()` is
     /// measured from `item.currentTime()`, while the deadline loop's frozen position is `renderedTime`;
     /// during a buffering landing those two legitimately diverge (#123: `currentTime()` is already at the
     /// target while the rendered frame is still the old one), so any figure derived by subtracting one
@@ -3043,11 +3098,7 @@ final class NativeAVPlayerHost {
     @discardableResult
     func seek(to seconds: Double, deadlineSeconds: Double?, opensLanding: Bool = true) async -> Bool {
         if isRestartingTransport { play() }
-        if opensLanding, videoCadenceRepaired {
-            // The hold worked or the viewer moved on: a new seek can bring the state back at once.
-            videoCadenceRepaired = false
-            videoPresentation.rearm()
-        }
+        if opensLanding { rearmCadenceRepair() }
         let target = itemSeekTime(seconds)
         noteSeekLanding(seconds)
         if opensLanding {
@@ -3354,7 +3405,8 @@ final class NativeAVPlayerHost {
         let ahead = Self.contiguousBufferedEnd(ranges: loadedVideoRanges, now: clock) - clock
         eligible = eligible && ahead >= 1
         let now = Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
-        let duration = detectedVideoFrameRate.flatMap { $0 > 0 ? 1 / $0 : nil }
+        let duration = Self.videoFrameDuration(
+            detected: detectedVideoFrameRate, probed: sessionContract.probedVideoFrameRate)
         let age = videoFrameProgress.age(at: now)
         // An output which has never yielded a frame is not evidence of decoder failure.
         let frozenOutput = videoFrameProgress.samples >= 3
@@ -3363,13 +3415,16 @@ final class NativeAVPlayerHost {
         // so only the separately opted-in recovery policy can act on stalled decoded output.
         let stalled = sessionContract.nativeVideoFrameRecovery
             && videoFrameProgress.isStalled(at: now, lastSampleAt: videoFrameSampleAt, frameDuration: duration)
-        let sparse = sessionContract.nativeVideoFrameRecovery && videoCadence.isSparse
+        let sparse = sessionContract.nativeVideoFrameRecovery
+            && videoCadence.sparsePictures.map(sourceHasMorePictures) ?? false
         let missing = !isVideoReadyForDisplay || stalled || sparse
         let healthy = !sessionContract.nativeVideoFrameRecovery
             || (!sparse && videoFrameProgress.samples >= 3 && (age ?? .infinity) < Swift.max(0.35, 3 * (duration ?? 0)))
         let previousAttempts = videoPresentation.attempts
         let action = videoPresentation.observe(clock: clock, now: now, eligible: eligible,
-            missingVideo: missing, frameDuration: duration, hasHealthyVideo: healthy)
+            missingVideo: missing, frameDuration: duration, hasHealthyVideo: healthy,
+            // It took three lone pictures to get here, and all this starts is a hold of half a second.
+            nudgesSooner: sparse && !stalled && isVideoReadyForDisplay)
         let recovered = previousAttempts > 0 && videoPresentation.attempts == 0
         let summarize = hasPresentedVideo && playIntent && (missing || frozenOutput)
             && now - (videoHealthSummaryAt ?? -.infinity) >= 5
@@ -3383,8 +3438,22 @@ final class NativeAVPlayerHost {
         if let action, sessionContract.nativeVideoFrameRecovery {
             if stalled || sparse { videoFrameProgress.beginRecovery() }
             if sparse { videoCadenceRepaired = true }
-            onVideoPresentationRecovery?(action, clock, sparse && isVideoReadyForDisplay)
+            // A seek that is still pending, say. Counted anyway, the next try would be the item replacement.
+            if onVideoPresentationRecovery?(action, clock, sparse && isVideoReadyForDisplay) != true {
+                videoPresentation.withdraw()
+            }
         }
+    }
+
+    /// The hold worked or the viewer moved on: a new seek or speed can bring the state back at once.
+    private func rearmCadenceRepair() {
+        guard videoCadenceRepaired else { return }
+        videoCadenceRepaired = false
+        videoPresentation.rearm()
+    }
+
+    nonisolated static func videoFrameDuration(detected: Double?, probed: Double?) -> Double? {
+        [detected, probed].lazy.compactMap { $0 }.first { $0.isFinite && $0 > 0 }.map { 1 / $0 }
     }
 
     private func sampleDiagnosticVideo(item: AVPlayerItem, session: Int) -> Bool {
@@ -3417,7 +3486,10 @@ final class NativeAVPlayerHost {
             output.suppressesPlayerRendering = false
             item.add(output)
             diagnosticVideoOutput = output
-            EngineLog.emit("[NativeVideoFrames] event=attached sid=\(session) kind=decoded_output", category: .engine)
+            let rate = Self.videoFrameDuration(
+                detected: detectedVideoFrameRate, probed: sessionContract.probedVideoFrameRate).map { 1 / $0 }
+            EngineLog.emit("[NativeVideoFrames] event=attached sid=\(session) "
+                + "rate=\(rate.map { String(format: "%.3f", $0) } ?? "unknown") kind=decoded_output", category: .engine)
         }
         guard let output = diagnosticVideoOutput else { return true }
         let itemTime = output.itemTime(forHostTime: CACurrentMediaTime())
@@ -3433,10 +3505,16 @@ final class NativeAVPlayerHost {
         }
         let previousSampleAt = videoFrameSampleAt
         videoFrameSampleAt = now
-        let duration = detectedVideoFrameRate.flatMap { $0 > 0 ? 1 / $0 : nil }
+        let duration = Self.videoFrameDuration(
+            detected: detectedVideoFrameRate, probed: sessionContract.probedVideoFrameRate)
         let event = videoFrameProgress.observe(frame: frame, clock: currentTime, now: now,
                                                 eligible: eligible, frameDuration: duration)
-        if let frame {
+        if avPlayer.rate > 1 {
+            // AVPlayer may drop pictures on purpose up here. Going back to normal speed can leave the
+            // same keyframe-only output as a seek (AE#1346), so judging starts over from there.
+            videoCadence.interrupt()
+            rearmCadenceRepair()
+        } else if let frame {
             videoCadence.observe(frame: frame, now: now, previousSampleAt: previousSampleAt, frameDuration: duration)
         }
         if let event {
@@ -3489,10 +3567,14 @@ final class NativeAVPlayerHost {
         waitingReasonObservation = nil
         seekableObservation?.invalidate()
         seekableObservation = nil
+        durationObservation?.invalidate()
+        durationObservation = nil
         liveOffsetFloorObservation?.invalidate()
         liveOffsetFloorObservation = nil
         loadedVideoObservation?.invalidate()
         loadedVideoObservation = nil
+        itemTracksObservation?.invalidate()
+        itemTracksObservation = nil
         loadedVideoRanges = []
         videoHealthSummaryAt = nil
         if !inPlaceSwap {
@@ -3534,6 +3616,7 @@ final class NativeAVPlayerHost {
         detectedVideoCodecName = nil
         detectedVideoDescription = nil
         detectedAudioTracks = []
+        saidNoAudioTrackRead = false
         // #168 follow-up: the carriage verdict belongs to the outgoing item.
         carriageWatchdogTask?.cancel()
         carriageWatchdogTask = nil
@@ -3773,6 +3856,13 @@ final class NativeAVPlayerHost {
         playerItem?.tracks.filter { $0.assetTrack?.mediaType == .video }.count ?? 0
     }
 
+    /// For a refusal the engine has published itself: the deadline would replace it with its own later.
+    @MainActor
+    func cancelReadinessDeadline() {
+        readinessDeadlineTask?.cancel()
+        readinessDeadlineTask = nil
+    }
+
     /// #334: fail a bypass session that neither becomes ready nor fails. Runs from the mount rather than
     /// from readyToPlay for the obvious reason. Everything that resolves the session disarms it, so the
     /// budget is only ever spent by a session that was going to sit in `.loading` indefinitely.
@@ -3881,8 +3971,9 @@ final class NativeAVPlayerHost {
 
     /// AetherEngine#168: read the item's video-track dynamic range back from AVPlayer's parsed
     /// CMFormatDescription and publish it, so the probe-free `nativeRemoteHLS` bypass can report the real
-    /// format instead of the `.sdr` default. Called at readyToPlay and again at first `.playing` (an HLS
-    /// video track can be absent from `item.tracks` at the readyToPlay instant). No-op for the item once it
+    /// format instead of the `.sdr` default. Called at readyToPlay, again at first `.playing` (an HLS
+    /// video track can be absent from `item.tracks` at the readyToPlay instant), and from
+    /// `readTracksListedAfterReady` while no format is known and the item's track list changes. No-op for the item once it
     /// has been replaced; leaves `detectedVideoFormat` nil while no video track resolves (audio-only black).
     ///
     /// AE#515: this runs on every native session, the loopback route included, where the engine reads it
@@ -3920,7 +4011,7 @@ final class NativeAVPlayerHost {
         }
     }
 
-    /// The audio half of the read above, at the same two points. Language comes from the track, and where
+    /// The audio half of the read above, at the same three points. Language comes from the track, and where
     /// the track has none (muxed HLS audio rarely does) from the audible option AVPlayer selected.
     @MainActor
     private func publishDetectedAudioTracks(from item: AVPlayerItem) async {
@@ -3947,7 +4038,29 @@ final class NativeAVPlayerHost {
             }
         }
         guard sessionID == sid, playerItem === item else { return }
-        if detectedAudioTracks != readings { detectedAudioTracks = readings }
+        if readings.isEmpty, detectedAudioTracks.isEmpty, !saidNoAudioTrackRead {
+            saidNoAudioTrackRead = true
+            let kinds = item.tracks.map { $0.assetTrack?.mediaType.rawValue ?? "?" }.joined(separator: ",")
+            EngineLog.emit(
+                "[NativeAVPlayerHost] #\(sid) no audio track read back (item.tracks=[\(kinds)])",
+                category: .engine)
+        }
+        if !readings.isEmpty, detectedAudioTracks.isEmpty, saidNoAudioTrackRead {
+            EngineLog.emit(
+                "[NativeAVPlayerHost] #\(sid) \(readings.count) audio track(s) read back after an empty read",
+                category: .engine)
+        }
+        let known = RemoteHLSStreamDescription.audioReadings(known: detectedAudioTracks, read: readings)
+        if detectedAudioTracks != known { detectedAudioTracks = known }
+    }
+
+    /// AVPlayer can list an HLS item's tracks, or only some of them, after the reads at readyToPlay and
+    /// behind the first `.playing`. Whatever half is still missing is read again when the list changes.
+    @MainActor
+    private func readTracksListedAfterReady() async {
+        guard let item = playerItem, item.status == .readyToPlay, !item.tracks.isEmpty else { return }
+        if detectedVideoFormat == nil { await publishDetectedVideoFormat(from: item) }
+        if detectedAudioTracks.isEmpty { await publishDetectedAudioTracks(from: item) }
     }
 
     /// Compact video track summary: dimensions + color attachments (primaries/transfer/matrix). Mismatch vs source-side codecpar signals DV/HDR signaling didn't survive the muxer.

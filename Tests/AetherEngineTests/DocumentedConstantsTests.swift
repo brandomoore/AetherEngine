@@ -234,6 +234,13 @@ final class DocumentedConstantsTests: XCTestCase {
         assertDocumented("Quarantine is bounded to 96 MiB and 10,000 packets", try documentation())
     }
 
+    func testAnnouncedRestartExpiryMatchesDocumentation() throws {
+        XCTAssertEqual(LiveReplayPacketReader.announcementHoldsForSeconds, 60)
+        XCTAssertEqual(LiveReplayPacketReader.announcementHoldsForBytes, 32 * 1_024 * 1_024)
+        assertDocumented("after 60 s of source clock and more than 32 MiB of packets", try documentation())
+        assertDocumented("after 60 s of source clock and 32 MiB of packets without one", try documentation())
+    }
+
     func testEndedSwitchFlagGraceMatchesDocumentation() throws {
         XCTAssertEqual(DisplayCriteriaController.endedSwitchFlagGraceMs, 1000)
         assertDocumented("until one second after the recorded end", try documentation())
@@ -416,6 +423,10 @@ final class DocumentedConstantsTests: XCTestCase {
         XCTAssertEqual(SoftwareLiveJoinPolicy.minimumSettleSeconds, 0.3)
         XCTAssertEqual(SoftwareLiveJoinPolicy.maximumSettleSeconds, 1.5)
         XCTAssertEqual(SoftwareLiveJoinPolicy.calmWindowSeconds, 0.25)
+        XCTAssertEqual(SoftwareLiveJoinPolicy.maximumLateAudioSeconds, 1)
+        XCTAssertEqual(SoftwareLiveJoinPolicy.maximumAlignmentSkipSeconds, 6)
+        assertDocumented("more than `maximumLateAudioSeconds` (1 s) in front of the keyframe", try documentation())
+        assertDocumented("A distance over `maximumAlignmentSkipSeconds` (6 s)", try documentation())
         assertDocumented("`SoftwareLiveJoinPolicy.leadSeconds` (4 s) behind the newest media", try documentation())
         assertDocumented("for at least 0.3 s, then until a quarter-second window grows no faster than playback, at most 1.5 s",
                          try documentation())
@@ -585,6 +596,19 @@ final class DocumentedConstantsTests: XCTestCase {
         let docs = try documentation()
         assertDocumented("the audio lead falls under `underrunPauseLeadSeconds` (0.15 s)", docs)
         assertDocumented("ends as soon as the lead is back at the underrun point (0.15 s)", docs)
+        XCTAssertEqual(AudioLookaheadPolicy.missingAudioSeconds, 1)
+        assertDocumented("at least `missingAudioSeconds` (1 s) of video has been read since audio was last fed", docs)
+    }
+
+    func testLiveStartLeadMatchesDocumentation() throws {
+        XCTAssertEqual(AudioLookaheadPolicy.startPictureSeconds, 0.04)
+        XCTAssertEqual(AudioLookaheadPolicy.startHoldWindowSeconds, 1)
+        XCTAssertEqual(AudioLookaheadPolicy.steadyAfterHoldSeconds, 30)
+        XCTAssertEqual(AudioLookaheadPolicy.liveStartLead(9), 2)
+        let docs = try documentation()
+        assertDocumented("shows the first picture (`startPictureSeconds`, 0.04 s of clock)", docs)
+        assertDocumented("`startHoldWindowSeconds` (1 s) after the first picture", docs)
+        assertDocumented("within `steadyAfterHoldSeconds` (30 s) of the end of the one before it", docs)
     }
 
     private func documentation() throws -> String {
@@ -972,6 +996,25 @@ final class DocumentedConstantsTests: XCTestCase {
                       "setRate's own documentation must keep saying which paths correct pitch")
     }
 
+    func testVarispeedNumbersAreDocumented() throws {
+        let docs = try documentation()
+        XCTAssertEqual(AetherEngine.varispeedRange, 0.25 ... 4)
+        assertDocumented("clamped to `varispeedRange`, 0.25 to 4", docs)
+        XCTAssertEqual(AudioOutput.varispeedLead, 0.1)
+        assertDocumented("A change is heard about 100 ms later", docs)
+    }
+
+    func testClockAnchorSettleTimeIsAsDocumented() throws {
+        XCTAssertEqual(AudioOutput.anchorSettles, 1.0)
+        assertDocumented("for the first second (`AudioOutput.anchorSettles`)", try documentation())
+    }
+
+    /// docs/architecture-software.md › the clock under a paused seek in front of a late first picture.
+    func testLateVideoStartMatchesDocumentation() throws {
+        XCTAssertEqual(PausedFirstFrame.lateVideoStartSeconds, 1.0)
+        assertDocumented("more than a second later (`PausedFirstFrame.lateVideoStartSeconds`)", try documentation())
+    }
+
     // MARK: - The version the engine reports about itself (AetherPlayer#7)
 
     /// `AetherEngine.version` is the number a host puts in its About panel and in the header of the
@@ -1180,7 +1223,13 @@ final class DocumentedConstantsTests: XCTestCase {
         XCTAssertEqual(LiveTimelineFold.shortForwardSeconds, 2)
         XCTAssertEqual(LiveTimelineFold.lossEvidenceSeconds, 1)
         XCTAssertEqual(LiveTimelineFold.denseIntervalSeconds, 1)
+        XCTAssertEqual(LiveTimelineFold.sharedClockSeconds, 3)
+        XCTAssertEqual(LiveTimelineFold.shortBackwardSeconds, 1.5)
+        XCTAssertEqual(LiveTimelineFold.damageWindowSeconds, 1)
         let docs = try documentation()
+        assertDocumented("reads within 3 s of the other stream's newest timestamp", docs)
+        assertDocumented("So does a backward step of 1.5 s or more", docs)
+        assertDocumented("a damaged video packet was read within 1 s before it", docs)
         assertDocumented("On a live source a forward jump of 2 s or more folds too", docs)
         assertDocumented("plays on for 1 s past the point the jump left from", docs)
         assertDocumented("A short jump that returns within 10 s", docs)
@@ -1204,5 +1253,12 @@ final class DocumentedConstantsTests: XCTestCase {
     func testLateAudioStartGapMatchesDocumentation() throws {
         XCTAssertEqual(HLSSegmentProducer.LateAudioStart.minimumGapSeconds, 0.75)
         assertDocumented("first frame lies more than 0.75 s after the picture it was produced with", try documentation())
+    }
+
+    // MARK: - Objects that decode to silence (docs/formats.md)
+
+    func testJOCProbeChannelCountMatchesDocumentation() throws {
+        XCTAssertEqual(EAC3JOCObjectsProbe.decodedChannelCount, 8)
+        assertDocumented("Both decodes write 8 channels (7.1)", try documentation())
     }
 }

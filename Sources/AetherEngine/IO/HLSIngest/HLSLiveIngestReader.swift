@@ -98,7 +98,8 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
 
     private let role: Role
     private let allowsCompanionAudio: Bool
-    private let fifo = ByteFIFO(capacity: 16 * 1024 * 1024)
+    static let maximumQueuedBytes = 16 * 1024 * 1024
+    private let fifo = ByteFIFO(capacity: maximumQueuedBytes)
     /// Wider than the VOD reader's 2 MB: a live window with hours of DVR at short segments is a
     /// legitimately long playlist, and this one is refetched every few seconds rather than once.
     static let maximumPlaylistBytes = 8 * 1024 * 1024
@@ -327,6 +328,9 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
     public var upstreamSegmentDurationSeconds: Double? {
         startLock.withLock { _upstreamSegmentDurationSeconds }
     }
+
+    private var _announcedClockRestarts = 0
+    var announcedClockRestarts: Int { startLock.withLock { _announcedClockRestarts } }
 
     var joinBacklogSeconds: Double? {
         startLock.withLock { _joinBacklogSeconds }
@@ -578,7 +582,8 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
         /// still wins where a test sets it.
         var slotWait: TimeInterval = HLSLiveIngestReader.budgetSlotWaitSeconds
         /// Playlist refreshes in a row without a new segment before the ingest ends as stalled. At
-        /// most 6 s apart, so this is a clock too.
+        /// most 6 s apart, so this is a clock too. Behind a segment shorter than the longest listed one, or on
+        /// an upstream that lists several at a time, it takes more of them (`HLSPlaylistTracker.stallIsTerminal`).
         var stalledRefreshes: Int = 6
 
         static let shipped = Deadlines()
@@ -840,7 +845,11 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                 // is the join: its first segment is where the stream really starts.
                 let isJoin = !sniffedFirstSegment
                 let fresh = tracker.newSegments(in: media)
-                if tracker.stallCount > transport.deadlines.stalledRefreshes { throw HLSIngestError.ingestStalled }
+                if HLSPlaylistTracker.stallIsTerminal(
+                    stallCount: tracker.stallCount, limit: transport.deadlines.stalledRefreshes,
+                    refreshInterval: refreshInterval, segmentDurations: media.segments.map(\.duration),
+                    targetDuration: media.targetDuration, growthSeconds: tracker.listedAtATime
+                ) { throw HLSIngestError.ingestStalled }
                 if pacer != nil, !fresh.isEmpty, tracker.lastBatchRejoinedAtEdge {
                     pacer = nil
                     EngineLog.emit(
@@ -1139,6 +1148,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                     ready[nextToCommit] = nil
                     nextToCommit += 1
                     if segment.discontinuityBefore {
+                        if !segment.isRejoin { startLock.withLock { _announcedClockRestarts += 1 } }
                         // Phase 1 decision (design spec): the seam is logged, the actual
                         // timestamp handling rides on the producer's PTS-leap rebase
                         // heuristic downstream; a deterministic force-cut hint is a P2 item.

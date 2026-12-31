@@ -78,6 +78,21 @@ final class HLSPlaylistTrackerTests: XCTestCase {
         let new = tracker.newSegments(in: playlist(sequence: 500, uris: ["x", "y", "z", "w", "v", "u"]))
         XCTAssertEqual(new.map(\.uri), ["w", "v", "u"])
         XCTAssertTrue(new[0].discontinuityBefore, "rejoin must be marked as a discontinuity")
+        XCTAssertEqual(new.map(\.isRejoin), [true, false, false], "the seam is the tracker's own, not the playlist's")
+    }
+
+    func testADiscontinuityThePlaylistDeclaresIsNotARejoin() {
+        var tracker = HLSPlaylistTracker(edgeOffset: 3, minJoinCoverageSeconds: 8)
+        _ = tracker.newSegments(in: playlist(sequence: 100, uris: ["a", "b", "c"]))
+        var refreshed = playlist(sequence: 101, uris: ["b", "c"])
+        refreshed = HLSMediaPlaylist(
+            targetDuration: 4, mediaSequence: 101,
+            segments: refreshed.segments + [HLSMediaSegment(uri: "d", duration: 4, discontinuityBefore: true)],
+            hasEndList: false, isEncrypted: false, hasUnsupportedEncryption: false, hasMap: false)
+        let new = tracker.newSegments(in: refreshed)
+        XCTAssertEqual(new.map(\.uri), ["d"])
+        XCTAssertTrue(new[0].discontinuityBefore)
+        XCTAssertFalse(new[0].isRejoin)
     }
 
     // MARK: - #199: MEDIA-SEQUENCE regression (encoder restart / looped test pool)
@@ -92,6 +107,7 @@ final class HLSPlaylistTrackerTests: XCTestCase {
         let rejoined = tracker.newSegments(in: playlist(sequence: 0, uris: ["x", "y", "z"]))
         XCTAssertEqual(rejoined.map(\.uri), ["x", "y", "z"], "third consecutive regression rejoins at the new edge")
         XCTAssertTrue(rejoined[0].discontinuityBefore, "reset rejoin must be marked as a discontinuity")
+        XCTAssertEqual(rejoined.map(\.isRejoin), [true, false, false])
         // Cursor continues normally on the new sequence axis.
         let next = tracker.newSegments(in: playlist(sequence: 1, uris: ["y", "z", "w"]))
         XCTAssertEqual(next.map(\.uri), ["w"])
@@ -191,5 +207,79 @@ final class HLSPlaylistTrackerTests: XCTestCase {
         XCTAssertEqual(HLSPlaylistTracker.joinSegmentLimit(edgeOffset: 8, windowSegmentCount: 4), 3)
         XCTAssertEqual(HLSPlaylistTracker.joinSegmentLimit(edgeOffset: 8, windowSegmentCount: 9), 8)
         XCTAssertEqual(HLSPlaylistTracker.joinSegmentLimit(edgeOffset: 8, windowSegmentCount: 20), 8)
+    }
+
+    /// Segments of 6.5 s and 1.6 s in turn: behind the short one the list is polled every second, and the
+    /// long one takes more than seven polls to appear.
+    func testAShortLastSegmentDoesNotSpendTheStallLimitWhileALongOneIsWritten() {
+        let mixed = [6.5, 1.6, 6.5, 1.6]
+        XCTAssertFalse(HLSPlaylistTracker.stallIsTerminal(
+            stallCount: 7, limit: 6, refreshInterval: 1, segmentDurations: mixed, targetDuration: 7))
+        XCTAssertFalse(HLSPlaylistTracker.stallIsTerminal(
+            stallCount: 20, limit: 6, refreshInterval: 1, segmentDurations: mixed, targetDuration: 7))
+        XCTAssertTrue(HLSPlaylistTracker.stallIsTerminal(
+            stallCount: 21, limit: 6, refreshInterval: 1, segmentDurations: mixed, targetDuration: 7))
+    }
+
+    /// 2 s segments cut out of 6 s ones: three are listed together, then nothing for 6 s.
+    func testAnUpstreamThatListsSeveralAtATimeIsWaitedForByTheBatch() {
+        func ends(at count: Int, growth: Double) -> Bool {
+            HLSPlaylistTracker.stallIsTerminal(
+                stallCount: count, limit: 6, refreshInterval: 1, segmentDurations: [2, 2, 2], targetDuration: 2,
+                growthSeconds: growth)
+        }
+        XCTAssertTrue(ends(at: 7, growth: 2))
+        XCTAssertFalse(ends(at: 18, growth: 6))
+        XCTAssertTrue(ends(at: 19, growth: 6))
+    }
+
+    func testTheRhythmIsAssumedUntilThreeGrowthsAreKnownThenLearnt() {
+        var tracker = HLSPlaylistTracker(edgeOffset: 8, minJoinCoverageSeconds: 8)
+        let uris = (0..<60).map { "s\($0)" }
+        func read(_ listed: Int) -> Double {
+            for _ in 0..<2 {
+                _ = tracker.newSegments(in: playlist(sequence: 0, uris: Array(uris.prefix(listed)), duration: 2))
+            }
+            return tracker.listedAtATime
+        }
+        XCTAssertEqual(read(4), 6, "the depth of a join says nothing about the rhythm")
+        XCTAssertEqual(read(5), 6, "one segment at the end of a batch does not either")
+        XCTAssertEqual(read(9), 8)
+        XCTAssertEqual(read(10), 8)
+        XCTAssertEqual(read(11), 8)
+        XCTAssertEqual(read(12), 2, "the batch of four is forgotten")
+        XCTAssertEqual(read(42), 10, "a catch-up after an outage is no rhythm")
+    }
+
+    func testListedOneByOneTheRhythmIsTheSegmentAgain() {
+        var tracker = HLSPlaylistTracker(edgeOffset: 8, minJoinCoverageSeconds: 8)
+        let uris = (0..<12).map { "s\($0)" }
+        for listed in [4, 4, 7, 7, 8, 8, 9, 9, 10] {
+            _ = tracker.newSegments(in: playlist(sequence: 0, uris: Array(uris.prefix(listed)), duration: 2))
+        }
+        XCTAssertEqual(tracker.listedAtATime, 2)
+        XCTAssertTrue(HLSPlaylistTracker.stallIsTerminal(
+            stallCount: 7, limit: 6, refreshInterval: 1, segmentDurations: [2, 2], targetDuration: 2,
+            growthSeconds: tracker.listedAtATime))
+    }
+
+    /// The reader refreshes at once after a batch, so it can see the three segments of one batch one by one.
+    func testABatchListedPieceByPieceIsOneGrowth() {
+        var tracker = HLSPlaylistTracker(edgeOffset: 8, minJoinCoverageSeconds: 8)
+        let uris = (0..<16).map { "s\($0)" }
+        for listed in [4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11, 12, 13, 13] {
+            _ = tracker.newSegments(in: playlist(sequence: 0, uris: Array(uris.prefix(listed)), duration: 2))
+        }
+        XCTAssertEqual(tracker.listedAtATime, 6)
+    }
+
+    func testSegmentsOfOneLengthKeepThePlainStallCount() {
+        for (interval, duration, target) in [(1.0, 1.0, 1.0), (1.0, 2.0, 7.0), (3.0, 6.0, 6.0), (6.0, 20.0, 20.0)] {
+            let durations = [duration, duration, duration]
+            XCTAssertFalse(HLSPlaylistTracker.stallIsTerminal(
+                stallCount: 6, limit: 6, refreshInterval: interval, segmentDurations: durations, targetDuration: target))
+            XCTAssertTrue(HLSPlaylistTracker.stallIsTerminal(
+                stallCount: 7, limit: 6, refreshInterval: interval, segmentDurations: durations, targetDuration: target))
+        }
     }
 }

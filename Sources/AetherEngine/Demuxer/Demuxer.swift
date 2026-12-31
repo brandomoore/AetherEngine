@@ -739,6 +739,11 @@ public final class Demuxer: @unchecked Sendable {
         (avioProvider as? AVIOReader)?.lastUnplannedReconnectAt
     }
 
+    /// When the connection of a live source was last replaced. See `AVIOReader.liveConnectionReplacedAt`.
+    var liveConnectionReplacedAt: Date? {
+        (avioProvider as? AVIOReader)?.liveConnectionReplacedAt
+    }
+
     /// #220: sliding-window snapshot of this demuxer's network reader, nil for disc / custom /
     /// file providers that have no window. Surfaced per demuxer (pump and subtitle side reader
     /// are separate readers against the same origin) in the periodic memprobe.
@@ -1143,6 +1148,7 @@ public final class Demuxer: @unchecked Sendable {
         // hint, which the engine's own reroutes and existing hosts pass as "mpegts".
         let source = (reader as? ProbeIOReader)?.wrappedReader ?? reader
         var hint = formatHint
+        liveIngest = source as? LiveIngestSourceInfo
         if let ingest = source as? LiveIngestSourceInfo,
            let resolved = ingest.resolveSegmentFormatHint(abortingWhen: { self.isCloseRequested }) {
             if resolved != formatHint {
@@ -1527,6 +1533,10 @@ public final class Demuxer: @unchecked Sendable {
         reportOpenStage(.containerOpened)   // #361
         do {
             declareDiscSubpictureStreams(ctxPtr!)
+            if isLive, let reader = provider as? AVIOReader {
+                try refuseWholeMP4OnLive(ctxPtr!)
+                if reader.liveBodyIsMP4, isFragmentedMP4Container { fragmentedSegmentSource = reader }
+            }
             try probeStreams(ctxPtr!)
             try refuseEncryptedSamplesWithoutKey(ctxPtr!)
             try refuseKeysThatDoNotDecrypt(ctxPtr!)
@@ -1556,6 +1566,19 @@ public final class Demuxer: @unchecked Sendable {
         applyUntaggedVideoColor()
         applyStandardDefinitionColor()
         applyStandardGamutTransfer()
+    }
+
+    /// A live MP4 is a run of fragments, and its `moov` lists no samples. One that lists them describes a
+    /// finite file: a feed that carries such files back to back opens, plays the first and then reads on
+    /// without another packet. Refusing it at the open lets the host try its next route at once.
+    private func refuseWholeMP4OnLive(_ ctx: UnsafeMutablePointer<AVFormatContext>) throws {
+        guard isFragmentedMP4Container else { return }
+        for index in 0..<Int(ctx.pointee.nb_streams) {
+            guard let stream = ctx.pointee.streams[index], stream.pointee.nb_frames > 0 else { continue }
+            EngineLog.emit("[Demuxer] live MP4 whose moov lists \(stream.pointee.nb_frames) samples is a finite file; refused",
+                           category: .demux)
+            throw DemuxerError.openFailed(code: FFmpegErr.invalidData)
+        }
     }
 
     /// AE#585: bracket the host's bounded index pass (the cue prewarm and the cursor reset that
@@ -4464,12 +4487,16 @@ public final class Demuxer: @unchecked Sendable {
     /// Seek one stream to the last keyframe before `timestamp`, for a reader that decodes its way up
     /// to the target (the transcode route). False where only a forward landing exists: a segmented
     /// reader and a disc reposition by their own maps, so the caller falls back to those.
-    func seek(toKeyframeBefore timestamp: Int64, streamIndex: Int32, timeBase: AVRational) -> Bool {
+    /// `isCurrent` is asked under the access lock, so a caller whose turn has passed moves nothing.
+    /// `asksSourceAnew` gives a reader that has given up its reconnect ladder back (AE#1497).
+    func seek(toKeyframeBefore timestamp: Int64, streamIndex: Int32, timeBase: AVRational,
+              asksSourceAnew: Bool = false, isCurrent: () -> Bool = { true }) -> Bool {
         accessLock.lock()
         defer { accessLock.unlock() }
-        guard let ctx = formatContext, timeSeekableReader == nil, !isDiscSource,
+        guard isCurrent(), let ctx = formatContext, timeSeekableReader == nil, !isDiscSource,
               streamIndex >= 0, streamIndex < Int32(ctx.pointee.nb_streams),
               timeBase.num > 0, timeBase.den > 0 else { return false }
+        if asksSourceAnew { avioProvider?.startNewReadLineage() }
         let margin = Int64(Self.keyframeBeforeMarginSeconds * Double(timeBase.den) / Double(timeBase.num))
         let aim = timestamp &- margin
         noteCompositionRepairSeekLocked()
@@ -4667,6 +4694,10 @@ public final class Demuxer: @unchecked Sendable {
     var timeSeekableReader: TimeSeekableIOReader? {
         (avioProvider as? CustomIOReaderBridge)?.timeSeekableReader
     }
+
+    private weak var liveIngest: LiveIngestSourceInfo?
+    /// Clock restarts a live HLS playlist announced so far; 0 for every other source.
+    var announcedClockRestarts: Int { liveIngest?.announcedClockRestarts ?? 0 }
 
     /// AE#1075: the open went through `openDASH`, so the container is the virtual fragmented MP4.
     /// Read from the provider rather than the container name, which a plain MP4 shares.

@@ -87,7 +87,7 @@ struct LiveAudioSwitchWithoutRingTests {
         for index in 0..<400 {
             let time = Double(index) * 0.032
             let raw = 1000 + time + (time >= 6 ? jump : 0)
-            let offset = kept.offsetSeconds(for: 2, rawSeconds: raw, playing: playing.offsetSeconds(for: .audio))
+            let offset = kept.offsetSeconds(for: 2, rawSeconds: raw, playing: playing)
             if index > 0 { largestStep = max(largestStep, abs(raw - offset - last)) }
             last = raw - offset
             // The picture and the playing track reach the jump later in the file.
@@ -99,7 +99,7 @@ struct LiveAudioSwitchWithoutRingTests {
         }
         #expect(largestStep < 0.2)
         let end = 1000 + 399 * 0.032 + jump
-        #expect(kept.offsetSeconds(for: 2, rawSeconds: end + 0.032, playing: playing.offsetSeconds(for: .audio))
+        #expect(kept.offsetSeconds(for: 2, rawSeconds: end + 0.032, playing: playing)
                 == playing.offsetSeconds(for: .audio))
     }
 
@@ -112,14 +112,14 @@ struct LiveAudioSwitchWithoutRingTests {
         if case .unavailable = await host.switchLiveAudioInPlace(to: 1) {} else {
             Issue.record("an idle host must refuse the in-place switch")
         }
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         #expect(!engine.switchesAudioInPlace, "nothing loaded")
     }
 
     @MainActor
     @Test("a pick away and straight back while paused still plays", .timeLimit(.minutes(3)))
     func pickAwayAndBackWhilePaused() async throws {
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         let delivered = ProbeTestBox(0)
         defer { engine.stop() }
         engine.softwareHostLoadedForTesting = { host in
@@ -151,10 +151,19 @@ struct LiveAudioSwitchWithoutRingTests {
 
     /// The source holds about 48 packets per track. The loop hands over some 4 s of the first track before the
     /// pick, so the total passes one track's worth only when the second starts from its kept packets.
+    ///
+    /// That needs a pick in the first half of the 6 s: later, too little of the second track is left to get
+    /// there, and the test waited for packets that do not exist (AE#1325). Such a round is played again.
     @MainActor
     @Test("a pick during playback switches the running session and starts the track at the clock", .timeLimit(.minutes(3)))
     func pickSwitchesTheRunningSession() async throws {
-        let engine = try AetherEngine()
+        while try await !pickInTime() {}
+    }
+
+    /// False when a busy machine let the clock run too far before the switch was in.
+    @MainActor
+    private func pickInTime() async throws -> Bool {
+        let engine = AetherEngine()
         let delivered = ProbeTestBox(0)
         defer { engine.stop() }
         engine.softwareHostLoadedForTesting = { host in
@@ -172,12 +181,15 @@ struct LiveAudioSwitchWithoutRingTests {
 
         engine.selectAudioTrack(index: second)
         try await waitFor { engine.activeAudioTrackIndex == second || engine.errorInfo != nil }
+        // The running clock: the published time is only as fresh as the main actor's last turn.
+        guard try engine.errorInfo != nil || #require(host.rendererSourceClock?.seconds) < 3 else { return false }
         try await waitFor { delivered.value >= 62 || engine.errorInfo != nil }
 
         #expect(engine.errorInfo == nil)
         #expect(engine.activeAudioTrackIndex == second)
         #expect(engine.softwareHost === host, "the session was not rebuilt")
         #expect(delivered.value >= 62)
+        return true
     }
 }
 

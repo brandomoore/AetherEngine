@@ -43,7 +43,7 @@ struct LiveLoopbackRecoveryTests {
 
     @Test("AE#1304: a pause and a new session discard a pending recovery")
     func cancelRecovery() throws {
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         engine.adoptSessionLiveness(from: LoadOptions(isLive: true))
         engine.pendingLiveCatchUp = (1, engine.currentSeekGeneration, 4, .stall)
         engine.liveCatchUpAfterOutageSwap = (1, engine.currentSeekGeneration, 4)
@@ -263,7 +263,7 @@ struct LiveLoopbackRecoveryTests {
         let stage1Refresh = LiveLoopbackFLVFixture.byteOffset(in: bytes, atSeconds: 6.5)
         let stage2 = LiveLoopbackFLVFixture.byteOffset(in: bytes, atSeconds: 28)
         let feed = StagedFeed(bytes: bytes, initialLimit: stage1)
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         // The fixture goes quiet after its backlog on purpose; these legs pin the catch-up against a
         // 3 x TARGETDURATION holdback, not the deeper one a join serves a source it takes as bursting.
         engine.liveBurstJoinsForTesting = false
@@ -431,7 +431,7 @@ struct LiveLoopbackRecoveryTests {
         // Quiet once its connect backlog landed, so the first serve takes it as bursting.
         let feed = StagedFeed(bytes: bytes,
                               initialLimit: LiveLoopbackFLVFixture.byteOffset(in: bytes, atSeconds: 28))
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { feed.close(); engine.stop() }
         var options = LoadOptions(isLive: true)
         options.suppressDisplayCriteria = true
@@ -449,7 +449,7 @@ struct LiveLoopbackRecoveryTests {
         let bytes = try LiveLoopbackFLVFixture.data()
         let feed = StagedFeed(bytes: bytes,
                               initialLimit: LiveLoopbackFLVFixture.byteOffset(in: bytes, atSeconds: 11))
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         // The fixture goes quiet after its backlog on purpose; these legs pin the catch-up against a
         // 3 x TARGETDURATION holdback, not the deeper one a join serves a source it takes as bursting.
         engine.liveBurstJoinsForTesting = false
@@ -469,7 +469,15 @@ struct LiveLoopbackRecoveryTests {
         // One segment only: the source is cutting again, and nothing past the held place clears
         // HOLD-BACK, so the swap carries the place it held. The field shape (12:00:20.325).
         feed.release(upTo: LiveLoopbackFLVFixture.byteOffset(in: bytes, atSeconds: 12.5))
-        try await waitFor { host.itemGeneration != item }
+        // The engine asks every 3 s whether the source cuts again, and an answer that a busy machine reads late
+        // finds it silent once more. So another segment follows whenever the swap has not come, a whole 2 s GOP
+        // each time, since less cuts nothing. Two at most: more would clear HOLD-BACK, and the swap would go live.
+        var fed = 12.5
+        while try await !waitFor(upTo: .seconds(8), { host.itemGeneration != item }) {
+            guard fed < 16.5 else { continue }
+            fed += 2
+            feed.release(upTo: LiveLoopbackFLVFixture.byteOffset(in: bytes, atSeconds: fed))
+        }
         // The mark turns into the pending catch-up once the fresh item plays.
         #expect(engine.liveCatchUpAfterOutageSwap != nil || engine.pendingLiveCatchUp?.cause == .outage)
         // The backlog lands after the swap, and the source runs on.
@@ -493,7 +501,7 @@ struct LiveLoopbackRecoveryTests {
         let stage1Refresh = LiveLoopbackFLVFixture.byteOffset(in: bytes, atSeconds: 6.5)
         let stage2 = LiveLoopbackFLVFixture.byteOffset(in: bytes, atSeconds: 28)
         let origin = try #require(StagedHTTPFLVOrigin(bytes: bytes, initialLimit: stage1))
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         // The fixture goes quiet after its backlog on purpose; these legs pin the catch-up against a
         // 3 x TARGETDURATION holdback, not the deeper one a join serves a source it takes as bursting.
         engine.liveBurstJoinsForTesting = false

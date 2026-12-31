@@ -1,6 +1,6 @@
 import Darwin
 import Foundation
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 import UIKit
 #endif
 
@@ -83,6 +83,9 @@ protocol HLSSegmentProvider: AnyObject {
     /// injected SUBTITLES renditions: its variants live at the origin, so there is nothing here to
     /// describe them with. Nil on every producer-backed provider, which builds its master as before.
     var staticMasterPlaylistBody: String? { get }
+
+    /// A client asked for the master; `userAgent` is its own. Only the remote-HLS stand-in listens (AE#1463).
+    func masterRequested(userAgent: String?)
 
     /// AE#1122: the origin variant playlist the remote-HLS proxy already fetched, served VERBATIM at
     /// `/origin_variant.m3u8`. Its URIs are absolute, so the media still comes from the origin. May block
@@ -224,6 +227,7 @@ extension HLSSegmentProvider {
     func didServeMediaSegment(index: Int, delivered: Bool) {}
     func didDeliverProgressiveChunk(index: Int) {}
     var staticMasterPlaylistBody: String? { nil }
+    func masterRequested(userAgent: String?) {}
     func servedVariantPlaylist(userAgent: String?) -> String? { nil }
     var firstVisibleSegmentIndex: Int { 0 }
     func segmentIsDiscontinuous(at index: Int) -> Bool { false }
@@ -511,8 +515,8 @@ final class HLSLocalServer: @unchecked Sendable {
     /// Bumped by every start and stop, so an accept loop from an earlier start exits even when a
     /// later start has cleared `shouldStop` again.
     private var listenGeneration: UInt64 = 0
-    /// AE#1217: the accept loop of the current generation lost its listener without a stop. iOS
-    /// reclaims the sockets of an app it suspends, and the loop then exits on EBADF while `port` and
+    /// AE#1217: the accept loop of the current generation lost its listener without a stop. iOS and
+    /// tvOS reclaim the sockets of an app they suspend, and the loop then exits on EBADF while `port` and
     /// every URL still describe a live server. `ensureListening()` binds the same port again.
     private var listenerLost = false
     /// Every running server checks its own listener when the app comes back, the remote-HLS stand-in
@@ -780,7 +784,7 @@ final class HLSLocalServer: @unchecked Sendable {
 
     func start() throws {
         try bindAndListen(port: 0, rebindGeneration: nil)
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         let observer = NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -894,8 +898,8 @@ final class HLSLocalServer: @unchecked Sendable {
         accepter.start()
     }
 
-    /// AE#1217: true when the server listens, after binding its port again if iOS reclaimed the
-    /// listener while the app was suspended. False when it was stopped, never started, or the old port
+    /// AE#1217: true when the server listens, after binding its port again if iOS or tvOS reclaimed
+    /// the listener while the app was suspended. False when it was stopped, never started, or the old port
     /// could not be bound again; the caller then needs a new session. Cheap when nothing was lost.
     @discardableResult
     func ensureListening() -> Bool {
@@ -1533,6 +1537,8 @@ final class HLSLocalServer: @unchecked Sendable {
         switch normalizedPath {
         case "/master.m3u8":
             if provider?.masterCodecs != nil || provider?.staticMasterPlaylistBody != nil {
+                provider?.masterRequested(userAgent: Self.requestHeader(
+                    named: "user-agent", in: Array(text.components(separatedBy: "\r\n").dropFirst())))
                 let body = buildMasterPlaylist()
                 stateLock.lock()
                 let firstTime = !loggedMasterPlaylist

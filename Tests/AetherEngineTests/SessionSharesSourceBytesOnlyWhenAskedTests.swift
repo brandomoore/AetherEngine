@@ -81,7 +81,7 @@ struct SessionSharesSourceBytesOnlyWhenAskedTests {
     @Test("makeSourceByteStoreIfShared keeps a live store across a session-preserving reload and replaces it on a new load")
     @MainActor
     func keepExistingAcrossReload() throws {
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         var options = LoadOptions()
         options.sharesSourceBytes = true
         engine.makeSourceByteStoreIfShared(url: vod, options: options)
@@ -103,7 +103,7 @@ struct SessionSharesSourceBytesOnlyWhenAskedTests {
         let origin = try #require(KeepAliveRangeOrigin(data: ScrubLadderFixture.data, contentType: "video/mp4"))
         defer { origin.stop() }
         let url = try #require(URL(string: "http://127.0.0.1:\(origin.port)/movie.mp4"))
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { engine.stop() }
         var options = LoadOptions(autoplay: false)
         options.sharesSourceBytes = true
@@ -119,6 +119,72 @@ struct SessionSharesSourceBytesOnlyWhenAskedTests {
         #expect(!store.isEnabled)
     }
 
+    @Test("an extractor on the loaded URL, built before the load, reads its stills from the session's bytes",
+          .timeLimit(.minutes(3)))
+    @MainActor
+    func hostExtractorReadsTheStore() async throws {
+        let origin = try #require(KeepAliveRangeOrigin(data: ScrubLadderFixture.data, contentType: "video/mp4"))
+        defer { origin.stop() }
+        let url = try #require(URL(string: "http://127.0.0.1:\(origin.port)/movie.mp4"))
+        let engine = AetherEngine()
+        defer { engine.stop() }
+        let extractor = engine.makeFrameExtractor(url: url)
+        var options = LoadOptions(autoplay: false)
+        options.sharesSourceBytes = true
+        try await engine.load(url: url, options: options)
+        let store = try #require(engine.sourceByteStore)
+        try #require(store.status.residentBytes == Int64(ScrubLadderFixture.data.count))
+        // Nobody answers any more, so a picture can only come from the store.
+        origin.stop()
+        #expect(await extractor.snapshot(at: 1) != nil)
+        await extractor.shutdown()
+    }
+
+    @Test("the lookup answers for the loaded URL and headers only, follows a new load and is empty after the end")
+    @MainActor
+    func lookupFollowsTheSession() throws {
+        let engine = AetherEngine()
+        var options = LoadOptions()
+        options.sharesSourceBytes = true
+        let other = try #require(URL(string: vod.absoluteString + "?copy=1"))
+        func found(_ url: URL, _ headers: [String: String] = [:]) -> SourceByteStore? {
+            engine.sessionByteStores.store(for: url, headers: headers)
+        }
+        #expect(found(vod) == nil)
+        engine.makeSourceByteStoreIfShared(url: vod, options: options)
+        let first = try #require(engine.sourceByteStore)
+        #expect(found(vod) === first)
+        #expect(found(other) == nil)
+        #expect(found(vod, ["Authorization": "x"]) == nil, "other headers may bring another answer")
+        engine.makeSourceByteStoreIfShared(url: other, options: options)
+        #expect(found(vod) == nil)
+        #expect(found(other) === engine.sourceByteStore)
+        engine.sourceByteStore?.forbidSideFetches()
+        #expect(found(other) == nil, "a one-request origin")
+        engine.endSourceByteStore()
+        #expect(found(other) == nil)
+    }
+
+    @Test("an extractor already open before the load moves to the session's bytes", .timeLimit(.minutes(3)))
+    @MainActor
+    func openExtractorMovesToTheStore() async throws {
+        let origin = try #require(KeepAliveRangeOrigin(data: ScrubLadderFixture.data, contentType: "video/mp4"))
+        defer { origin.stop() }
+        let url = try #require(URL(string: "http://127.0.0.1:\(origin.port)/movie.mp4"))
+        let engine = AetherEngine()
+        defer { engine.stop() }
+        let extractor = engine.makeFrameExtractor(url: url)
+        #expect(await extractor.snapshot(at: 0) != nil)
+        var options = LoadOptions(autoplay: false)
+        options.sharesSourceBytes = true
+        try await engine.load(url: url, options: options)
+        let store = try #require(engine.sourceByteStore)
+        let before = store.status.hitBytes
+        #expect(await extractor.snapshot(at: 1.5) != nil)
+        #expect(store.status.hitBytes > before)
+        await extractor.shutdown()
+    }
+
     @Test("strict disk admission leaves the native source store in memory", .timeLimit(.minutes(3)),
           arguments: [true, false])
     @MainActor
@@ -126,7 +192,7 @@ struct SessionSharesSourceBytesOnlyWhenAskedTests {
         let origin = try #require(KeepAliveRangeOrigin(data: ScrubLadderFixture.data, contentType: "video/mp4"))
         defer { origin.stop() }
         let url = try #require(URL(string: "http://127.0.0.1:\(origin.port)/movie.mp4"))
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { engine.stop() }
         var options = LoadOptions(autoplay: false)
         options.sharesSourceBytes = true
@@ -141,7 +207,7 @@ struct SessionSharesSourceBytesOnlyWhenAskedTests {
     @Test("a validator mismatch stays disabled through reload, including the one-request restriction")
     @MainActor
     func disabledAcrossReload() throws {
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { engine.endSourceByteStore() }
         var options = LoadOptions()
         options.sharesSourceBytes = true
