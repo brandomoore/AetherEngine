@@ -192,8 +192,9 @@ struct SoftwareLiveJoinPolicy: Equatable {
     /// `wantedLead` the join's `alignmentLead`, `newestPts` the newest media now, `waited` the time
     /// since the join was decided.
     static func alignment(cursorSeq: Int, keyframe: (seq: Int, pts: Double)?, wantedLead: Double?,
-                          newestPts: Double, waited: TimeInterval, sourceEnded: Bool) -> Alignment {
-        let giveUp = sourceEnded || waited >= maximumAlignmentWaitSeconds
+                          newestPts: Double, waited: TimeInterval, sourceEnded: Bool,
+                          maxWaitSeconds: TimeInterval = maximumAlignmentWaitSeconds) -> Alignment {
+        let giveUp = sourceEnded || waited >= maxWaitSeconds
         guard let keyframe else { return giveUp ? .stay : .wait }
         guard keyframe.seq > cursorSeq else { return .stay }
         guard !giveUp, let wantedLead, newestPts.isFinite else { return .snap }
