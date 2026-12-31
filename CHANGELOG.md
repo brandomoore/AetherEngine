@@ -215,6 +215,10 @@ the public-API contract.
   result cannot change a replaced item or superseded selection. Timed-out
   readers retain their admission slot until the native getter actually returns.
 
+- **Optionally resume a film on the keyframe before the position.** `LoadOptions.resumeSnapBackSeconds` starts
+  a keyframe-indexed native VOD resume (and its clock) on the covering segment's keyframe when that keyframe is
+  at most that far before `startPosition`. Off by default; seeks and rebuilds keep the exact position.
+
 - Add `updateDisplayMatching(enabled:)` for ready SDR preview/fullscreen
   transitions without reopening media, including forward-only live streams.
   HDR and AVKit/shared-secondary pipelines keep the explicit reload path.
