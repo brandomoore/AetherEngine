@@ -4179,6 +4179,7 @@ Serves an I-frame rendition next to the master, so a stock `AVPlayerViewControll
 | `.host` | A host that writes its own criteria before `load()`, or none, so the panel stays in the output format chosen in tvOS Settings (a Dynamic Range "System" setting). See the note below. |
 
 - **`.engine`.** A primary engine load credits elapsed load time since its synchronous criteria write against the 200 ms brief play-gate grace, while still running an immediate entry poll before starting playback.
+- **`.engine` on remote HLS.** There is no probe on this route, so the engine acts once AVPlayer reports the format. HDR writes criteria, and SDR clears what the previous title left behind.
 - **`.host`.** The engine never writes, and clears only criteria it left applied itself. It uses the full 200 ms brief play-gate budget instead of AVKit's one second, reads the panel as on its own path, and still waits out a switch it sees running.
 - `.avKit` and `.host` win over `suppressDisplayCriteria`. A `.secondary` engine never writes.
 
