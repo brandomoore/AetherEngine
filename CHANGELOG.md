@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- **Show live H.264 closed captions in the right order while local rewind is on.** The rewind buffer dropped
+  each packet's decode time, so captions on channels with B-frames came out in decode order with their
+  letters scrambled. The buffer now keeps the decode time.
+
 - **Keep playback controls responsive when the audio renderer is slow.** The software player
   now checks for renderer failure and collects audio diagnostics off the main thread.
 

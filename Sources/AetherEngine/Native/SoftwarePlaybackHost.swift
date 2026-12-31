@@ -3628,7 +3628,11 @@ final class SoftwarePlaybackHost {
         }
     }
 
-    /// Reconstruct AVPacket from ring entry, convert PTS from seconds back to stream time_base, and route to decoders. Returns true when audio buffers were enqueued (used for feeder clock arming).
+    nonisolated private static func seconds(_ ticks: Int64, _ timeBaseSeconds: Double) -> Double? {
+        ticks == Int64.min ? nil : Double(ticks) * timeBaseSeconds
+    }
+
+    /// Reconstruct AVPacket from ring entry, convert timestamps from seconds back to stream time_base, and route to decoders. Returns true when audio buffers were enqueued (used for feeder clock arming).
     @discardableResult
     nonisolated static func feedRingPacket(
         _ pkt: PacketRingBuffer.Packet,
@@ -3657,7 +3661,7 @@ final class SoftwarePlaybackHost {
             }
         }
         p.pointee.pts = SourceTimestampBounds.roundedTicks(pkt.pts / tbSec) ?? Int64.min
-        p.pointee.dts = p.pointee.pts
+        p.pointee.dts = pkt.dts.flatMap { SourceTimestampBounds.roundedTicks($0 / tbSec) } ?? p.pointee.pts
         p.pointee.flags = pkt.isKeyframe ? AV_PKT_FLAG_KEY : 0
         p.pointee.stream_index = pkt.isVideo ? videoStreamIndex : audioStreamIndex
 
@@ -4386,7 +4390,8 @@ final class SoftwarePlaybackHost {
                 // reader started on.
                 let rawPts = packet.pointee.pts
                 if rawPts != Int64.min, let data = packet.pointee.data, packet.pointee.size > 0 {
-                    try? ring.append(pts: Double(rawPts) * tbSec, isKeyframe: false, isVideo: false,
+                    try? ring.append(pts: Double(rawPts) * tbSec, dts: Self.seconds(packet.pointee.dts, tbSec),
+                                     isKeyframe: false, isVideo: false,
                                      streamIndex: streamIdx,
                                      bytes: UnsafeRawBufferPointer(start: data, count: Int(packet.pointee.size)))
                     condition.lock()
@@ -4405,7 +4410,7 @@ final class SoftwarePlaybackHost {
                         let isKey = isVideo && (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0
                         // Best-effort: a write failure just shrinks the
                         // rewind window, it must not stall the reader.
-                        try? ring.append(pts: ptsSec, isKeyframe: isKey, isVideo: isVideo, streamIndex: streamIdx,
+                        try? ring.append(pts: ptsSec, dts: Self.seconds(packet.pointee.dts, tbSec), isKeyframe: isKey, isVideo: isVideo, streamIndex: streamIdx,
                                          bytes: UnsafeRawBufferPointer(start: data, count: Int(packet.pointee.size)))
                         condition.lock()
                         condition.broadcast()
@@ -5891,7 +5896,7 @@ final class SoftwarePlaybackHost {
                                 // decoders' state. Best-effort: a write failure
                                 // just shrinks the rewind window, it must not
                                 // stall live playback.
-                                try? ring.append(pts: ptsSec, isKeyframe: isKey, isVideo: isVideo,
+                                try? ring.append(pts: ptsSec, dts: Self.seconds(packet.pointee.dts, tbSec), isKeyframe: isKey, isVideo: isVideo,
                                                  bytes: UnsafeRawBufferPointer(start: data, count: Int(packet.pointee.size)))
                             }
                         }

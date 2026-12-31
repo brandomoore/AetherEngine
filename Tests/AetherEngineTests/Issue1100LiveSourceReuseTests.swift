@@ -11,7 +11,7 @@ struct Issue1100LiveSourceReuseTests {
 
     // MARK: - The ring keeps every audio track apart
 
-    @Test("the ring records each packet's stream and keeps its 24-byte record", .timeLimit(.minutes(3)))
+    @Test("the ring records each packet's stream and keeps its 32-byte record", .timeLimit(.minutes(3)))
     func ringRecordsStream() throws {
         let scratch = FileManager.default.temporaryDirectory
             .appendingPathComponent("ae1100-ring-\(UUID().uuidString)", isDirectory: true)
@@ -32,7 +32,7 @@ struct Issue1100LiveSourceReuseTests {
         #expect(ring.packet(atSeq: 2)?.streamIndex == 2)
         #expect(ring.packet(atSeq: 2)?.bytes == Data([2]))
         #expect(ring.kind(atSeq: 4) == nil)
-        #expect(MemoryLayout<PacketRingBuffer.Entry>.stride == 24)
+        #expect(MemoryLayout<PacketRingBuffer.Entry>.stride == 32)
     }
 
     @Test("the feeder plays only the selected track, and an unnamed packet always", .timeLimit(.minutes(3)))
