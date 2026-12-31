@@ -253,6 +253,12 @@ the public-API contract.
   without waiting for the producer's network I/O. Clock preroll, packet budgets, backpressure and
   seek/decoder-generation checks are unchanged; service wakes are not EOF or playback failures.
 
+- **A remote HLS session clears stale HDR and frame-rate modes instead of inheriting the previous session's.**
+  When a direct `nativeRemoteHLS` load or a probe-failure reroute (AE#154) uses `displayCriteriaOwner: .host` or
+  `.avKit`, `suppressDisplayCriteria`, or `audioOnly`, the engine now resets any previously applied display criteria
+  (deferring while another engine stays active). Engine-owned remote HLS video sessions also clear stale criteria once
+  AVPlayer reports SDR, without bouncing HDR-to-HDR transitions.
+
 - Added metadata-only `softwareReadAheadStatus` for active software/FEL packet
   caches: resolved storage, byte usage/budget, requested duration, and a confirmed
   byte-budget stop. No additional I/O, sampling loop, or buffering-policy change.
