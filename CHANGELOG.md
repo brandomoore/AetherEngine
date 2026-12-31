@@ -4,6 +4,15 @@
 
 - **Play live sources whose audio and video clocks start far apart (PR #1533 by @moofone).** Streams stamped minutes apart, or on
   either side of a 33-bit wrap, now start together instead of rebuffering every second.
+- **Hold the software ring reader before evicting unplayed media (PR #1534 by @moofone) and keep fast-join burst and stall rules on the rewind ring.** A live source served faster than real time
+  (such as a looping clip delivered at download speed) could evict its own picture from the ring and rewrite the
+  spool without end. While playing once playback has joined and the clock is running (and not in background audio-only
+  mode or while a recording runs), the reader now holds when the active cursor nears the ring's effective time window or
+  byte cap, without limiting large DVR rings such as recordings still in progress or paused timeshift recording. A fast
+  live join (`liveFastJoin`) also keeps its opening burst as its cushion on the rewind ring instead of re-placing 4 s
+  behind the edge, applies the ringless fast-join alignment wait and escalating rebuffer lead (2 -> 4 -> 6 -> 8 s) across
+  stalls when no burst cushion governs rebuffering, and holds early before `play()` runs so its opening burst is not
+  evicted.
 
 - **Show live H.264 closed captions in the right order while local rewind is on.** The rewind buffer dropped
   each packet's decode time, so captions on channels with B-frames came out in decode order with their
