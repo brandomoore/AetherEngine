@@ -3,7 +3,7 @@ import Foundation
 
 /// Keyframe-indexed disk-spooled DVR ring buffer. Eviction is keyframe-aligned (once the ring has
 /// evicted, the retained span starts at a decodable keyframe). Packet bytes are appended into a few
-/// large chunk files under a scratch dir; the in-RAM index holds one 24-byte record per packet.
+/// large chunk files under a scratch dir; the in-RAM index holds one 32-byte record per packet.
 ///
 /// Audit PERF-101 / SEG-106: this used to write one atomically renamed file per packet and keep a
 /// heap `URL` per index entry (554-586 B per entry measured, ~230 MB of index at a 90 min window, and
@@ -25,6 +25,8 @@ final class PacketRingBuffer: @unchecked Sendable {
         /// software live route stores every audio track of the source, so a feeder picks its track
         /// by this.
         var streamIndex: Int32 = -1
+        /// Decode timestamp in seconds, nil when the source gave none. Caption reordering depends on it.
+        var dts: Double? = nil
     }
 
     /// Writes all of `bytes` at `offset` or throws. Injectable so tests can fill the disk.
@@ -58,11 +60,13 @@ final class PacketRingBuffer: @unchecked Sendable {
 
     struct Entry {
         let pts: Double
+        /// NaN when the source gave none.
+        let dts: Double
         let offset: UInt32
         let length: UInt32
         let chunk: UInt32
         let flags: UInt8
-        /// Fits the padding after `flags`: the record stays 24 bytes.
+        /// Fits the padding after `flags`: the record stays 32 bytes.
         let stream: Int16
 
         static let keyframeFlag: UInt8 = 1
@@ -197,15 +201,16 @@ final class PacketRingBuffer: @unchecked Sendable {
 
     // MARK: - Writer
 
-    func append(pts: Double, isKeyframe: Bool, isVideo: Bool, streamIndex: Int32 = -1, bytes: Data) throws {
+    func append(pts: Double, dts: Double? = nil, isKeyframe: Bool, isVideo: Bool, streamIndex: Int32 = -1,
+                bytes: Data) throws {
         try bytes.withUnsafeBytes { raw in
-            try append(pts: pts, isKeyframe: isKeyframe, isVideo: isVideo, streamIndex: streamIndex, bytes: raw)
+            try append(pts: pts, dts: dts, isKeyframe: isKeyframe, isVideo: isVideo, streamIndex: streamIndex, bytes: raw)
         }
     }
 
     /// Takes the packet's memory as is, so the host appends straight from the `AVPacket` without an
     /// intermediate copy.
-    func append(pts: Double, isKeyframe: Bool, isVideo: Bool, streamIndex: Int32 = -1,
+    func append(pts: Double, dts: Double? = nil, isKeyframe: Bool, isVideo: Bool, streamIndex: Int32 = -1,
                 bytes: UnsafeRawBufferPointer) throws {
         guard bytes.count <= Int(UInt32.max / 2) else { throw Failure.packetTooLarge }
         writeLock.lock()
@@ -260,7 +265,7 @@ final class PacketRingBuffer: @unchecked Sendable {
         var flags: UInt8 = 0
         if isKeyframe { flags |= Entry.keyframeFlag }
         if isVideo { flags |= Entry.videoFlag }
-        let entry = Entry(pts: pts, offset: UInt32(placement.offset), length: UInt32(bytes.count),
+        let entry = Entry(pts: pts, dts: dts ?? .nan, offset: UInt32(placement.offset), length: UInt32(bytes.count),
                           chunk: placement.chunk, flags: flags,
                           stream: Int16(clamping: streamIndex < 0 ? -1 : streamIndex))
 
@@ -399,7 +404,7 @@ final class PacketRingBuffer: @unchecked Sendable {
         guard let handle = cached ?? openReadHandle(entry.chunk),
               let bytes = Self.read(handle.fd, offset: entry.offset, length: entry.length) else { return nil }
         return Packet(pts: entry.pts, isKeyframe: entry.isKeyframe, isVideo: entry.isVideo, bytes: bytes,
-                      streamIndex: Int32(entry.stream))
+                      streamIndex: Int32(entry.stream), dts: entry.dts.isNaN ? nil : entry.dts)
     }
 
     func seq(forKeyframeAtOrBefore target: Double) -> Int? {

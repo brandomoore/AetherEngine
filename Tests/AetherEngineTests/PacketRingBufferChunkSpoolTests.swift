@@ -72,7 +72,7 @@ struct PacketRingBufferChunkSpoolTests {
     @Test("The index is a flat record per packet, not a heap object per packet")
     func indexIsCompact() throws {
         let dirs = ScratchDirs()
-        #expect(MemoryLayout<PacketRingBuffer.Entry>.stride == 24)
+        #expect(MemoryLayout<PacketRingBuffer.Entry>.stride == 32)
         let ring = try PacketRingBuffer(windowSeconds: .infinity, scratch: makeScratch(dirs))
         defer { ring.close() }
         let payload = Data(repeating: 1, count: 64)
