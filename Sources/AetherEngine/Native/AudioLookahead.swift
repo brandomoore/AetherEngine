@@ -96,10 +96,15 @@ enum AudioLookaheadPolicy {
         case resume
     }
 
+    /// `escalatedResumeLeadSeconds` replaces `rebufferResumeLeadSeconds` for a fast-join feeder whose
+    /// source keeps stalling, as `directLiveResumeLeadSeconds` does on the ringless route.
+    ///
     /// `bufferedAheadSeconds` is the media the source has delivered ahead of the clock, and
     /// `resumeCushionSeconds` how much of it a resume waits for (AE#813: a source that delivers a
     /// whole segment at a time would otherwise resume the moment a late segment lands, with nothing
-    /// to cover the next one). nil waits for the audio lead alone.
+    /// to cover the next one). nil waits for the audio lead alone. `ringAtHeadroom` signals that the
+    /// reader is held by `LiveReadPacer` before evicting the active cursor: nothing more can arrive
+    /// until the clock drains, so a hold resumes immediately and a running clock does not pause again.
     static func clockAction(
         rebuffering: Bool,
         lastFedAudioPTS: Double,
@@ -108,21 +113,24 @@ enum AudioLookaheadPolicy {
         sourceEnded: Bool,
         bufferedAheadSeconds: Double = .infinity,
         resumeCushionSeconds: Double? = nil,
-        fastJoinStartup: Bool = false
+        fastJoinStartup: Bool = false,
+        escalatedResumeLeadSeconds: Double? = nil,
+        ringAtHeadroom: Bool = false
     ) -> ClockAction {
         let lead = lastFedAudioPTS.isFinite ? lastFedAudioPTS - clockSeconds : 0
         if rebuffering {
-            // sourceEnded: nothing more will arrive; resume and drain what is queued.
-            if sourceEnded { return .resume }
+            // sourceEnded / ringAtHeadroom: nothing more can arrive until playback drains; resume.
+            if sourceEnded || ringAtHeadroom { return .resume }
             let requiredLead = fastJoinStartup && resumeCushionSeconds == nil
-                ? startupRebufferResumeLeadSeconds : rebufferResumeLeadSeconds
+                ? startupRebufferResumeLeadSeconds : (escalatedResumeLeadSeconds ?? rebufferResumeLeadSeconds)
             guard lead >= requiredLead else { return .none }
             if let cushion = resumeCushionSeconds, !(bufferedAheadSeconds >= cushion) { return .none }
             return .resume
         }
         // Only a DRY ring at the edge is a source underrun. A low lead with packets still
         // in the ring is decode lag; the next pump pass refills it without touching the clock.
-        return (atRingEnd && !sourceEnded && lead < underrunPauseLeadSeconds) ? .pauseForRebuffer : .none
+        return (atRingEnd && !sourceEnded && !ringAtHeadroom && lead < underrunPauseLeadSeconds)
+            ? .pauseForRebuffer : .none
     }
 
     /// AE#1168: how far a hold is from the resume `clockAction` grants. The resume needs the audio lead

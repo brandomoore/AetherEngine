@@ -731,10 +731,16 @@ final class SoftwarePlaybackHost {
     @discardableResult
     func setLiveDVRLimits(_ limits: LiveDVRLimits, availableBytes: Int64?) -> Bool {
         guard let ring = dvrRing, !dvrRingHoldsCushionOnly else { return false }
-        return ring.setLimits(limits, availableBytes: availableBytes)
+        let applied = ring.setLimits(limits, availableBytes: availableBytes)
+        if applied { transport.broadcast() }
+        return applied
     }
     var liveDVRBytes: Int? { dvrRing?.retainedBytes }
-    func promoteLiveDVR() -> Bool { dvrRing?.promotePlaybackCushion() == true }
+    func promoteLiveDVR() -> Bool {
+        let promoted = dvrRing?.promotePlaybackCushion() == true
+        if promoted { transport.broadcast() }
+        return promoted
+    }
 
     // MARK: - AE#1100 live audio switch in place
 
@@ -997,6 +1003,48 @@ final class SoftwarePlaybackHost {
     /// `LoadOptions.liveStartAudioLeadSeconds`. Set by the engine before `load()`.
     nonisolated(unsafe) var liveStartAudioLeadSeconds: Double?
 
+    /// Whether a live session with a ring joins by the ringless fast join's rules. A burst rhythm remembered
+    /// for the origin does not change that: such a join starts on its whole burst, which is deeper.
+    nonisolated static func joinsRingFast(liveFastJoin: Bool, isSegmented: Bool, edgeCushionSeconds: Double?) -> Bool {
+        liveFastJoin && !isSegmented && edgeCushionSeconds == nil
+    }
+
+    /// Rebuffer resume lead for a fast-join ring feeder. Disabled while an active burst cushion governs
+    /// rebuffering so neither the resume target nor the pump lookahead escalates past the base lead.
+    nonisolated static func ringResumeLeadSeconds(
+        fastRingJoin: Bool,
+        cushionSeconds: Double?,
+        stallCount: Int
+    ) -> Double? {
+        guard fastRingJoin, cushionSeconds == nil else { return nil }
+        return AudioLookaheadPolicy.directLiveResumeLeadSeconds(
+            steadyLeadReached: true, stallCount: stallCount)
+    }
+
+    /// Audio lookahead pump target for a fast-join ring feeder.
+    nonisolated static func ringTargetLeadSeconds(
+        fastRingJoin: Bool,
+        cushionSeconds: Double?,
+        stallCount: Int
+    ) -> Double {
+        guard let resume = ringResumeLeadSeconds(
+            fastRingJoin: fastRingJoin, cushionSeconds: cushionSeconds, stallCount: stallCount)
+        else { return AudioLookaheadPolicy.targetLeadSeconds }
+        return AudioLookaheadPolicy.directLiveTargetAudioLeadSeconds(resumeLeadSeconds: resume)
+    }
+
+    /// Advances the fast-join ring stall count on an underrun pause. Stalls governed by an active burst
+    /// cushion do not escalate the ring lead.
+    nonisolated static func nextRingStallCount(
+        current: Int,
+        fastRingJoin: Bool,
+        steadyLeadReached: Bool,
+        cushionSeconds: Double?
+    ) -> Int {
+        guard fastRingJoin, steadyLeadReached, cushionSeconds == nil else { return current }
+        return current + 1
+    }
+
     /// AE#813: how far behind the newest media this live session holds. A source with no unit of its
     /// own (raw MPEG-TS) takes the one its arrivals show (`LiveBurstCadenceMeter`).
     nonisolated var liveHoldback: SoftwareLiveHoldback {
@@ -1130,6 +1178,7 @@ final class SoftwarePlaybackHost {
     nonisolated(unsafe) private var _feedCursor: Int = 0
     nonisolated(unsafe) private var _sourceEnded = false
     nonisolated(unsafe) private var _dvrRecoveryTicket: UUID?
+    nonisolated(unsafe) private var _liveJoinCompleted = false
 
     /// Audio look-ahead pump cursor (#107 audio chopping): the feeder advances it ahead of
     /// `_feedCursor`, seek paths reset it alongside `setFeedCursor`.
@@ -1152,6 +1201,7 @@ final class SoftwarePlaybackHost {
     nonisolated private func setFeedCursor(_ value: Int) {
         feedLock.lock()
         _feedCursor = value
+        _liveJoinCompleted = true
         feedLock.unlock()
         audioLookahead.reset(to: value)
         transport.broadcast()
@@ -1166,10 +1216,40 @@ final class SoftwarePlaybackHost {
             return false
         }
         _feedCursor = value
+        _liveJoinCompleted = true
         feedLock.unlock()
         audioLookahead.reset(to: value)
         transport.broadcast()
         return true
+    }
+
+    nonisolated private func markLiveJoinCompleted() {
+        feedLock.lock()
+        _liveJoinCompleted = true
+        feedLock.unlock()
+    }
+
+    /// Shared ring-headroom hold predicate consulted by both the live ring reader
+    /// (`shouldHoldForBuffer`) and the feeder's audio look-ahead underrun handler (`ringAtHeadroom`)
+    /// so they cannot disagree. Off before live join finishes (connect bursts drain freely, except on
+    /// `fastRingJoin`, which holds early so its opening burst is not evicted before `play()` runs),
+    /// while paused (timeshift keeps advancing the live edge), and while `backgroundAudioOnly` is
+    /// active (the display layer stops draining in the background, so the ring feeder parks at the
+    /// video gate and holding the reader would starve background audio into silence).
+    ///
+    /// Off until the clock runs once join has finished: a declared audio track that starts late has to
+    /// be read before anything can start, and a held reader would never get to it. Off while a
+    /// recording runs, which takes its packets from this reader: a source that drops off during a hold
+    /// would leave a hole in the file.
+    nonisolated func isRingAtBufferHeadroom(_ ring: PacketRingBuffer, fastRingJoin: Bool = false) -> Bool {
+        guard !backgroundAudioOnly, !recordingTap.isRecording else { return false }
+        feedLock.lock()
+        let joined = _liveJoinCompleted
+        let cursor = _feedCursor
+        let armed = _clockArmed
+        feedLock.unlock()
+        guard (fastRingJoin && !joined) || (isPlaying && joined && armed) else { return false }
+        return ring.isNearEviction(cursorSeq: cursor)
     }
 
     nonisolated private var dvrRecoveryPending: Bool {
@@ -1225,6 +1305,7 @@ final class SoftwarePlaybackHost {
         _feedCursor = 0
         _sourceEnded = false
         _dvrRecoveryTicket = nil
+        _liveJoinCompleted = false
         _clockArmed = false
         _clockSessionZero = 0
         feedLock.unlock()
@@ -1479,7 +1560,8 @@ final class SoftwarePlaybackHost {
 
     /// Set by the engine on background-enter (iOS keepalive) and cleared on foreground. While true the
     /// combined demux loop drops video packets and paces on the audio renderer, so audio keeps playing in
-    /// the background. The setter broadcasts the demux condition so a parked loop re-evaluates immediately.
+    /// the background, and the live ring reader hold is disabled so the video gate does not stall audio.
+    /// The setter broadcasts the demux condition so a parked loop or held ring reader re-evaluates immediately.
     /// AE#739: the hardware decoder lost its session while nothing could act on it, or VT refused the
     /// rebuild. Paid by `exitBackgroundAudioOnly()`. Main actor only.
     private var videoSessionRecoveryOwed = false
@@ -3225,6 +3307,9 @@ final class SoftwarePlaybackHost {
     }
     var videoSessionRetryAttemptsForTesting: Int { videoSessionRetry.attempts }
     var appInBackgroundForTesting: Bool { appInBackground }
+    nonisolated var ringConditionForTesting: NSCondition { transport.condition }
+    func armClockForTesting() { clockArmed = true }
+    nonisolated func markLiveJoinCompletedForTesting() { markLiveJoinCompleted() }
     #endif
 
     @discardableResult
@@ -4209,7 +4294,8 @@ final class SoftwarePlaybackHost {
             }
             // Where the live join starts, once the connect burst has landed (see the policy). Nil
             // while it is still landing; the feeder asks again a moment later.
-            let fastRingJoin = liveFastJoin && liveHoldback.deliveryUnitSeconds == nil && liveHoldback.edgeCushionSeconds == nil
+            let fastRingJoin = Self.joinsRingFast(liveFastJoin: liveFastJoin, isSegmented: liveDeliveryUnit != nil,
+                                                  edgeCushionSeconds: liveHoldback.edgeCushionSeconds)
             let liveJoinPlacement: @Sendable () -> SoftwareLiveJoinPolicy.Decision? = { [weak self] in
                 guard let self else { return .fromStart }
                 // Read before the newest media. Once true, everything the join will hand over is in the ring;
@@ -4219,11 +4305,9 @@ final class SoftwarePlaybackHost {
                 defer { self.liveEdgeLock.unlock() }
                 guard self.sessionStartPts.isFinite, self.newestSourcePts.isFinite else { return nil }
                 let holdback = self.liveHoldback
-                if fastRingJoin, ring.firstKeyframeSeq() != nil {
-                    let lead = holdback.joinLeadSeconds
-                    return self.newestSourcePts - self.sessionStartPts >= lead + SoftwareLiveJoinPolicy.minimumSkipSeconds
-                        ? .place(targetPts: self.newestSourcePts - lead) : .fromStart
-                }
+                // The burst is a fast join's cushion, however much of it has landed. The alignment below finds
+                // the first keyframe.
+                if fastRingJoin { return .fromStart }
                 // A source with no unit yet (nothing remembered, no gap measured, no ingest segments)
                 // starts deep when it is not flowing once its connect burst has landed.
                 let burstLead: Double? = self.handlesBursts && self.liveDeliveryUnit == nil
@@ -4267,6 +4351,17 @@ final class SoftwarePlaybackHost {
                 self?.sourceEnded ?? true
             }
             let activePictureTimeline = renderer.activePictureTimeline
+            // Shared headroom predicate for both the ring reader and the feeder's audio underrun check
+            // so they cannot disagree. Off before join finishes (connect bursts drain freely, except on
+            // `fastRingJoin`, which holds early so its opening burst stays intact before `play()`),
+            // while paused (timeshift keeps advancing the live edge), while backgroundAudioOnly is
+            // active, before the clock runs once joined, and while a recording runs.
+            let isRingAtHeadroom: @Sendable () -> Bool = { [weak self] in
+                self?.isRingAtBufferHeadroom(ring, fastRingJoin: fastRingJoin) ?? false
+            }
+            let markLiveJoinDone: @Sendable () -> Void = { [weak self] in
+                self?.markLiveJoinCompleted()
+            }
             demuxQueue.async {
                 Self.runLiveReaderLoop(
                     demuxer: dem,
@@ -4293,6 +4388,7 @@ final class SoftwarePlaybackHost {
                         guard let self else { return false }
                         return !self.dvrRecoveryPending && !self.seekWindowOpen
                     },
+                    shouldHoldForBuffer: isRingAtHeadroom,
                     stopRequested: getStopRequested,
                     onError: onError,
                     onSourceEnded: setSourceEnded,
@@ -4328,11 +4424,13 @@ final class SoftwarePlaybackHost {
                     liveHoldback: liveHoldback,
                     newestSourcePts: newestSourcePts,
                     placeCursor: placeCursor,
+                    markLiveJoinDone: markLiveJoinDone,
                     seekGeneration: getSeekGeneration,
                     currentRate: currentRate,
                     isPlaying: getFeederPlaying,
                     stopRequested: getStopRequested,
                     sourceEnded: getSourceEnded,
+                    isRingAtHeadroom: isRingAtHeadroom,
                     clockArmed: getClockArmed,
                     markClockArmed: setClockArmed,
                     onEnd: onEnd,
@@ -4495,6 +4593,7 @@ final class SoftwarePlaybackHost {
         noteArrival: @Sendable (Double) -> Void = { _ in },
         noteReaderHeld: @Sendable () -> Void = {},
         readerMayAdvance: @Sendable () -> Bool = { true },
+        shouldHoldForBuffer: @Sendable () -> Bool = { false },
         stopRequested: @Sendable () -> Bool,
         onError: @Sendable (String) -> Void,
         onSourceEnded: @Sendable () -> Void,
@@ -4520,15 +4619,26 @@ final class SoftwarePlaybackHost {
             reconnectedAt: { demuxer.liveConnectionReplacedAt }, context: replayContext,
             announcedClockRestarts: { demuxer.announcedClockRestarts })
 
-        func awaitReaderAdmission() -> Bool {
+        /// Holds until both reader admission (no DVR recovery or seek window) and ring headroom
+        /// permit advancing, re-checking both predicates in one loop so a wake from one cannot
+        /// bypass the other.
+        func awaitReaderAdvanceAndHeadroom() -> Bool {
             condition.lock()
-            var held = false
-            while !readerMayAdvance() && !stopRequested() {
-                held = true
-                _ = condition.wait(until: Date(timeIntervalSinceNow: 0.05))
+            var notified = false
+            while !stopRequested(), (!readerMayAdvance() || shouldHoldForBuffer()) {
+                if !notified {
+                    notified = true
+                    condition.unlock()
+                    // Notify on entry so observers see the hold immediately and cadence measurement
+                    // drops the in-progress interval for any engine-imposed wait (DVR recovery,
+                    // seek window, or ring headroom) even while the reader stays parked.
+                    noteReaderHeld()
+                    condition.lock()
+                    continue
+                }
+                _ = condition.wait(until: Date(timeIntervalSinceNow: LiveReadPacer.pollIntervalSeconds))
             }
             condition.unlock()
-            if held { noteReaderHeld() }
             return !stopRequested()
         }
 
@@ -4541,7 +4651,7 @@ final class SoftwarePlaybackHost {
         func readerIteration() -> Bool {
             let packet: UnsafeMutablePointer<AVPacket>?
             do {
-                guard awaitReaderAdmission() else { return false }
+                guard awaitReaderAdvanceAndHeadroom() else { return false }
                 packet = try replayReader.read(isCurrent: { !stopRequested() }) { try demuxer.readPacket() }
             } catch {
                 // Audit SEG-104: a stop closes the demuxer, which aborts a parked read. That is the
@@ -4558,9 +4668,9 @@ final class SoftwarePlaybackHost {
                 return false
             }
 
-            // Keep the recovery target resident until its decoder/clock transition settles,
-            // including a source read that was already in flight when recovery began.
-            guard awaitReaderAdmission() else {
+            // Keep the recovery target and active playback cursor resident until transition/headroom
+            // clears, including a source read that was already in flight when the hold began.
+            guard awaitReaderAdvanceAndHeadroom() else {
                 var stale: UnsafeMutablePointer<AVPacket>? = packet
                 trackedPacketFree(&stale)
                 return false
@@ -4762,11 +4872,13 @@ final class SoftwarePlaybackHost {
         liveHoldback: @Sendable () -> SoftwareLiveHoldback = { .continuous },
         newestSourcePts: @Sendable () -> Double = { .nan },
         placeCursor: @Sendable (Int, UInt64) -> Bool = { _, _ in false },
+        markLiveJoinDone: @Sendable () -> Void = {},
         seekGeneration: @Sendable () -> UInt64,
         currentRate: @Sendable () -> Float,
         isPlaying: @Sendable () -> Bool,
         stopRequested: @Sendable () -> Bool,
         sourceEnded: @Sendable () -> Bool,
+        isRingAtHeadroom: @Sendable () -> Bool = { false },
         clockArmed: @Sendable () -> Bool,
         markClockArmed: @Sendable () -> Void,
         onEnd: @Sendable () -> Void,
@@ -4795,6 +4907,27 @@ final class SoftwarePlaybackHost {
         var hadLead = false
         var fastJoinStartup = fastRingJoin
         var rebuffering = false
+        // A fast join that keeps its packets in the ring follows the ringless route's rules: 0.5 s to
+        // start, then 2 -> 4 -> 6 -> 8 s across stalls. A host's own cushion, a segmented source or a
+        // measured burst (`resumeCushionSeconds`) decides instead where there is one.
+        var ringSteadyLeadReached = false
+        var ringStallCount = 0
+        func activeCushion() -> Double? {
+            let effectiveWindow = ring.effectiveWindowSeconds
+            let pacerCeiling = effectiveWindow.isFinite && effectiveWindow > 0
+                ? max(0, effectiveWindow - LiveReadPacer.timeHeadroomSeconds(forWindow: effectiveWindow))
+                : nil
+            let rawCushion = liveHoldback().resumeCushionSeconds(retainingSeconds: effectiveWindow)
+            return rawCushion.map { c in pacerCeiling.map { min(c, $0) } ?? c }
+        }
+        func ringResumeLead(cushion: Double?) -> Double? {
+            Self.ringResumeLeadSeconds(
+                fastRingJoin: fastRingJoin, cushionSeconds: cushion, stallCount: ringStallCount)
+        }
+        func ringTargetLead(cushion: Double?) -> Double {
+            Self.ringTargetLeadSeconds(
+                fastRingJoin: fastRingJoin, cushionSeconds: cushion, stallCount: ringStallCount)
+        }
         // AE#1168: the hold's distance from its resume. A reading that carries the flag (the hold's
         // first and last) always goes out; the ones between only when they moved.
         var publishedRebufferProgress: RebufferProgress?
@@ -4809,6 +4942,7 @@ final class SoftwarePlaybackHost {
             let audio = audioSelection.snapshot
             guard let aDec = audio.decoder, let aOut = audioOutput, audio.streamIndex >= 0 else { return }
             var seq = audioLookahead.align(to: readCursor())
+            let pumpTargetLead = ringTargetLead(cushion: activeCushion())
             func pumpIteration() -> Bool {
                 guard readCursor() >= ring.seqBounds.first,
                       seekGeneration() == feederGeneration else { return false }
@@ -4817,7 +4951,8 @@ final class SoftwarePlaybackHost {
                     clockArmed: armed,
                     preArmPacketsFed: preArmPacketsFed,
                     lastFedAudioPTS: audioLookahead.lastFedAudioPTS,
-                    clockSeconds: aOut.currentTimeSeconds
+                    clockSeconds: aOut.currentTimeSeconds,
+                    targetLeadSeconds: pumpTargetLead
                 ) == .feed else { return false }
                 guard seq < ring.seqBounds.end else { return false }  // live edge: nothing to pump yet
                 // Audit PERF-101: the kind is in the index, so the video packets this pump skips are
@@ -4877,12 +5012,19 @@ final class SoftwarePlaybackHost {
                 let lead = lastPTS.isFinite ? lastPTS - clock : 0
                 let newest = newestSourcePts()
                 let ahead = newest.isFinite ? newest - clock : 0
-                let cushion = liveHoldback().resumeCushionSeconds(retainingSeconds: ring.retainedWindowSeconds)
-                if lead >= AudioLookaheadPolicy.rebufferResumeLeadSeconds { fastJoinStartup = false }
+                let cushion = activeCushion()
+                let ringAtHeadroom = isRingAtHeadroom()
+                if lead >= AudioLookaheadPolicy.rebufferResumeLeadSeconds {
+                    fastJoinStartup = false
+                    ringSteadyLeadReached = true
+                }
                 let usesStartupTarget = fastJoinStartup && cushion == nil
                 func progress() -> RebufferProgress {
                     if usesStartupTarget {
                         return RebufferProgress(bufferedSeconds: lead, targetSeconds: AudioLookaheadPolicy.startupRebufferResumeLeadSeconds)
+                    }
+                    if let resume = ringResumeLead(cushion: cushion) {
+                        return RebufferProgress(bufferedSeconds: lead, targetSeconds: resume)
                     }
                     return AudioLookaheadPolicy.rebufferProgress(lastFedAudioPTS: lastPTS, clockSeconds: clock,
                                                                  bufferedAheadSeconds: ahead, resumeCushionSeconds: cushion)
@@ -4895,27 +5037,39 @@ final class SoftwarePlaybackHost {
                     sourceEnded: sourceEnded(),
                     bufferedAheadSeconds: ahead,
                     resumeCushionSeconds: cushion,
-                    fastJoinStartup: fastJoinStartup
+                    fastJoinStartup: fastJoinStartup,
+                    escalatedResumeLeadSeconds: ringResumeLead(cushion: cushion),
+                    ringAtHeadroom: ringAtHeadroom
                 ) {
                 case .pauseForRebuffer:
                     rebuffering = true
+                    ringStallCount = Self.nextRingStallCount(
+                        current: ringStallCount,
+                        fastRingJoin: fastRingJoin,
+                        steadyLeadReached: ringSteadyLeadReached,
+                        cushionSeconds: cushion
+                    )
                     // Clock first, flag second: `isRebuffering` reaches the main actor on its own hop,
                     // and a reader there must never see the flag over a clock that still runs.
                     aOut.pause()
                     publishRebufferProgress(progress(), flag: true)
                     resumePlacement = nil
-                    let resumesAt = cushion.map { ", resumes at \(String(format: "%.1f", $0))s ahead" } ?? ""
+                    let resumesAt = cushion.map { ", resumes at \(String(format: "%.1f", $0))s ahead" }
+                        ?? (ringStallCount > 0
+                            ? ", stall #\(ringStallCount), target=\(String(format: "%.1f", ringResumeLead(cushion: cushion) ?? 0))s" : "")
                     EngineLog.emit(
                         "[SWHost] live source underrun: pausing clock to rebuffer "
                         + "(lead=\(String(format: "%.2f", lead))s\(resumesAt))",
                         category: .swPlayback
                     )
                 case .resume:
+                    // The reading the resume was granted on, so a bar ends where the hold did.
+                    let reading = progress()
                     fastJoinStartup = false
+                    ringSteadyLeadReached = true
                     rebuffering = false
                     aOut.setRate(currentRate())
-                    // The reading the resume was granted on, so a bar ends where the hold did.
-                    publishRebufferProgress(progress(), flag: false)
+                    publishRebufferProgress(reading, flag: false)
                     EngineLog.emit(
                         "[SWHost] rebuffered: resuming clock (lead=\(String(format: "%.2f", lead))s "
                         + "ahead=\(String(format: "%.2f", ahead))s)",
@@ -4928,16 +5082,19 @@ final class SoftwarePlaybackHost {
                     // resume the way it watched the connect burst, and moves the picture up once
                     // the backlog has landed: `.fromStart` is a source that skipped (nothing worth
                     // moving for), `.place` the lead behind what it handed over.
-                    resumePlacement = SoftwareLiveJoinPolicy()
+                    // A fast join keeps the burst as its cushion, as `DirectLiveAudioReadAhead` does:
+                    // moving up right after a stall leaves 4 s to a panel that delivers every 3 s.
+                    if !fastRingJoin { resumePlacement = SoftwareLiveJoinPolicy() }
                 case .none:
                     if rebuffering {
                         publishRebufferProgress(progress())
                     }
                     if var placement = resumePlacement, newest.isFinite, clock.isFinite {
                         let holdback = liveHoldback()
+                        let placementLead = holdback.joinLeadSeconds
                         switch placement.observe(firstPts: clock, newestPts: newest,
                                                  at: ProcessInfo.processInfo.systemUptime,
-                                                 leadSeconds: holdback.joinLeadSeconds) {
+                                                 leadSeconds: placementLead) {
                         case nil:
                             resumePlacement = placement
                         case .fromStart?:
@@ -4948,7 +5105,7 @@ final class SoftwarePlaybackHost {
                             // own, which passes the join's threshold and is still the edge.
                             guard newest - clock >= holdback.resumeCatchUpSpanSeconds else { break }
                             EngineLog.emit(
-                                "[SWHost] live resume re-placed \(String(format: "%.1f", holdback.joinLeadSeconds))s "
+                                "[SWHost] live resume re-placed \(String(format: "%.1f", placementLead))s "
                                 + "behind the newest media: the source handed over "
                                 + "\(String(format: "%.1f", newest - clock))s at once after the pause "
                                 + "(target pts=\(String(format: "%.2f", targetPts)))",
@@ -5002,6 +5159,7 @@ final class SoftwarePlaybackHost {
                 resumePlacement = nil
                 liveJoinPending = false
                 liveJoinAlignSince = nil
+                markLiveJoinDone()
             }
             if liveJoinPending {
                 switch liveJoinPlacement() {
@@ -5040,8 +5198,6 @@ final class SoftwarePlaybackHost {
                     liveJoinAlignSince = ProcessInfo.processInfo.systemUptime
                     liveJoinAlignLead = fastRingJoin ? nil : SoftwareLiveJoinPolicy.alignmentLead(
                         cursorPts: ring.pts(atSeq: readCursor()), newestPts: newestSourcePts())
-                    // A connect burst may still be arriving behind the first picture.
-                    if fastRingJoin { resumePlacement = SoftwareLiveJoinPolicy() }
                 }
             }
             if let since = liveJoinAlignSince {
@@ -5052,7 +5208,10 @@ final class SoftwarePlaybackHost {
                 let waited = ProcessInfo.processInfo.systemUptime - since
                 switch SoftwareLiveJoinPolicy.alignment(cursorSeq: cursor, keyframe: keyframe,
                                                         wantedLead: liveJoinAlignLead, newestPts: newest,
-                                                        waited: waited, sourceEnded: sourceEnded()) {
+                                                        waited: waited, sourceEnded: sourceEnded(),
+                                                        maxWaitSeconds: fastRingJoin
+                                                            ? SoftwareLiveJoinPolicy.directLiveFastJoinAlignmentWaitSeconds
+                                                            : SoftwareLiveJoinPolicy.maximumAlignmentWaitSeconds) {
                 case .wait:
                     condition.lock()
                     autoreleasepool {
@@ -5062,6 +5221,7 @@ final class SoftwarePlaybackHost {
                     return true
                 case .snap:
                     liveJoinAlignSince = nil
+                    markLiveJoinDone()
                     if let keyframe, placeCursor(keyframe.seq, generation) {
                         EngineLog.emit(
                             "[SWHost] live join moved to the first keyframe: skipped "
@@ -5074,6 +5234,7 @@ final class SoftwarePlaybackHost {
                     }
                 case .stay:
                     liveJoinAlignSince = nil
+                    markLiveJoinDone()
                     if keyframe == nil {
                         EngineLog.emit(
                             "[SWHost] live join found no keyframe in \(String(format: "%.0f", waited * 1000)) ms; "
