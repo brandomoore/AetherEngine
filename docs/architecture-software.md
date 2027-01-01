@@ -433,7 +433,7 @@ So the feeder watches a resume with the join's rule (`SoftwareLiveJoinPolicy`, m
 - An ordinary resume on a segmented source, up to its cushion plus one unit behind, is inside that band and is never followed by a seek.
 - A source that skipped is left where it resumed.
 
-**Ring-headroom hold (`LiveReadPacer`).** Once the live join has placed the cursor and playback is running, the ring reader holds whenever advancing would push the cursor near the ring's own effective eviction bound:
+**Ring-headroom hold (`LiveReadPacer`).** A fast join protects the opening burst through the first audio pump. If the pump finds no playable audio, the reader can continue to a late track. Once playback is running, the ring reader holds whenever advancing would push the cursor near the ring's own effective eviction bound:
 
 - its effective time window (minus up to 4 s of headroom), or
 - its effective byte cap (minus up to 2 chunks, 8 MB at the default 4 MB chunk target, excluding played chunks strictly behind the active GOP's keyframe chunk), once at least `AudioLookaheadPolicy.targetLeadSeconds` (4 s) of unplayed media stands ahead of the cursor (2 s on a strict-retention ring, matching `rebufferResumeLeadSeconds`, or half a shorter window) so a single oversized GOP cannot starve the audio pump to one packet or suppress underrun pauses.

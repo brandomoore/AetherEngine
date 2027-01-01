@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- **Keep the opening picture through the first audio decode.** A fast source could run past
+  the rewind buffer between keyframe selection and the first audio pump.
+
 - **Play live sources whose audio and video clocks start far apart (PR #1533 by @moofone).** Streams stamped minutes apart, or on
   either side of a 33-bit wrap, now start together instead of rebuffering every second.
 - **Hold the software ring reader before evicting unplayed media (PR #1534 by @moofone) and keep fast-join burst and stall rules on the rewind ring.** A live source served faster than real time

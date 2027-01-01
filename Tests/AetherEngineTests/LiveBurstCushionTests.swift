@@ -102,6 +102,18 @@ struct LiveBurstCushionTests {
         #expect(readSeconds > 8, "the burst is the cushion")
     }
 
+    @Test func fastJoinReadsPastTheCushionForLateAudio() async throws {
+        let data = try LiveAudioProgramFixture.program(audio: [257], mark: 0xF0, silent: (257, 0, 18))
+        let engine = try await load(Data(data), reads: ProbeTestBox(0))
+        defer { engine.stop() }
+        let host = try #require(engine.softwareHost)
+        engine.play()
+        let started = try await waitFor(upTo: .seconds(10)) { (host.clockRateForTesting ?? 0) > 0 }
+        #expect(started)
+        #expect(engine.errorInfo == nil)
+        #expect(host.videoRendererForTesting.takeCadence().handedOver > 0)
+    }
+
     /// The burst has landed before the host plays, as after a load that waits for its view. All of it stays
     /// the cushion, and promotion lets the rest in.
     @Test func test_burstLandedBeforePlay_isKept_andPromotionReadsOn() async throws {

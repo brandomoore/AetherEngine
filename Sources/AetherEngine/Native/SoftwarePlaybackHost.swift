@@ -1216,7 +1216,6 @@ final class SoftwarePlaybackHost {
             return false
         }
         _feedCursor = value
-        _liveJoinCompleted = true
         feedLock.unlock()
         audioLookahead.reset(to: value)
         transport.broadcast()
@@ -4901,6 +4900,7 @@ final class SoftwarePlaybackHost {
         // The join's start is placed once, before the first packet is fed; a seek before then is
         // the viewer's own choice of position and retires it.
         var liveJoinPending = true
+        var joinCompletionPending = true
         // AE#844: once placed, a join that kept its cursor moves to the first keyframe past it. Set
         // while that is pending: when the join was decided.
         var liveJoinAlignSince: TimeInterval?
@@ -4949,6 +4949,15 @@ final class SoftwarePlaybackHost {
         var lastLowLeadLog = DispatchTime(uptimeNanoseconds: 0)
         var feederGeneration = seekGeneration()
         func pumpAudio(epoch audioEpoch: UInt64) {
+            // The video gate also pumps while parked. Let that pump exhaust the
+            // opening burst before releasing the reader to look for late audio.
+            let burstFull = joinCompletionPending && fastRingJoin && ring.isNearEviction(cursorSeq: readCursor())
+            defer {
+                if joinCompletionPending && (!fastRingJoin || clockArmed() || burstFull) {
+                    joinCompletionPending = false
+                    markLiveJoinDone()
+                }
+            }
             let audio = audioSelection.snapshot
             guard let aDec = audio.decoder, let aOut = audioOutput, audio.streamIndex >= 0 else { return }
             var seq = audioLookahead.align(to: readCursor())
@@ -5169,6 +5178,7 @@ final class SoftwarePlaybackHost {
                 resumePlacement = nil
                 liveJoinPending = false
                 liveJoinAlignSince = nil
+                joinCompletionPending = false
                 markLiveJoinDone()
             }
             if liveJoinPending {
@@ -5231,7 +5241,6 @@ final class SoftwarePlaybackHost {
                     return true
                 case .snap:
                     liveJoinAlignSince = nil
-                    markLiveJoinDone()
                     if let keyframe, placeCursor(keyframe.seq, generation) {
                         EngineLog.emit(
                             "[SWHost] live join moved to the first keyframe: skipped "
@@ -5244,7 +5253,6 @@ final class SoftwarePlaybackHost {
                     }
                 case .stay:
                     liveJoinAlignSince = nil
-                    markLiveJoinDone()
                     if keyframe == nil {
                         EngineLog.emit(
                             "[SWHost] live join found no keyframe in \(String(format: "%.0f", waited * 1000)) ms; "
