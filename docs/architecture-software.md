@@ -51,6 +51,8 @@ clock or flush video. Seek, stop and automatic renderer flush discard the window
 format changes and timestamp gaps start a new contiguous window. Encoded/object
 audio and live sessions keep their existing behavior. See [Audio delay](api.md#audio-delay)
 for availability, refusal and audible-transition limits.
+With volume gain, audio that has not played yet is kept past the eight seconds,
+up to 64 MiB, because a gain change replays all of it.
 
 On-demand audio advances pace decoding against the source time needed at the
 speaker, while the video clock and packet timestamps remain on the original

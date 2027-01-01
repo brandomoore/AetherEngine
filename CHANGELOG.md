@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- **Keep volume gain available when audio is queued far ahead.** A fast source could queue more than eight
+  seconds of decoded audio, and the copy kept for gain changes then dropped sound that had not played yet,
+  so `setVideoVolumeGain(_:)` was refused. Unplayed audio now stays, within the existing byte limit.
+
 - **Show live H.264 closed captions in the right order while local rewind is on.** The rewind buffer dropped
   each packet's decode time, so captions on channels with B-frames came out in decode order with their
   letters scrambled. The buffer now keeps the decode time.

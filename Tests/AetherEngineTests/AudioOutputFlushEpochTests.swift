@@ -271,6 +271,19 @@ struct AudioOutputFlushEpochTests {
         #expect(history.covers(sourceTime: 40))
     }
 
+    @Test("audio kept for gain changes never loses what has not played yet")
+    func replayWindowKeepsUnplayedAudioPastTheDurationCap() throws {
+        var history = AudioDelayBuffer()
+        for second in 0..<12 {
+            history.append(try #require(makeBuffer(pts: Double(second), samples: 48000)), clock: 0.5,
+                           preserveQueuedPCM: true)
+        }
+        #expect(history.covers(sourceTime: 0.5))
+        history.append(try #require(makeBuffer(pts: 12, samples: 48000)), clock: 11, preserveQueuedPCM: true)
+        #expect(!history.covers(sourceTime: 7))
+        #expect(history.covers(sourceTime: 11))
+    }
+
     @Test("large PCM buffers respect the byte ceiling even inside the retained time window")
     func replayWindowHonorsByteLimit() throws {
         var history = AudioDelayBuffer()

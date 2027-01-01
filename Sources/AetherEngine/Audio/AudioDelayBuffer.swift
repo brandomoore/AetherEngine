@@ -59,7 +59,9 @@ struct AudioDelayBuffer {
                              format: format))
         byteCount += bytes
         let historyFloor = clock.isFinite ? clock - AudioDelayPolicy.liveAdjustmentRadiusSeconds - 0.1 : -.infinity
-        let floor = max(historyFloor, end - Self.maximumDuration)
+        // A fast source can queue past the duration cap. Gain changes still need every unplayed sample.
+        let durationFloor = end - Self.maximumDuration
+        let floor = max(historyFloor, preserveQueuedPCM && clock.isFinite ? min(durationFloor, clock) : durationFloor)
         var removed = 0
         while removed < entries.count,
               entries[removed].end < floor || byteCount > pendingLimit
