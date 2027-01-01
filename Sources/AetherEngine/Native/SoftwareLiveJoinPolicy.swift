@@ -58,6 +58,18 @@ struct SoftwareLiveJoinPolicy: Equatable {
     /// landed and started that far back.
     private(set) var detectedBursts = false
 
+    /// A panel may wait for a whole chunk before sending it. Only hold a shallow
+    /// burst comparable to that wait, never a flowing source or a deep backlog.
+    mutating func fastJoin(span: Double, openingDelay: Double, at now: TimeInterval) -> Decision? {
+        guard openingDelay >= 1 else { return .fromStart }
+        if firstObservedAt == nil { firstObservedAt = now }
+        let elapsed = now - (firstObservedAt ?? now)
+        let margin = min(0.75, openingDelay / 3)
+        if elapsed + span >= openingDelay + margin || elapsed >= margin { return .fromStart }
+        if elapsed >= 0.05 && span < openingDelay / 2 { return .fromStart }
+        return nil
+    }
+
     /// Notes the ring's first and newest PTS at `now` (seconds on any monotonic clock); nil while the
     /// burst is still landing, then the decision, once. `leadSeconds` is the source's join lead,
     /// `SoftwareLiveHoldback.joinLeadSeconds` (AE#813). `minimumSpanSeconds` is a host's

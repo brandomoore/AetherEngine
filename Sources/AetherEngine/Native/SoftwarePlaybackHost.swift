@@ -4293,6 +4293,7 @@ final class SoftwarePlaybackHost {
             // while it is still landing; the feeder asks again a moment later.
             let fastRingJoin = Self.joinsRingFast(liveFastJoin: liveFastJoin, isSegmented: liveDeliveryUnit != nil,
                                                   edgeCushionSeconds: liveHoldback.edgeCushionSeconds)
+            let openingDelay = (dem.avioProvider as? AVIOReader)?.liveOpeningDelay ?? 0
             let liveJoinPlacement: @Sendable () -> SoftwareLiveJoinPolicy.Decision? = { [weak self] in
                 guard let self else { return .fromStart }
                 // Read before the newest media. Once true, everything the join will hand over is in the ring;
@@ -4302,9 +4303,10 @@ final class SoftwarePlaybackHost {
                 defer { self.liveEdgeLock.unlock() }
                 guard self.sessionStartPts.isFinite, self.newestSourcePts.isFinite else { return nil }
                 let holdback = self.liveHoldback
-                // The burst is a fast join's cushion, however much of it has landed. The alignment below finds
-                // the first keyframe.
-                if fastRingJoin { return .fromStart }
+                if fastRingJoin {
+                    return self.liveJoinPolicy.fastJoin(span: self.newestSourcePts - self.sessionStartPts,
+                                                        openingDelay: openingDelay, at: ProcessInfo.processInfo.systemUptime)
+                }
                 // A source with no unit yet (nothing remembered, no gap measured, no ingest segments)
                 // starts deep when it is not flowing once its connect burst has landed.
                 let burstLead: Double? = self.handlesBursts && self.liveDeliveryUnit == nil

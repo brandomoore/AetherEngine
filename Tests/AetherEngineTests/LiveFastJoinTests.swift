@@ -6,6 +6,20 @@ import Testing
 
 @Suite("LiveFastJoin")
 struct LiveFastJoinTests {
+    @Test func delayedChunkLeavesRoomForTheNextDelivery() {
+        var join = SoftwareLiveJoinPolicy()
+        #expect(join.fastJoin(span: 0, openingDelay: 2, at: 10) == nil)
+        #expect(join.fastJoin(span: 1.95, openingDelay: 2, at: 10.1) == nil)
+        #expect(join.fastJoin(span: 1.95, openingDelay: 2, at: 10.7) == .fromStart)
+    }
+
+    @Test func fastJoinDoesNotWaitForAnotherChunkOnHealthySources() {
+        var join = SoftwareLiveJoinPolicy()
+        #expect(join.fastJoin(span: 0, openingDelay: 0.1, at: 10) == .fromStart)
+        #expect(join.fastJoin(span: 0, openingDelay: 2, at: 10) == nil)
+        #expect(join.fastJoin(span: 0.1, openingDelay: 2, at: 10.1) == .fromStart)
+        #expect(join.fastJoin(span: 4, openingDelay: 2, at: 10.1) == .fromStart)
+    }
 
     @Test("fast-join shortens ringless pre-keyframe audio alignment wait to 0.45 s vs default 3.0 s")
     func directLiveFastJoinAlignmentWaitShortensPreKeyframeAudioDrop() {

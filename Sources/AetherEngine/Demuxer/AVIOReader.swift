@@ -1544,6 +1544,12 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
     /// can be worth. winCond-guarded (written by the delegate thread).
     private var lastFirstDataMs: Double = 0
 
+    var liveOpeningDelay: TimeInterval {
+        winCond.lock()
+        defer { winCond.unlock() }
+        return lastFirstDataMs / 1_000
+    }
+
     /// Test seam: pins the wait budget, so a test that wants the fetch held in flight does not have
     /// to keep an origin's simulated latencies on the right side of a bound derived from one of
     /// them. That margin was 250 ms and a loaded CI runner spent it (#281 flake, 2026-08-11).

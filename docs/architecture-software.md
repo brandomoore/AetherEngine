@@ -433,6 +433,8 @@ So the feeder watches a resume with the join's rule (`SoftwareLiveJoinPolicy`, m
 - An ordinary resume on a segmented source, up to its cushion plus one unit behind, is inside that band and is never followed by a seek.
 - A source that skipped is left where it resumed.
 
+**Delayed opening chunk.** On a fast ring join, a first HTTP delivery taking at least a second may be a whole chunk. If the media received is comparable to that delay, leave up to a third of the delay (at most 750 ms) as a margin for the next chunk. A deep backlog starts immediately; a slow connection without a burst starts after the first sampling interval.
+
 **Ring-headroom hold (`LiveReadPacer`).** A fast join protects the opening burst through the first audio pump. If the pump finds no playable audio, the reader can continue to a late track. Once playback is running, the ring reader holds whenever advancing would push the cursor near the ring's own effective eviction bound:
 
 - its effective time window (minus up to 4 s of headroom), or

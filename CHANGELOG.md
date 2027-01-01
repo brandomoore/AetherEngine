@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- **Avoid a pause just after tuning a bursty live channel.** A rewind-ready fast join gives
+  a delayed opening chunk a small margin before starting the clock.
+
 - **Keep the opening picture through the first audio decode.** A fast source could run past
   the rewind buffer between keyframe selection and the first audio pump.
 
