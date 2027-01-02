@@ -348,15 +348,15 @@ final class AudioLookaheadState: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// Raise the cursor to at least `seq` (pump entry alignment with the combined cursor,
-    /// self-heals after ring eviction clamps). Raising means the pump lost track of what
-    /// was fed, so the stale fed PTS is cleared. Returns the aligned cursor.
+    /// The feeder consumes one slot per pump pass. An append between the two reads
+    /// can put it one slot ahead without flushing any queued audio. A larger jump
+    /// lost the pump's position; seeks and join placement always call `reset`.
     func align(to seq: Int) -> Int {
         lock.lock()
         defer { lock.unlock() }
         if cursor < seq {
+            if seq > cursor + 1 { lastFedPTS = .nan }
             cursor = seq
-            lastFedPTS = .nan
         }
         return cursor
     }

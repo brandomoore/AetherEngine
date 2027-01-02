@@ -5390,6 +5390,10 @@ final class SoftwarePlaybackHost {
                 noteDecodeGeneration: noteDecodeGeneration
             )
 
+            if producedAudio, seekGeneration() == generation {
+                _ = audioLookahead.advance(from: cursor, fedPTS: pkt.pts)
+            }
+
             // Arm clock once on first packet PTS (anchoring at .zero caused delay). Audio: first decoded buffers; video-only: first video packet (no clock without audio = frozen frame).
             if !clockArmed(), let aOut = audioOutput {
                 let shouldArm = (audio.decoder == nil) ? pkt.isVideo : producedAudio

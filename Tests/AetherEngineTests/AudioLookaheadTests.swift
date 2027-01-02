@@ -118,6 +118,23 @@ struct AudioLookaheadPolicyTests {
 
 @Suite("AudioLookaheadState (cursor + fed-PTS discipline shared with seek resets)")
 struct AudioLookaheadStateTests {
+    @Test("A packet arriving after the pump reaches the edge cannot erase queued audio")
+    func combinedFeederWinsOnePacket() {
+        let pump = AudioLookaheadState()
+        #expect(pump.advance(from: 0, fedPTS: 12.86))
+        // The pump stopped at end=1. The combined feeder consumed a new video packet at 1.
+        #expect(pump.align(to: 2) == 2)
+        func action(at clock: Double) -> AudioLookaheadPolicy.ClockAction {
+            AudioLookaheadPolicy.clockAction(
+                rebuffering: false, lastFedAudioPTS: pump.lastFedAudioPTS,
+                clockSeconds: clock, atRingEnd: true, sourceEnded: false)
+        }
+        #expect(action(at: 12.22) == .none)
+        #expect(action(at: 12.80) == .pauseForRebuffer)
+        pump.reset(to: 3)
+        #expect(pump.lastFedAudioPTS.isNaN)
+    }
+
 
     @Test("align raises the cursor to the combined cursor and clears the stale fed PTS")
     func alignRaisesAndClears() {

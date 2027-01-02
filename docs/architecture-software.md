@@ -51,6 +51,8 @@ clock or flush video. Seek, stop and automatic renderer flush discard the window
 format changes and timestamp gaps start a new contiguous window. Encoded/object
 audio and live sessions keep their existing behavior. See [Audio delay](api.md#audio-delay)
 for availability, refusal and audible-transition limits.
+With volume gain, audio that has not played yet is kept past the eight seconds,
+up to 64 MiB, because a gain change replays all of it.
 
 On-demand audio advances pace decoding against the source time needed at the
 speaker, while the video clock and packet timestamps remain on the original
@@ -398,6 +400,7 @@ libavcodec decodes software video on several frame threads, one per core and at 
 
 - Audio delivery does not depend on video decode speed. A chronically slow video decode shows as late video frames under smooth audio, which is the right priority.
 - DVR seeks reset the pump cursor together with `setFeedCursor` (compare-and-set, the seek wins).
+- If a packet lands after the pump saw an empty ring, the combined feeder can consume it first. That single step preserves the queued audio timestamp, or advances it when the feeder supplied new audio. A larger cursor jump invalidates the timestamp.
 
 **Edge rebuffer.** The same pump pass handles a live source that delivers below real time. When the pump drains the ring at the live edge, the free-running clock would otherwise outrun the stream for good: every later sample lands in the clock's past, a continuous chopping that never recovers.
 
